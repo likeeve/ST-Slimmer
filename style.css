@@ -219,19 +219,28 @@
     gap: 4px;
 }
 
-/* 独立模态框 Overlay（去除多层 backdrop-filter GPU 高斯模糊，保证低配与移动端零掉帧秒开） */
+/* 独立模态框 Overlay（显式绑定视口宽高而非 inset:0，彻底杜绝美化给 html/body 加 filter/transform 且高度坍缩为 0 时把弹窗顶出屏幕外） */
 .sts-modal-overlay {
     position: fixed !important;
-    inset: 0 !important;
+    top: 0 !important;
+    left: 0 !important;
+    right: auto !important;
+    bottom: auto !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    height: 100dvh !important;
+    margin: 0 !important;
+    transform: none !important;
     z-index: 2147483000 !important;
     display: flex !important;
-    align-items: center;
-    justify-content: center;
+    align-items: center !important;
+    justify-content: center !important;
     background: rgba(0, 0, 0, 0.56);
     padding: 12px;
     padding-top: max(12px, env(safe-area-inset-top));
     padding-bottom: max(12px, env(safe-area-inset-bottom));
-    box-sizing: border-box;
+    box-sizing: border-box !important;
+    overflow: hidden !important;
     animation: stsOverlayIn 0.1s ease-out;
 }
 
@@ -241,27 +250,34 @@
 }
 
 @keyframes stsModalIn {
-    from { opacity: 0; transform: translateY(6px); }
-    to { opacity: 1; transform: none; }
+    from { opacity: 0; }
+    to { opacity: 1; }
 }
 
 .sts-modal {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    width: 100%;
+    position: relative !important;
+    inset: auto !important;
+    top: auto !important;
+    bottom: auto !important;
+    left: auto !important;
+    right: auto !important;
+    margin: 0 !important;
+    transform: none !important;
+    display: flex !important;
+    flex-direction: column !important;
+    width: 100% !important;
     max-width: 720px;
-    max-height: min(88vh, 820px);
-    max-height: min(88dvh, 820px);
+    max-height: min(88vh, 820px) !important;
+    max-height: min(88dvh, calc(var(--sts-vh, 100dvh) - 24px), 820px) !important;
     background: var(--sts-bg-solid, var(--sts-bg));
     color: var(--sts-text);
     border: 1px solid var(--sts-border);
     border-radius: 14px;
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
-    overflow: hidden;
+    overflow: hidden !important;
     font-size: 14px;
     line-height: 1.5;
-    box-sizing: border-box;
+    box-sizing: border-box !important;
     outline: none;
     animation: stsModalIn 0.12s ease-out;
 }
@@ -970,15 +986,18 @@
     }
 }
 
-/* 移动端窄屏专门优化：底部贴合抽屉质感、防止 iOS 输入框自动放大、触控大热区 */
+/* 移动端窄屏专门优化：居中安全视口锚定、防止 iOS 输入框自动放大、触控大热区 */
 @media (max-width: 600px) {
     .sts-modal-overlay {
-        padding: 6px;
-        align-items: flex-end;
+        padding: 8px !important;
+        padding-top: max(10px, env(safe-area-inset-top)) !important;
+        padding-bottom: max(10px, env(safe-area-inset-bottom)) !important;
+        align-items: center !important;
     }
     .sts-modal {
-        max-height: 92dvh;
-        border-radius: 16px 16px 12px 12px;
+        max-width: 100% !important;
+        max-height: min(90dvh, calc(var(--sts-vh, 100dvh) - 20px)) !important;
+        border-radius: 14px;
     }
     .sts-modal-header,
     .sts-modal-body,
@@ -1007,9 +1026,5 @@
     }
     .sts-drawer-toggles {
         grid-template-columns: 1fr;
-    }
-    @keyframes stsModalIn {
-        from { opacity: 0; transform: translateY(24px); }
-        to { opacity: 1; transform: none; }
     }
 }

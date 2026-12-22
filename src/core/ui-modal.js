@@ -217,6 +217,54 @@ export function refreshAllOpenModalThemes() {
 }
 
 /**
+ * 实时将遮罩层锚定到当前真实可视视口 (visualViewport)：
+ * 1. 部分美化主题或手机护眼/滤镜样式会在 html 或 body 上设置 filter / backdrop-filter / transform，
+ *    使 html (常为 0px 高度) 变成 fixed 定位包含块，导致 inset:0 高度坍缩为 0 并把弹窗顶到屏幕顶栏上方界面外；
+ * 2. 移动端软键盘弹起时 visualViewport 会产生 offsetTop 偏移与高度收缩；
+ * 此处显式写入真实可视像素宽高，并通过 getBoundingClientRect 反向拉回任何包含块偏移（兼顾 ancestor scale 缩放）。
+ */
+function syncOverlayViewportRect(overlay) {
+    if (typeof window === 'undefined' || !overlay?.isConnected) return;
+    const vv = window.visualViewport;
+    const vw = Math.round(vv?.width || window.innerWidth || document.documentElement?.clientWidth || 0);
+    const vh = Math.round(vv?.height || window.innerHeight || document.documentElement?.clientHeight || 0);
+    if (vw <= 0 || vh <= 0) return;
+
+    const targetLeft = vv?.offsetLeft || 0;
+    const targetTop = vv?.offsetTop || 0;
+
+    overlay.style.setProperty('top', '0px', 'important');
+    overlay.style.setProperty('left', '0px', 'important');
+    overlay.style.setProperty('right', 'auto', 'important');
+    overlay.style.setProperty('bottom', 'auto', 'important');
+    overlay.style.setProperty('width', `${vw}px`, 'important');
+    overlay.style.setProperty('height', `${vh}px`, 'important');
+    overlay.style.setProperty('--sts-vh', `${vh}px`);
+
+    const rect = overlay.getBoundingClientRect();
+    const scaleX = rect.width > 0 ? rect.width / vw : 1;
+    const scaleY = rect.height > 0 ? rect.height / vh : 1;
+    const dx = (targetLeft - rect.left) / (scaleX || 1);
+    const dy = (targetTop - rect.top) / (scaleY || 1);
+
+    if (Math.abs(dx) > 0.5) {
+        overlay.style.setProperty('left', `${dx.toFixed(1)}px`, 'important');
+    }
+    if (Math.abs(dy) > 0.5) {
+        overlay.style.setProperty('top', `${dy.toFixed(1)}px`, 'important');
+    }
+    if (Math.abs(scaleX - 1) > 0.02 && scaleX > 0.1) {
+        const cssW = vw / scaleX;
+        overlay.style.setProperty('width', `${cssW.toFixed(1)}px`, 'important');
+    }
+    if (Math.abs(scaleY - 1) > 0.02 && scaleY > 0.1) {
+        const cssH = vh / scaleY;
+        overlay.style.setProperty('height', `${cssH.toFixed(1)}px`, 'important');
+        overlay.style.setProperty('--sts-vh', `${cssH.toFixed(1)}px`);
+    }
+}
+
+/**
  * 创建并打开模态框
  */
 export function openModal({ id = '', title = '', size = '', withNavSlot = false, onClose = null } = {}) {
@@ -264,11 +312,25 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
     overlay.append(modal);
 
     let closed = false;
+    let rafId = 0;
     const previousFocus = document.activeElement;
+    const scheduleViewportSync = () => {
+        if (closed || rafId) return;
+        rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            syncOverlayViewportRect(overlay);
+        });
+    };
+
     function close() {
         if (closed) return;
         closed = true;
+        if (rafId) cancelAnimationFrame(rafId);
         document.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('resize', scheduleViewportSync);
+        window.removeEventListener('orientationchange', scheduleViewportSync);
+        window.visualViewport?.removeEventListener('resize', scheduleViewportSync);
+        window.visualViewport?.removeEventListener('scroll', scheduleViewportSync);
         overlay.remove();
         // 关闭后把焦点还给触发按钮，便于键盘操作连续进行
         try {
@@ -316,10 +378,18 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
 
     document.addEventListener('keydown', onKeyDown, true);
 
-    // 挂载到 documentElement 以绕开部分美化主题加在 body 上的 transform / filter 层叠上下文污染
+    // 挂载到 documentElement 以绕开部分美化主题加在 body 上的 transform / filter 层叠上下文污染，并立即同步真实可视视口坐标
     (document.documentElement || document.body).appendChild(overlay);
+    syncOverlayViewportRect(overlay);
+    window.addEventListener('resize', scheduleViewportSync, { passive: true });
+    window.addEventListener('orientationchange', scheduleViewportSync, { passive: true });
+    window.visualViewport?.addEventListener('resize', scheduleViewportSync, { passive: true });
+    window.visualViewport?.addEventListener('scroll', scheduleViewportSync, { passive: true });
+
     modal.tabIndex = -1;
+    // 移动端聚焦隐藏外框可能触发浏览器尝试滚动 html/body，聚焦后再做一次下一帧视口校准
     try { modal.focus({ preventScroll: true }); } catch {}
+    scheduleViewportSync();
     return {
         overlay,
         modal,

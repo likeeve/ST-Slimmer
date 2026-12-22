@@ -11,6 +11,7 @@ import {
     escapeHtml,
     EXTENSION_ID,
     getSTContext,
+    isGenerating,
     notify,
 } from '../core/context.js';
 import { getSettings } from '../core/settings.js';
@@ -246,6 +247,9 @@ export async function scanAllInstalledExtensions({ thirdPartyOnly = false, activ
             author: String(manifest?.author || ''),
             version: String(manifest?.version || ''),
             homePage: String(manifest?.homePage || ''),
+            requires: Array.isArray(manifest?.requires)
+                ? manifest.requires.map(r => cleanFolderSlug(r).toLowerCase()).filter(Boolean)
+                : [],
         };
     }));
 
@@ -263,7 +267,8 @@ export function analyzePluginConflicts(extensions) {
     const findings = [];
 
     for (const ext of extensions) {
-        if (ext.isSelf) continue;
+        // 严格保护酒馆官方内置核心扩展与本插件自身，绝不将其列入冲突禁用名单
+        if (!ext.isThirdParty || ext.isSelf) continue;
         // 同一扩展命中多条规则时只报告首条，避免重复卡片与重复 id
         const rule = KNOWN_CONFLICT_RULES.find(r => r.withSelf && matchRule(r, ext));
         if (rule) {
@@ -280,13 +285,13 @@ export function analyzePluginConflicts(extensions) {
     const byDisplaySkel = new Map();
     const byRepoUrl = new Map();
     for (const ext of extensions) {
+        if (!ext.isThirdParty) continue;
         const skel = normalizeSkeletonName(ext.displayName);
         if (skel && skel.length >= 2) {
             if (!byDisplaySkel.has(skel)) byDisplaySkel.set(skel, []);
             byDisplaySkel.get(skel).push(ext);
         }
-        // 仅第三方扩展参与同源仓库比对（内置扩展 homePage 都是酒馆主仓库）
-        const repoKey = ext.isThirdParty ? normalizeRepoKey(ext.homePage) : '';
+        const repoKey = normalizeRepoKey(ext.homePage);
         if (repoKey && !IGNORED_REPO_KEYS.has(repoKey)) {
             if (!byRepoUrl.has(repoKey)) byRepoUrl.set(repoKey, []);
             byRepoUrl.get(repoKey).push(ext);
@@ -315,7 +320,7 @@ export function analyzePluginConflicts(extensions) {
 
     for (const rule of KNOWN_CONFLICT_RULES) {
         if (rule.withSelf) continue;
-        const matched = extensions.filter(ext => !ext.isSelf && matchRule(rule, ext));
+        const matched = extensions.filter(ext => ext.isThirdParty && !ext.isSelf && matchRule(rule, ext));
         // 规则描述的是「同时开启」的冲突：至少两个处于启用状态才报告
         if (matched.filter(ext => !ext.isDisabled).length >= 2) {
             findings.push({
@@ -331,23 +336,59 @@ export function analyzePluginConflicts(extensions) {
     return { extensions, findings };
 }
 
-export function setExtensionDisabledState(rawName, shouldDisable) {
+export function setExtensionDisabledState(rawName, shouldDisable, isThirdParty = true) {
     const ctx = getSTContext();
     if (!ctx?.extensionSettings) throw new Error('无法读取 extensionSettings');
     if (!Array.isArray(ctx.extensionSettings.disabledExtensions)) {
         ctx.extensionSettings.disabledExtensions = [];
     }
     const arr = ctx.extensionSettings.disabledExtensions;
+    const slug = cleanFolderSlug(rawName);
+    const canonicalName = isThirdParty && !String(rawName).startsWith('third-party/')
+        ? `third-party/${slug}`
+        : rawName;
     if (shouldDisable) {
-        if (!arr.includes(rawName)) arr.push(rawName);
+        if (!arr.includes(canonicalName) && !arr.includes(rawName)) {
+            arr.push(canonicalName);
+        }
     } else {
-        const slug = cleanFolderSlug(rawName);
         const aliases = new Set([rawName, slug, `third-party/${slug}`]);
         for (let i = arr.length - 1; i >= 0; i--) {
             if (aliases.has(arr[i])) arr.splice(i, 1);
         }
     }
     ctx.saveSettingsDebounced?.();
+}
+
+/**
+ * 立即将设置刷写落盘，防止随后立即执行 location.reload() 时防抖定时器尚未发出保存请求导致禁用失效
+ */
+async function flushSettingsToDisk() {
+    const ctx = getSTContext();
+    if (typeof ctx?.saveSettings === 'function') {
+        await ctx.saveSettings();
+    } else if (typeof ctx?.saveSettingsDebounced === 'function') {
+        ctx.saveSettingsDebounced();
+        await new Promise(resolve => setTimeout(resolve, 1100));
+    }
+}
+
+/**
+ * 检查待关闭或卸载的扩展是否被其他仍处于启用状态的扩展声明在 manifest.requires 中依赖
+ */
+function findReverseDependencyWarnings(targetExts, allExtensions) {
+    const targetSlugs = new Set(targetExts.map(e => e.folderSlug.toLowerCase()));
+    const warnings = [];
+    for (const other of allExtensions) {
+        if (other.isDisabled || targetSlugs.has(other.folderSlug.toLowerCase())) continue;
+        if (!Array.isArray(other.requires) || !other.requires.length) continue;
+        for (const t of targetExts) {
+            if (other.requires.includes(t.folderSlug.toLowerCase())) {
+                warnings.push(`启用中的「${other.displayName}」依赖「${t.displayName}」`);
+            }
+        }
+    }
+    return warnings;
 }
 
 export async function uninstallThirdPartyExtension(ext) {
@@ -562,6 +603,10 @@ export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
             toggleBtn.textContent = sc.enabled ? '关闭脚本' : '开启脚本';
             toggleBtn.onclick = async () => {
                 if (toggleBtn.disabled) return;
+                if (isGenerating()) {
+                    notify('warning', '酒馆正在生成回复中，请等待回复完成后再切换脚本开关');
+                    return;
+                }
                 toggleBtn.disabled = true;
                 try {
                     await setTavernHelperScriptEnabled(sc.scope, sc.id, !sc.enabled);
@@ -660,6 +705,10 @@ export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
 
         applyBtn.onclick = async () => {
             if (busy || !actionMap.size) return;
+            if (isGenerating()) {
+                notify('warning', '酒馆正在生成回复中，为避免中断保存，请等待回复完成后再操作插件');
+                return;
+            }
             const toDelete = [];
             const toToggle = [];
             for (const [rawName, act] of actionMap.entries()) {
@@ -669,14 +718,33 @@ export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
                 else if (act === 'disable' || act === 'enable') toToggle.push({ ext, disable: act === 'disable' });
             }
 
+            const disablingOrDeleting = [
+                ...toDelete,
+                ...toToggle.filter(t => t.disable).map(t => t.ext),
+            ];
+            const depWarnings = findReverseDependencyWarnings(disablingOrDeleting, report.extensions);
+
             busy = true;
             applyBtn.disabled = true;
             rescanBtn.disabled = true;
             try {
+                if (depWarnings.length > 0 && toDelete.length === 0) {
+                    const proceedDep = await confirmModal({
+                        title: '⚠️ 检测到插件依赖关系',
+                        messageHtml: `以下启用中的扩展声明依赖你正准备关闭的插件：<ul style="margin:6px 0;padding-left:20px;">${depWarnings.map(w => `<li>${escapeHtml(w)}</li>`).join('')}</ul>是否仍要继续关闭？`,
+                        confirmText: '仍要关闭',
+                        danger: true,
+                    });
+                    if (!proceedDep) return;
+                }
+
                 if (toDelete.length > 0) {
+                    const depBlock = depWarnings.length
+                        ? `<div class="sts-alert sts-alert-danger" style="margin-top:8px;">⚠️ 依赖提醒：${depWarnings.map(escapeHtml).join('；')}</div>`
+                        : '';
                     const ok = await confirmModal({
                         title: '⚠️ 确认物理卸载插件',
-                        messageHtml: `即将从磁盘删除以下 <strong>${toDelete.length}</strong> 个第三方扩展：<ul style="margin:6px 0;padding-left:20px;">${toDelete.map(e => `<li>${escapeHtml(e.displayName)}</li>`).join('')}</ul>确认继续？`,
+                        messageHtml: `即将从磁盘删除以下 <strong>${toDelete.length}</strong> 个第三方扩展：<ul style="margin:6px 0;padding-left:20px;">${toDelete.map(e => `<li>${escapeHtml(e.displayName)}</li>`).join('')}</ul>${depBlock}确认继续？（若不确定，建议优先选「⏸ 仅关闭」）`,
                         confirmText: '确认卸载',
                         danger: true,
                     });
@@ -685,10 +753,19 @@ export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
 
                 let doneCount = 0;
                 for (const { ext, disable } of toToggle) {
-                    try { setExtensionDisabledState(ext.rawName, disable); doneCount++; } catch (err) { notify('error', err?.message || String(err)); }
+                    try {
+                        setExtensionDisabledState(ext.rawName, disable, ext.isThirdParty);
+                        doneCount++;
+                    } catch (err) {
+                        notify('error', err?.message || String(err));
+                    }
                 }
                 for (const ext of toDelete) {
                     try { await uninstallThirdPartyExtension(ext); doneCount++; } catch (err) { notify('error', `卸载「${ext.displayName}」失败：${err?.message || err}`); }
+                }
+
+                if (doneCount > 0) {
+                    try { await flushSettingsToDisk(); } catch {}
                 }
 
                 actionMap.clear();
@@ -698,7 +775,7 @@ export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
                 }
                 const reloadNow = await confirmModal({
                     title: '✅ 插件操作完成',
-                    messageHtml: `已完成 ${doneCount} 项调整，刷新网页后彻底生效。是否立即刷新？`,
+                    messageHtml: `已完成 ${doneCount} 项调整并写入配置。由于前端扩展脚本需刷新网页才会在内存中彻底卸载，建议立即刷新页面生效。`,
                     confirmText: '立即刷新',
                     cancelText: '稍后刷新',
                 });
