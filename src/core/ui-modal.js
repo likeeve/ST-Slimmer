@@ -1,0 +1,705 @@
+/**
+ * 通用防误触弹窗与内嵌平滑视图组件库 v1.2
+ * 关键修复与升级：
+ * 1. 借鉴《美化分诊台》动态计算酒馆主题亮度与对比度，防止全透明毛玻璃美化导致弹窗底色透明看不清字；
+ * 2. 挂载至 document.documentElement 并自动做视口偏移拉回，防止部分美化给 body 加 transform 导致 fixed 错位；
+ * 3. 修复点击穿透秒关 Bug：遮罩层仅在 pointerdown 与 click 均始于遮罩本身且打开满 160ms 后才响应关闭。
+ */
+
+import { escapeHtml, getSTContext, notify } from './context.js';
+
+const parsedColorCache = new Map();
+let cachedThemeVars = null;
+let cachedThemeAt = 0;
+
+function parseRgbNumbers(cssColor, doc) {
+    if (!cssColor || typeof cssColor !== 'string') return null;
+    const s = cssColor.trim();
+    if (!s || s === 'transparent') return null;
+    if (parsedColorCache.has(s)) return parsedColorCache.get(s);
+
+    // 1. 纯 JS 快速解析 #hex 与 rgb()/rgba()，完全避免创建 DOM 节点触发同步重排
+    let out = null;
+    const hex = s.match(/^#([0-9a-f]{3,8})$/i);
+    if (hex) {
+        const h = hex[1];
+        if (h.length === 3 || h.length === 4) {
+            const r = parseInt(h[0] + h[0], 16);
+            const g = parseInt(h[1] + h[1], 16);
+            const b = parseInt(h[2] + h[2], 16);
+            const a = h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1;
+            out = [r, g, b, a];
+        } else if (h.length === 6 || h.length === 8) {
+            const r = parseInt(h.slice(0, 2), 16);
+            const g = parseInt(h.slice(2, 4), 16);
+            const b = parseInt(h.slice(4, 6), 16);
+            const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+            out = [r, g, b, a];
+        }
+    }
+    if (!out) {
+        const m = s.match(/^rgba?\(\s*([\d.]+)\s*[, ]\s*([\d.]+)\s*[, ]\s*([\d.]+)(?:\s*[,/]\s*([\d.%]+))?\s*\)$/i);
+        if (m) {
+            const aRaw = m[4];
+            const a = aRaw === undefined ? 1 : (aRaw.endsWith('%') ? parseFloat(aRaw) / 100 : Number(aRaw));
+            out = [Number(m[1]), Number(m[2]), Number(m[3]), Number.isFinite(a) ? a : 1];
+        }
+    }
+    // 2. 仅遇到 hsl/color-mix/命名颜色等少见写法时才回退一次 DOM 解析并写入缓存
+    if (!out && doc?.body && globalThis.getComputedStyle) {
+        const probe = doc.createElement('span');
+        probe.style.cssText = 'position:fixed!important;width:0!important;height:0!important;visibility:hidden!important;pointer-events:none!important;';
+        doc.body.appendChild(probe);
+        try {
+            probe.style.setProperty('color', s, 'important');
+            const resolved = globalThis.getComputedStyle(probe).color || '';
+            const m2 = resolved.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i);
+            if (m2) out = [Number(m2[1]), Number(m2[2]), Number(m2[3]), m2[4] !== undefined ? Number(m2[4]) : 1];
+        } finally {
+            probe.remove();
+        }
+    }
+    if (parsedColorCache.size > 120) parsedColorCache.clear();
+    parsedColorCache.set(s, out);
+    return out;
+}
+
+function luminance([r, g, b]) {
+    const f = (v) => {
+        const x = v / 255;
+        return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+
+function contrastRatio(a, b) {
+    const l1 = luminance(a);
+    const l2 = luminance(b);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function mixRgb(a, b, t) {
+    return [
+        Math.round(a[0] + (b[0] - a[0]) * t),
+        Math.round(a[1] + (b[1] - a[1]) * t),
+        Math.round(a[2] + (b[2] - a[2]) * t),
+    ];
+}
+
+/**
+ * 渐进拉开文字色与背景色的对比度（保留原有色相倾向，向黑/白方向逐步推进直到达标）
+ */
+function ensureContrastRgb(textRgb, bgRgb, minRatio, isDarkBg) {
+    if (contrastRatio(textRgb, bgRgb) >= minRatio) return textRgb;
+    const pole = isDarkBg ? [250, 252, 255] : [18, 20, 24];
+    for (let step = 1; step <= 12; step++) {
+        const candidate = mixRgb(textRgb, pole, step / 12);
+        if (contrastRatio(candidate, bgRgb) >= minRatio) return candidate;
+    }
+    return pole;
+}
+
+/**
+ * 若背景处于尴尬的中灰亮度区间 (luminance 0.22~0.52)，轻微向深或向浅推开，方便文字阅读
+ */
+function stabilizeMidtoneBg(bgRgb, isDark) {
+    const lum = luminance(bgRgb);
+    if (isDark && lum > 0.22) return mixRgb(bgRgb, [18, 20, 26], 0.36);
+    if (!isDark && lum < 0.52) return mixRgb(bgRgb, [250, 249, 246], 0.4);
+    return bgRgb;
+}
+
+/**
+ * 针对功能状态色（危险红 / 成功绿 / 警告黄）做基于当前底色的自动可读性校准
+ */
+function adaptSemanticColor(baseRgb, bgRgb, isDark, minRatio = 3.8) {
+    if (contrastRatio(baseRgb, bgRgb) >= minRatio) return baseRgb;
+    const pole = isDark ? [255, 225, 225] : [35, 18, 18];
+    for (let step = 1; step <= 10; step++) {
+        const candidate = mixRgb(baseRgb, pole, (step / 10) * 0.75);
+        if (contrastRatio(candidate, bgRgb) >= minRatio) return candidate;
+    }
+    return ensureContrastRgb(baseRgb, bgRgb, minRatio, isDark);
+}
+
+/**
+ * 纯自动跟随酒馆主题 + 智能防透明 & 防相近色自适应：
+ * 1. 全透明 / 半透明毛玻璃背景 → 自动用安全实底补足不透明度，保留原主题色调但绝不透出底下聊天字；
+ * 2. 背景与文字颜色过于相近 / 中灰尴尬底 → 自动渐进拉开对比度，主文字 >= 5.5:1、次级提示字 >= 3.6:1。
+ */
+function computeThemeVariables() {
+    const now = Date.now();
+    if (cachedThemeVars && now - cachedThemeAt < 3000) return cachedThemeVars;
+
+    const bodyCs = document.body ? getComputedStyle(document.body) : null;
+    const rootCs = document.documentElement ? getComputedStyle(document.documentElement) : null;
+    const pus = getSTContext()?.powerUserSettings || {};
+    const readVar = (name) => bodyCs?.getPropertyValue(name)?.trim() || rootCs?.getPropertyValue(name)?.trim() || '';
+
+    const bgCandidates = [
+        readVar('--SmartThemeBlurTintColor'),
+        pus.blur_tint_color,
+        readVar('--SmartThemeChatTintColor'),
+        pus.chat_tint_color,
+        bodyCs?.backgroundColor,
+    ];
+    let pBg = null;
+    for (const raw of bgCandidates) {
+        const parsed = parseRgbNumbers(raw, document);
+        if (parsed && parsed[3] > 0.02) {
+            pBg = parsed;
+            if (parsed[3] >= 0.18) break;
+        }
+    }
+
+    const rawText = readVar('--SmartThemeBodyColor') || pus.main_text_color || bodyCs?.color || '';
+    const pText = parseRgbNumbers(rawText, document);
+
+    const isDark = pBg && pBg[3] >= 0.18
+        ? luminance(pBg) < 0.46
+        : pText && pText[3] >= 0.25
+            ? luminance(pText) > 0.5
+            : Boolean(globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches);
+
+    const solidBase = isDark ? [22, 24, 31] : [248, 247, 244];
+    let bgRgb = (!pBg || pBg[3] < 0.25)
+        ? (pBg ? mixRgb(solidBase, pBg, 0.32) : solidBase)
+        : mixRgb(solidBase, pBg, Math.max(pBg[3], 0.84));
+    bgRgb = stabilizeMidtoneBg(bgRgb, isDark);
+
+    const fallbackText = isDark ? [236, 240, 246] : [30, 31, 35];
+    const rawTextRgb = pText && pText[3] > 0.25 ? [pText[0], pText[1], pText[2]] : fallbackText;
+    const textRgb = ensureContrastRgb(rawTextRgb, bgRgb, 5.5, isDark);
+    const mutedRgb = ensureContrastRgb(mixRgb(textRgb, bgRgb, 0.34), bgRgb, 3.6, isDark);
+    const borderRgb = mixRgb(bgRgb, textRgb, isDark ? 0.19 : 0.16);
+
+    const dangerRgb = adaptSemanticColor(isDark ? [240, 102, 90] : [198, 54, 43], bgRgb, isDark);
+    const goodRgb = adaptSemanticColor(isDark ? [62, 198, 145] : [25, 132, 92], bgRgb, isDark);
+    const warnRgb = adaptSemanticColor(isDark ? [238, 174, 72] : [172, 108, 14], bgRgb, isDark);
+
+    const solidStr = `rgb(${bgRgb[0]}, ${bgRgb[1]}, ${bgRgb[2]})`;
+    cachedThemeVars = {
+        '--sts-bg': solidStr,
+        '--sts-bg-solid': solidStr,
+        '--sts-text': `rgb(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]})`,
+        '--sts-muted': `rgb(${mutedRgb[0]}, ${mutedRgb[1]}, ${mutedRgb[2]})`,
+        '--sts-border': `rgb(${borderRgb[0]}, ${borderRgb[1]}, ${borderRgb[2]})`,
+        '--sts-surface': `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, ${isDark ? 0.07 : 0.05})`,
+        '--sts-surface-hover': `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, ${isDark ? 0.13 : 0.095})`,
+        '--sts-danger': `rgb(${dangerRgb[0]}, ${dangerRgb[1]}, ${dangerRgb[2]})`,
+        '--sts-good': `rgb(${goodRgb[0]}, ${goodRgb[1]}, ${goodRgb[2]})`,
+        '--sts-warn': `rgb(${warnRgb[0]}, ${warnRgb[1]}, ${warnRgb[2]})`,
+    };
+    cachedThemeAt = now;
+    return cachedThemeVars;
+}
+
+export function applySafeThemeVariables(targetEl) {
+    if (typeof document === 'undefined' || !targetEl) return;
+    try {
+        const vars = computeThemeVariables();
+        for (const [k, v] of Object.entries(vars)) {
+            targetEl.style.setProperty(k, v);
+        }
+    } catch {
+        // 发生异常时保留 style.css 默认回退变量
+    }
+}
+
+/**
+ * 立即刷新当前所有打开的本插件弹窗配色
+ */
+export function refreshAllOpenModalThemes() {
+    cachedThemeVars = null;
+    cachedThemeAt = 0;
+    if (typeof document === 'undefined') return;
+    document.querySelectorAll('.sts-modal-overlay').forEach(applySafeThemeVariables);
+}
+
+/**
+ * 创建并打开模态框
+ */
+export function openModal({ id = '', title = '', size = '', withNavSlot = false, onClose = null } = {}) {
+    const openedAt = Date.now();
+    const overlay = document.createElement('div');
+    overlay.className = 'sts-modal-overlay';
+    if (id) overlay.id = id;
+    applySafeThemeVariables(overlay);
+
+    const modal = document.createElement('div');
+    modal.className = `sts-modal ${size === 'wide' ? 'sts-modal-wide' : size === 'compact' ? 'sts-modal-compact' : ''}`.trim();
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+
+    const header = document.createElement('div');
+    header.className = 'sts-modal-header';
+
+    const titleEl = document.createElement('h3');
+    titleEl.className = 'sts-modal-title';
+    titleEl.innerHTML = title;
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'sts-modal-close';
+    closeBtn.setAttribute('aria-label', '关闭窗口');
+    closeBtn.textContent = '×';
+
+    header.append(titleEl, closeBtn);
+    modal.appendChild(header);
+
+    let navSlot = null;
+    if (withNavSlot) {
+        navSlot = document.createElement('nav');
+        navSlot.className = 'sts-hub-nav';
+        modal.appendChild(navSlot);
+    }
+
+    const body = document.createElement('div');
+    body.className = 'sts-modal-body';
+
+    const footer = document.createElement('div');
+    footer.className = 'sts-modal-footer';
+
+    modal.append(body, footer);
+    overlay.append(modal);
+
+    let closed = false;
+    const previousFocus = document.activeElement;
+    function close() {
+        if (closed) return;
+        closed = true;
+        document.removeEventListener('keydown', onKeyDown, true);
+        overlay.remove();
+        // 关闭后把焦点还给触发按钮，便于键盘操作连续进行
+        try {
+            if (previousFocus?.isConnected && typeof previousFocus.focus === 'function') {
+                previousFocus.focus({ preventScroll: true });
+            }
+        } catch {}
+        if (typeof onClose === 'function') onClose();
+    }
+
+    function onKeyDown(e) {
+        if (e.key === 'Escape') {
+            const allOverlays = document.querySelectorAll('.sts-modal-overlay');
+            if (allOverlays[allOverlays.length - 1] !== overlay) return;
+            // 捕获阶段拦截，避免同时触发酒馆自身的 Esc 关闭面板逻辑
+            e.stopPropagation();
+            e.preventDefault();
+            close();
+        }
+    }
+
+    closeBtn.onclick = close;
+
+    // 关键：酒馆 public/script.js 在 $('html').on('touchstart mousedown', ...) 上监听所有不在 .openDrawer 内的点击，
+    // 一旦事件冒泡到 <html>，就会把未固定的顶部下拉抽屉（扩展页、世界书、预设、设置、角色列表）自动收起！
+    // 由于本弹窗挂在 documentElement 下（不在 .openDrawer 内），必须在 overlay 冒泡阶段阻断 mousedown / touchstart / click 向 html 传播。
+    const stopReachingHtml = (e) => e.stopPropagation();
+    overlay.addEventListener('mousedown', stopReachingHtml);
+    overlay.addEventListener('touchstart', stopReachingHtml, { passive: true });
+
+    // 严格防止触发按钮的合成 click 穿透误触背景秒关：必须 pointerdown 起点也是 overlay 且超过 180ms 保护期
+    let pointerDownOnBackdrop = false;
+    overlay.addEventListener('pointerdown', (e) => {
+        pointerDownOnBackdrop = (e.target === overlay);
+        e.stopPropagation();
+    });
+    overlay.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (Date.now() - openedAt < 180) return;
+        if (pointerDownOnBackdrop && e.target === overlay) {
+            close();
+        }
+        pointerDownOnBackdrop = false;
+    });
+
+    document.addEventListener('keydown', onKeyDown, true);
+
+    // 挂载到 documentElement 以绕开部分美化主题加在 body 上的 transform / filter 层叠上下文污染
+    (document.documentElement || document.body).appendChild(overlay);
+    modal.tabIndex = -1;
+    try { modal.focus({ preventScroll: true }); } catch {}
+    return {
+        overlay,
+        modal,
+        navSlot,
+        body,
+        footer,
+        close,
+        setTitle: (html) => { titleEl.innerHTML = html; },
+    };
+}
+
+/**
+ * Promise 化的轻量二次确认弹窗
+ */
+export function confirmModal({ title = '请确认操作', messageHtml = '', confirmText = '确认', cancelText = '取消', danger = false } = {}) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            resolve(val);
+        };
+        const { body, footer, close } = openModal({
+            title,
+            size: 'compact',
+            onClose: () => finish(false),
+        });
+
+        body.innerHTML = `<div class="sts-confirm-msg">${messageHtml}</div>`;
+
+        const actions = document.createElement('div');
+        actions.className = 'sts-footer-actions';
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'sts-btn';
+        cancelBtn.textContent = cancelText;
+        cancelBtn.onclick = () => {
+            finish(false);
+            close();
+        };
+
+        const okBtn = document.createElement('button');
+        okBtn.type = 'button';
+        okBtn.className = `sts-btn ${danger ? 'sts-btn-danger' : 'sts-btn-primary'}`;
+        okBtn.textContent = confirmText;
+        okBtn.onclick = () => {
+            finish(true);
+            close();
+        };
+
+        actions.append(cancelBtn, okBtn);
+        footer.append(actions);
+        // 危险操作默认聚焦「取消」，防止回车误确认
+        try { (danger ? cancelBtn : okBtn).focus({ preventScroll: true }); } catch {}
+    });
+}
+
+/**
+ * 在指定容器内原地渲染三重防误触「多选批量删除」视图
+ */
+export function renderMultiDeleteView(bodyEl, footerEl, {
+    subtitle = '',
+    items = [],
+    filters = [],
+    extraHeaderActions = null,
+    renderRowExtraActions = null,
+    extraFooterButtons = null,
+    onClose = null,
+    onDelete,
+    onReload = null,
+    onSelectionChange = null,
+}) {
+    const selected = new Set();
+    let unlockInUse = false;
+    let searchQuery = '';
+    let activeFilter = filters[0]?.value || 'all';
+    let busy = false;
+
+    bodyEl.replaceChildren();
+    footerEl.replaceChildren();
+
+    const stage = document.createElement('div');
+    stage.className = 'sts-view-stage';
+
+    if (subtitle) {
+        const subEl = document.createElement('div');
+        subEl.className = 'sts-alert';
+        subEl.innerHTML = subtitle;
+        stage.appendChild(subEl);
+    }
+
+    if (extraHeaderActions instanceof HTMLElement) {
+        stage.appendChild(extraHeaderActions);
+    }
+
+    const PAGE_SIZE = 120;
+    let renderLimit = PAGE_SIZE;
+
+    if (filters.length > 1) {
+        const tabsEl = document.createElement('div');
+        tabsEl.className = 'sts-tabs';
+        for (const f of filters) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = `sts-tab ${f.value === activeFilter ? 'active' : ''}`;
+            btn.textContent = f.label;
+            btn.onclick = () => {
+                activeFilter = f.value;
+                renderLimit = PAGE_SIZE;
+                for (const c of tabsEl.children) c.classList.remove('active');
+                btn.classList.add('active');
+                renderList();
+            };
+            tabsEl.appendChild(btn);
+        }
+        stage.appendChild(tabsEl);
+    }
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'sts-toolbar';
+
+    const searchInput = document.createElement('input');
+    searchInput.type = 'search';
+    searchInput.className = 'sts-input sts-search';
+    searchInput.placeholder = '🔍 搜索名称…';
+    searchInput.oninput = () => {
+        searchQuery = searchInput.value.trim().toLowerCase();
+        renderLimit = PAGE_SIZE;
+        renderList();
+    };
+
+    const selectVisibleBtn = document.createElement('button');
+    selectVisibleBtn.type = 'button';
+    selectVisibleBtn.className = 'sts-btn sts-btn-sm';
+    selectVisibleBtn.textContent = '全选当前';
+
+    const clearSelBtn = document.createElement('button');
+    clearSelBtn.type = 'button';
+    clearSelBtn.className = 'sts-btn sts-btn-sm';
+    clearSelBtn.textContent = '清空';
+
+    toolbar.append(searchInput, selectVisibleBtn, clearSelBtn);
+    stage.appendChild(toolbar);
+
+    const hasInUseItems = items.some(it => (it.inUse || it.userLocked) && !it.systemLocked);
+    if (hasInUseItems) {
+        const lockRow = document.createElement('label');
+        lockRow.className = 'sts-row sts-hint sts-lock-toggle';
+        const lockBox = document.createElement('input');
+        lockBox.type = 'checkbox';
+        lockBox.checked = false;
+        lockBox.onchange = () => {
+            unlockInUse = lockBox.checked;
+            if (!unlockInUse) {
+                for (const it of items) {
+                    if (it.inUse || it.userLocked) selected.delete(it.id);
+                }
+            }
+            renderList();
+        };
+        const lockSpan = document.createElement('span');
+        lockSpan.textContent = '解除使用中 / 已上锁项目的勾选保护';
+        lockRow.append(lockBox, lockSpan);
+        stage.appendChild(lockRow);
+    }
+
+    const listEl = document.createElement('div');
+    listEl.className = 'sts-list';
+    stage.appendChild(listEl);
+    bodyEl.appendChild(stage);
+
+    const statusSpan = document.createElement('span');
+    statusSpan.className = 'sts-footer-status';
+
+    const actions = document.createElement('div');
+    actions.className = 'sts-footer-actions';
+
+    if (Array.isArray(extraFooterButtons)) {
+        for (const btn of extraFooterButtons) {
+            if (btn instanceof HTMLElement) actions.appendChild(btn);
+        }
+    }
+
+    if (typeof onClose === 'function') {
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'sts-btn';
+        cancelBtn.textContent = '关闭';
+        cancelBtn.onclick = onClose;
+        actions.appendChild(cancelBtn);
+    }
+
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.className = 'sts-btn sts-btn-danger';
+    deleteBtn.disabled = true;
+    actions.appendChild(deleteBtn);
+
+    footerEl.append(statusSpan, actions);
+
+    function getFilteredItems() {
+        return items.filter(it => {
+            if (activeFilter !== 'all' && it.filterGroup !== activeFilter) return false;
+            if (searchQuery) {
+                const hay = `${it.name} ${it.sub || ''}`.toLowerCase();
+                if (!hay.includes(searchQuery)) return false;
+            }
+            return true;
+        });
+    }
+
+    function isSelectable(it) {
+        if (it.systemLocked) return false;
+        if (it.userLocked && !unlockInUse) return false;
+        if (it.inUse && !unlockInUse) return false;
+        return true;
+    }
+
+    function updateFooter() {
+        const count = selected.size;
+        statusSpan.textContent = `共 ${items.length} 项 · 已选 ${count} 项`;
+        deleteBtn.textContent = count > 0 ? `删除选中 (${count})` : '删除选中';
+        deleteBtn.disabled = busy || count === 0;
+        onSelectionChange?.([...selected]);
+    }
+
+    function renderList() {
+        listEl.replaceChildren();
+        const visible = getFilteredItems();
+        if (!visible.length) {
+            const empty = document.createElement('div');
+            empty.className = 'sts-empty';
+            empty.textContent = items.length ? '无匹配项' : '列表为空，暂无可清理项目 🎉';
+            listEl.appendChild(empty);
+            updateFooter();
+            return;
+        }
+
+        const frag = document.createDocumentFragment();
+        const slice = visible.length > renderLimit ? visible.slice(0, renderLimit) : visible;
+
+        for (const it of slice) {
+            const row = document.createElement('div');
+            row.className = 'sts-list-item';
+            const canPick = isSelectable(it);
+            if (!canPick) row.classList.add('is-locked');
+            if (selected.has(it.id)) row.classList.add('is-selected');
+
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = selected.has(it.id);
+            cb.disabled = busy || !canPick;
+            cb.onchange = () => {
+                if (cb.checked) selected.add(it.id);
+                else selected.delete(it.id);
+                row.classList.toggle('is-selected', cb.checked);
+                updateFooter();
+            };
+
+            const main = document.createElement('div');
+            main.className = 'sts-list-main';
+            main.style.cursor = canPick ? 'pointer' : 'default';
+            main.onclick = () => {
+                if (busy || !canPick) return;
+                cb.checked = !cb.checked;
+                cb.onchange();
+            };
+
+            const titleLine = document.createElement('div');
+            titleLine.className = 'sts-list-title';
+            const nameSpan = document.createElement('span');
+            nameSpan.textContent = it.name;
+            titleLine.appendChild(nameSpan);
+
+            for (const b of it.badges || []) {
+                const badge = document.createElement('span');
+                badge.className = `sts-badge ${b.type ? 'sts-badge-' + b.type : ''}`;
+                badge.textContent = b.text;
+                titleLine.appendChild(badge);
+            }
+
+            main.appendChild(titleLine);
+            if (it.sub) {
+                const subLine = document.createElement('div');
+                subLine.className = 'sts-list-sub';
+                subLine.textContent = it.sub;
+                main.appendChild(subLine);
+            }
+
+            row.append(cb, main);
+            if (typeof renderRowExtraActions === 'function') {
+                const extraNode = renderRowExtraActions(it, () => {
+                    if (!isSelectable(it)) selected.delete(it.id);
+                    renderList();
+                });
+                if (extraNode) row.appendChild(extraNode);
+            }
+            frag.appendChild(row);
+        }
+
+        if (visible.length > renderLimit) {
+            const moreBtn = document.createElement('button');
+            moreBtn.type = 'button';
+            moreBtn.className = 'sts-btn sts-btn-sm';
+            moreBtn.style.cssText = 'width:100%;justify-content:center;margin-top:4px;';
+            moreBtn.textContent = `加载更多（已显示 ${slice.length} / ${visible.length} 项）`;
+            moreBtn.onclick = () => {
+                renderLimit += PAGE_SIZE;
+                renderList();
+            };
+            frag.appendChild(moreBtn);
+        }
+
+        listEl.appendChild(frag);
+        updateFooter();
+    }
+
+    selectVisibleBtn.onclick = () => {
+        if (busy) return;
+        for (const it of getFilteredItems()) {
+            if (isSelectable(it)) selected.add(it.id);
+        }
+        renderList();
+    };
+
+    clearSelBtn.onclick = () => {
+        if (busy) return;
+        selected.clear();
+        renderList();
+    };
+
+    deleteBtn.onclick = async () => {
+        if (busy || !selected.size) return;
+        const chosenItems = items.filter(it => selected.has(it.id));
+        const previewNames = chosenItems.slice(0, 15).map(it => `<li>${escapeHtml(it.name)}</li>`).join('');
+        const moreText = chosenItems.length > 15 ? `<li>…等共 ${chosenItems.length} 项</li>` : '';
+
+        const ok = await confirmModal({
+            title: '⚠️ 确认永久删除',
+            messageHtml: `即将彻底删除以下 <strong>${chosenItems.length}</strong> 项，不可恢复：<ul style="margin:8px 0;padding-left:20px;max-height:170px;overflow:auto;">${previewNames}${moreText}</ul>确认继续？`,
+            confirmText: `确认删除 (${chosenItems.length})`,
+            danger: true,
+        });
+        if (!ok) return;
+
+        busy = true;
+        deleteBtn.disabled = true;
+        deleteBtn.textContent = '删除中…';
+        try {
+            await onDelete(chosenItems.map(it => it.id), chosenItems);
+            if (typeof onReload === 'function') {
+                await onReload();
+            } else if (typeof onClose === 'function') {
+                onClose();
+            }
+        } catch (err) {
+            // 按钮回调不在 safeAsync 包装内，必须自行兜底，避免未处理的 Promise 拒绝
+            console.error('[ST-Slimmer] 批量删除失败:', err);
+            notify('error', `删除失败：${err?.message || err}`);
+        } finally {
+            busy = false;
+            updateFooter();
+        }
+    };
+
+    renderList();
+    return { getSelectedIds: () => [...selected], rerender: renderList };
+}
+
+/**
+ * 构建带复选框的表单选项行（供预设、世界书、角色卡迁移向导共用）
+ */
+export function createCheckboxRow(text, checked = false) {
+    const lbl = document.createElement('label');
+    lbl.className = 'sts-row';
+    lbl.style.cursor = 'pointer';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = Boolean(checked);
+    lbl.append(cb, document.createTextNode(text));
+    return { lbl, cb };
+}
