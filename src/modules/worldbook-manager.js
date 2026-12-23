@@ -8,12 +8,12 @@
 
 import {
     apiPost,
-    bindFileInputInterceptor,
     escapeHtml,
     getSTContext,
     nextFrame,
     notify,
     resumeNativeFileInput,
+    safeAsync,
     safeImport,
 } from '../core/context.js';
 import { getSettings } from '../core/settings.js';
@@ -22,16 +22,13 @@ import {
     getWorldbookEntriesList,
     getWorldbookEntrySignature,
     isSameResourceName,
+    normalizeSkeletonName,
 } from '../core/similarity.js';
-import { createCheckboxRow, openModal, renderMultiDeleteView } from '../core/ui-modal.js';
+import { createCheckItem, openModal, renderMultiDeleteView } from '../core/ui-modal.js';
 
 const WORLD_INFO_MODULE = '../../../../../world-info.js';
 const POWER_USER_MODULE = '../../../../../power-user.js';
 
-/** 酒馆世界书导入 file input 的 id */
-const WORLD_IMPORT_INPUT_IDS = new Set(['world_import_file']);
-/** 仅拦截酒馆原生 JSON 世界书；PNG 内嵌书等交由原生流程处理 */
-const WORLD_IMPORT_EXT_RE = /\.(json|lorebook|world)$/i;
 /** 导入查重时并发拉取旧世界书的数量 */
 const SCAN_CONCURRENCY = 6;
 
@@ -309,54 +306,98 @@ function findInEntryLookup(lookup, entry) {
 
 /** 旧书条目在「迁移勾选」中使用的唯一键 */
 function getEntryCarryKey(entry) {
-    return String(entry?.uid ?? entry?.comment ?? '');
+    if (entry?.uid !== undefined && entry?.uid !== null && entry?.uid !== '') {
+        return `uid:${entry.uid}`;
+    }
+    if (entry?.id !== undefined && entry?.id !== null && entry?.id !== '') {
+        return `id:${entry.id}`;
+    }
+    const sig = getWorldbookEntrySignature(entry);
+    return `sig:${sig.rawTitle}@@${sig.keys}@@${String(entry?.content || '').slice(0, 32)}`;
+}
+
+export function findModifiedMatchingWorldbookEntries(newBookData, oldBookData) {
+    const oldLookup = buildEntryLookup(getWorldbookEntriesList(oldBookData));
+    const diffs = [];
+    for (const ne of getWorldbookEntriesList(newBookData)) {
+        const matched = findInEntryLookup(oldLookup, ne);
+        if (!matched) continue;
+        const nText = String(ne.content || '').trim();
+        const oText = String(matched.content || '').trim();
+        if (nText !== oText && (nText || oText)) {
+            diffs.push({ key: getEntryCarryKey(ne), newEntry: ne, oldEntry: matched });
+        }
+    }
+    return diffs;
+}
+
+function appendEntriesToWorldbook(targetBook, entriesToAppend) {
+    const curList = getWorldbookEntriesList(targetBook);
+    let maxUid = curList.reduce((m, e) => Math.max(m, Number(e.uid) || 0), -1);
+    if (!Array.isArray(targetBook.entries)) {
+        for (const k of Object.keys(targetBook.entries)) {
+            const n = Number(k);
+            if (Number.isFinite(n)) maxUid = Math.max(maxUid, n);
+        }
+    }
+    for (const src of entriesToAppend) {
+        maxUid++;
+        const copy = structuredClone(src);
+        copy.uid = maxUid;
+        if (Array.isArray(targetBook.entries)) {
+            targetBook.entries.push(copy);
+        } else {
+            targetBook.entries[String(maxUid)] = copy;
+        }
+    }
 }
 
 /**
- * 将旧世界书的条目开关状态 (disable / constant) 及旧书独有条目合并进新世界书数据
+ * 双向合并世界书数据：
+ * - direction === 'new_base': 以新书为底，继承旧开关/常驻、可选保留旧手改正文与旧书独有条目
+ * - direction === 'old_base': 以旧书为底（100% 保留原有内容），仅并入勾选的新书新增条目
  */
 export function mergeWorldbookData(newBookData, oldBookData, {
+    direction = 'new_base',
     inheritSwitchState = true,
     carryEntryUids = new Set(),
+    keepOldContentKeys = new Set(),
+    carryNewEntryUids = new Set(),
 } = {}) {
+    if (direction === 'old_base') {
+        const clonedOld = structuredClone(oldBookData || { entries: {} });
+        if (!clonedOld.entries || typeof clonedOld.entries !== 'object') clonedOld.entries = {};
+        if (carryNewEntryUids && carryNewEntryUids.size > 0) {
+            const uniqueNew = findUniqueOldWorldbookEntries(clonedOld, newBookData)
+                .filter(ne => carryNewEntryUids.has(getEntryCarryKey(ne)));
+            appendEntriesToWorldbook(clonedOld, uniqueNew);
+        }
+        return clonedOld;
+    }
+
     const clonedNew = structuredClone(newBookData || { entries: {} });
     if (!clonedNew.entries || typeof clonedNew.entries !== 'object') clonedNew.entries = {};
     const newEntriesArr = getWorldbookEntriesList(clonedNew);
     const oldEntriesArr = getWorldbookEntriesList(oldBookData);
+    const oldLookup = oldEntriesArr.length ? buildEntryLookup(oldEntriesArr) : null;
 
-    if (inheritSwitchState && oldEntriesArr.length) {
-        const oldLookup = buildEntryLookup(oldEntriesArr);
+    if (oldLookup) {
         for (const ne of newEntriesArr) {
             const matchedOld = findInEntryLookup(oldLookup, ne);
-            if (matchedOld) {
+            if (!matchedOld) continue;
+            if (inheritSwitchState) {
                 if (typeof matchedOld.disable === 'boolean') ne.disable = matchedOld.disable;
                 if (typeof matchedOld.constant === 'boolean') ne.constant = matchedOld.constant;
+            }
+            if (keepOldContentKeys && keepOldContentKeys.has(getEntryCarryKey(ne))) {
+                ne.content = matchedOld.content;
             }
         }
     }
 
-    // 找出勾选要迁移的旧书独有条目并追加
     if (carryEntryUids && carryEntryUids.size > 0) {
-        let maxUid = newEntriesArr.reduce((m, e) => Math.max(m, Number(e.uid) || 0), -1);
-        if (!Array.isArray(clonedNew.entries)) {
-            // 防止 entries 的键与 uid 不一致时新 uid 撞上已有键
-            for (const k of Object.keys(clonedNew.entries)) {
-                const n = Number(k);
-                if (Number.isFinite(n)) maxUid = Math.max(maxUid, n);
-            }
-        }
-
-        for (const oe of oldEntriesArr) {
-            if (!carryEntryUids.has(getEntryCarryKey(oe))) continue;
-            maxUid++;
-            const copy = structuredClone(oe);
-            copy.uid = maxUid;
-            if (Array.isArray(clonedNew.entries)) {
-                clonedNew.entries.push(copy);
-            } else {
-                clonedNew.entries[String(maxUid)] = copy;
-            }
-        }
+        const pickedOld = oldEntriesArr.filter(oe => carryEntryUids.has(getEntryCarryKey(oe)));
+        appendEntriesToWorldbook(clonedNew, pickedOld);
     }
 
     return clonedNew;
@@ -379,17 +420,18 @@ export function findUniqueOldWorldbookEntries(newBookData, oldBookData) {
  * （主书 extensions.world 与附加书 charLore 均会改绑）
  */
 export async function relinkCharactersFromOldWorldToNew(oldWorldName, newWorldName) {
-    if (!oldWorldName || !newWorldName || oldWorldName === newWorldName) return 0;
+    if (!oldWorldName || !newWorldName || isSameResourceName(oldWorldName, newWorldName)) return 0;
     // 懒加载角色缺少 extensions.world，必须先补全，否则会漏改绑
     await ensureAllCharactersLoaded();
     const ctx = getSTContext();
     const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
     const currentChar = ctx?.characterId != null ? characters[ctx.characterId] : null;
+    const isOldBook = (name) => isSameResourceName(name, oldWorldName);
     let updatedCount = 0;
 
     for (const char of characters) {
         const curWorld = char?.data?.extensions?.world || char?.extensions?.world;
-        if (curWorld !== oldWorldName || !char?.avatar) continue;
+        if (!isOldBook(curWorld) || !char?.avatar) continue;
         try {
             await apiPost('/api/characters/merge-attributes', {
                 avatar: char.avatar,
@@ -415,16 +457,16 @@ export async function relinkCharactersFromOldWorldToNew(oldWorldName, newWorldNa
     const charLore = Array.isArray(wiMod?.world_info?.charLore) ? wiMod.world_info.charLore : [];
     let settingsChanged = false;
     for (const entry of charLore) {
-        if (!Array.isArray(entry?.extraBooks) || !entry.extraBooks.includes(oldWorldName)) continue;
-        entry.extraBooks = [...new Set(entry.extraBooks.map(b => (b === oldWorldName ? newWorldName : b)))];
+        if (!Array.isArray(entry?.extraBooks) || !entry.extraBooks.some(isOldBook)) continue;
+        entry.extraBooks = [...new Set(entry.extraBooks.map(b => (isOldBook(b) ? newWorldName : b)))];
         settingsChanged = true;
         updatedCount++;
     }
 
     // 3. 全局启用世界书 (selected_world_info) 无缝改绑
     const globalList = wiMod?.selected_world_info;
-    if (Array.isArray(globalList) && globalList.includes(oldWorldName)) {
-        const nextGlobal = [...new Set(globalList.map(b => (b === oldWorldName ? newWorldName : b)))];
+    if (Array.isArray(globalList) && globalList.some(isOldBook)) {
+        const nextGlobal = [...new Set(globalList.map(b => (isOldBook(b) ? newWorldName : b)))];
         globalList.splice(0, globalList.length, ...nextGlobal);
         settingsChanged = true;
         updatedCount++;
@@ -434,14 +476,14 @@ export async function relinkCharactersFromOldWorldToNew(oldWorldName, newWorldNa
     const puMod = await safeImport(POWER_USER_MODULE);
     const powerUser = puMod?.power_user || ctx?.powerUserSettings;
     if (powerUser && typeof powerUser === 'object') {
-        if (powerUser.persona_description_lorebook === oldWorldName) {
+        if (isOldBook(powerUser.persona_description_lorebook)) {
             powerUser.persona_description_lorebook = newWorldName;
             settingsChanged = true;
             updatedCount++;
         }
         if (powerUser.persona_descriptions && typeof powerUser.persona_descriptions === 'object') {
             for (const desc of Object.values(powerUser.persona_descriptions)) {
-                if (desc && typeof desc === 'object' && desc.lorebook === oldWorldName) {
+                if (desc && typeof desc === 'object' && isOldBook(desc.lorebook)) {
                     desc.lorebook = newWorldName;
                     settingsChanged = true;
                     updatedCount++;
@@ -451,7 +493,7 @@ export async function relinkCharactersFromOldWorldToNew(oldWorldName, newWorldNa
     }
 
     // 5. 当前打开会话绑定世界书无缝改绑
-    if (ctx?.chatMetadata && ctx.chatMetadata.world_info === oldWorldName) {
+    if (ctx?.chatMetadata && isOldBook(ctx.chatMetadata.world_info)) {
         ctx.chatMetadata.world_info = newWorldName;
         updatedCount++;
         try {
@@ -499,11 +541,11 @@ export async function renderWorldbookCleanupView(bodyEl, footerEl, { onClose } =
 
         const badges = [];
         if (isDefault) badges.push({ text: '默认', type: '' });
-        if (info.isGlobal) badges.push({ text: '🌐 全局', type: 'em' });
-        if (info.personas.length) badges.push({ text: `👤 人设(${info.personas.length})`, type: 'em' });
-        if (info.isChatBound) badges.push({ text: '💬 当前会话', type: 'good' });
-        if (info.mainChars.length) badges.push({ text: `📘 主书(${info.mainChars.length})`, type: 'good' });
-        if (info.extraChars.length) badges.push({ text: `📙 附书(${info.extraChars.length})`, type: 'warn' });
+        if (info.isGlobal) badges.push({ text: '全局', type: 'em' });
+        if (info.personas.length) badges.push({ text: `人设(${info.personas.length})`, type: 'em' });
+        if (info.isChatBound) badges.push({ text: '当前会话', type: 'good' });
+        if (info.mainChars.length) badges.push({ text: `主书(${info.mainChars.length})`, type: 'good' });
+        if (info.extraChars.length) badges.push({ text: `附书(${info.extraChars.length})`, type: 'warn' });
         if (!hasAnyLink && !isDefault) badges.push({ text: '未绑定', type: '' });
 
         const subParts = [];
@@ -527,13 +569,80 @@ export async function renderWorldbookCleanupView(bodyEl, footerEl, { onClose } =
     items.sort((a, b) => Number(a.inUse) - Number(b.inUse) || a.name.localeCompare(b.name));
     const countGroup = (g) => items.filter(i => i.filterGroup === g).length;
 
+    // 0ms 按去版本号骨架名识别馆内已共存的同源多版本世界书组（不发额外请求，点击合并时才拉取对应书内容）
+    const bySkeleton = new Map();
+    for (const it of items) {
+        if (it.systemLocked) continue;
+        const sk = normalizeSkeletonName(it.name);
+        if (!sk || sk.length < 2) continue;
+        if (!bySkeleton.has(sk)) bySkeleton.set(sk, []);
+        bySkeleton.get(sk).push(it.name);
+    }
+    const sameSeriesPairs = [];
+    for (const [, names] of bySkeleton) {
+        if (names.length < 2) continue;
+        const sorted = [...names].sort((a, b) => a.localeCompare(b));
+        for (let i = 0; i < sorted.length - 1; i++) {
+            sameSeriesPairs.push({ oldName: sorted[i], newName: sorted[sorted.length - 1] });
+        }
+    }
+
+    let extraHeaderActions = null;
+    if (sameSeriesPairs.length > 0) {
+        extraHeaderActions = document.createElement('div');
+        extraHeaderActions.className = 'sts-row';
+        extraHeaderActions.style.cssText = 'justify-content:space-between;margin-bottom:8px;';
+        const tipSpan = document.createElement('span');
+        tipSpan.className = 'sts-hint';
+        tipSpan.textContent = `检测到 ${sameSeriesPairs.length} 组同名/多版本世界书`;
+        const mergeBtn = document.createElement('button');
+        mergeBtn.type = 'button';
+        mergeBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
+        mergeBtn.innerHTML = `<i class="fa-solid fa-layer-group"></i><span>合并同源世界书 (${sameSeriesPairs.length})</span>`;
+        mergeBtn.onclick = safeAsync(async () => {
+            mergeBtn.disabled = true;
+            try {
+                const uniqueNames = [...new Set(sameSeriesPairs.flatMap(p => [p.newName, p.oldName]))];
+                const bookCache = new Map();
+                let cursor = 0;
+                const worker = async () => {
+                    while (cursor < uniqueNames.length) {
+                        const bName = uniqueNames[cursor++];
+                        bookCache.set(bName, await fetchSingleWorldbookData(bName));
+                    }
+                };
+                await Promise.all(Array.from({ length: Math.min(SCAN_CONCURRENCY, uniqueNames.length) }, worker));
+
+                const loadedPairs = sameSeriesPairs.map((p) => {
+                    const newData = bookCache.get(p.newName);
+                    const oldData = bookCache.get(p.oldName);
+                    const sim = evaluateWorldbookSimilarity(newData, p.newName, oldData, p.oldName);
+                    return { newName: p.newName, newBookData: newData, name: p.oldName, data: oldData, sim };
+                });
+                const decision = await openWorldbookSimilarityModal({
+                    newName: loadedPairs[0].newName,
+                    newBookData: loadedPairs[0].newBookData,
+                    candidates: loadedPairs,
+                    isImport: false,
+                });
+                if (decision.action === 'coexist') return;
+                await applyWorldbookMergeDecision(decision, { isImport: false });
+                await renderWorldbookCleanupView(bodyEl, footerEl, { onClose });
+            } finally {
+                mergeBtn.disabled = false;
+            }
+        }, '同源世界书合并失败');
+        extraHeaderActions.append(tipSpan, mergeBtn);
+    }
+
     renderMultiDeleteView(bodyEl, footerEl, {
-        subtitle: `共 <strong>${items.length}</strong> 本世界书：<strong>${orphanCount}</strong> 本闲置未绑定，<strong>${linkedCount}</strong> 本使用中（默认加锁保护）。`,
+        subtitle: `共 <strong>${items.length}</strong> 本：<strong>${orphanCount}</strong> 本未绑定，<strong>${linkedCount}</strong> 本使用中（已锁定）。`,
+        extraHeaderActions,
         filters: [
             { value: 'all', label: `全部 (${items.length})` },
-            { value: 'orphan', label: `🗑️ 未绑定 (${countGroup('orphan')})` },
-            { value: 'linked', label: `🔗 角色绑定 (${countGroup('linked')})` },
-            { value: 'global', label: `🌐 全局/人设 (${countGroup('global')})` },
+            { value: 'orphan', label: `未绑定 (${countGroup('orphan')})` },
+            { value: 'linked', label: `角色绑定 (${countGroup('linked')})` },
+            { value: 'global', label: `全局/人设 (${countGroup('global')})` },
         ],
         items,
         onClose,
@@ -557,14 +666,14 @@ export async function renderWorldbookCleanupView(bodyEl, footerEl, { onClose } =
 }
 
 export async function openWorldbookCleanupModal() {
-    const { body, footer, close } = openModal({ title: '🌍 世界书管理', size: 'wide' });
+    const { body, footer, close } = openModal({ id: 'sts-modal-worldbooks', title: '<i class="fa-solid fa-book-atlas"></i><span>世界书管理</span>', size: 'wide' });
     await renderWorldbookCleanupView(body, footer, { onClose: close });
 }
 
 /**
- * 弹窗询问如何处置相似旧世界书（覆盖删旧 / 合并开关与自建条目后删旧 / 共存保留）
+ * 同源世界书双向覆盖合并弹窗（导入拦截与面板同源组共用）
  */
-function openWorldbookSimilarityModal({ newName, newBookData, candidates }) {
+function openWorldbookSimilarityModal({ newName, newBookData, candidates, isImport = true }) {
     return new Promise((resolve) => {
         let settled = false;
         const finish = (res) => {
@@ -573,144 +682,318 @@ function openWorldbookSimilarityModal({ newName, newBookData, candidates }) {
             resolve(res);
         };
 
-        let chosenOld = candidates[0];
-        // 切换候选旧书重绘时保留用户已调整的选项
+        let chosenIdx = 0;
+        let swapped = false;
+        let direction = 'new_base'; // 'new_base' | 'old_base'
         let inheritSwitch = true;
         let relinkChars = true;
+        const carrySet = new Set();
+        const keepOldContentKeys = new Set();
+        const carryNewSet = new Set();
+        let newSetSeeded = false;
+        const resetSelections = () => {
+            carrySet.clear();
+            keepOldContentKeys.clear();
+            carryNewSet.clear();
+            newSetSeeded = false;
+        };
+
         const { body, footer, close } = openModal({
-            title: '🌍 发现相似 / 重复世界书',
+            id: 'sts-modal-worldbook-merge',
+            title: '<i class="fa-solid fa-layer-group"></i><span>同源世界书合并</span>',
             size: 'wide',
             onClose: () => finish({ action: 'coexist' }),
         });
 
         const renderContent = () => {
             body.replaceChildren();
-            const uniqueOldEntries = findUniqueOldWorldbookEntries(newBookData, chosenOld.data);
+            footer.replaceChildren();
 
-            const intro = document.createElement('div');
-            intro.className = 'sts-alert sts-alert-warn';
-            intro.innerHTML = `正在导入世界书 <strong>${escapeHtml(newName)}</strong>，检测到现有世界书中存在高度相似项（即使命名不同，内部条目也高度重合）：`;
-            body.appendChild(intro);
+            const cand = candidates[chosenIdx] || candidates[0];
+            const rawNewName = cand.newName || newName;
+            const rawNewData = cand.newBookData || newBookData;
+            const effNewName = swapped ? cand.name : rawNewName;
+            const effNewData = swapped ? cand.data : rawNewData;
+            const effOldName = swapped ? rawNewName : cand.name;
+            const effOldData = swapped ? rawNewData : cand.data;
+
+            const uniqueOldEntries = findUniqueOldWorldbookEntries(effNewData, effOldData);
+            const uniqueNewEntries = findUniqueOldWorldbookEntries(effOldData, effNewData);
+            const modifiedEntries = findModifiedMatchingWorldbookEntries(effNewData, effOldData);
+            if (!newSetSeeded) {
+                newSetSeeded = true;
+                for (const ne of uniqueNewEntries) carryNewSet.add(getEntryCarryKey(ne));
+            }
 
             const pickCard = document.createElement('div');
             pickCard.className = 'sts-card';
-            const pickTitle = document.createElement('div');
-            pickTitle.className = 'sts-section-title';
-            pickTitle.textContent = '匹配到的现有旧世界书';
-            const sel = document.createElement('select');
-            sel.className = 'sts-select';
-            sel.style.width = '100%';
-            candidates.forEach((cand, idx) => {
-                const o = document.createElement('option');
-                o.value = String(idx);
-                o.textContent = `${cand.name} —— ${cand.sim.reason}`;
-                if (cand === chosenOld) o.selected = true;
-                sel.appendChild(o);
-            });
-            sel.onchange = () => {
-                chosenOld = candidates[Number(sel.value)] || candidates[0];
-                renderContent();
-            };
-            pickCard.append(pickTitle, sel);
+            if (candidates.length > 1 || isImport) {
+                const sel = document.createElement('select');
+                sel.className = 'sts-select';
+                sel.style.cssText = 'width:100%;margin-bottom:6px;';
+                candidates.forEach((c, idx) => {
+                    const o = document.createElement('option');
+                    o.value = String(idx);
+                    const label = c.newName ? `${c.newName} ⇄ ${c.name}` : c.name;
+                    o.textContent = `${label}（${c.sim.reason}）`;
+                    if (idx === chosenIdx) o.selected = true;
+                    sel.appendChild(o);
+                });
+                sel.onchange = () => {
+                    chosenIdx = Number(sel.value) || 0;
+                    swapped = false;
+                    resetSelections();
+                    renderContent();
+                };
+                pickCard.appendChild(sel);
+            }
+
+            const roleRow = document.createElement('div');
+            roleRow.className = 'sts-row';
+            roleRow.style.justifyContent = 'space-between';
+            roleRow.innerHTML = `
+                <div style="font-size:13px;">
+                    <strong>新书</strong>：${escapeHtml(effNewName)} &nbsp;｜&nbsp;
+                    <strong>旧书</strong>：${escapeHtml(effOldName)}
+                </div>
+            `;
+            if (!isImport) {
+                const swapBtn = document.createElement('button');
+                swapBtn.type = 'button';
+                swapBtn.className = 'sts-btn sts-btn-sm';
+                swapBtn.textContent = '⇄ 互换新旧';
+                swapBtn.onclick = () => { swapped = !swapped; resetSelections(); renderContent(); };
+                roleRow.appendChild(swapBtn);
+            }
+            pickCard.appendChild(roleRow);
             body.appendChild(pickCard);
+
+            const dirTabs = document.createElement('div');
+            dirTabs.className = 'sts-tabs';
+            for (const [val, label] of [
+                ['new_base', '以新为主（删旧）'],
+                ['old_base', '以旧为主（删新）'],
+            ]) {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.className = `sts-tab ${direction === val ? 'active' : ''}`;
+                b.textContent = label;
+                b.onclick = () => { direction = val; renderContent(); };
+                dirTabs.appendChild(b);
+            }
+            body.appendChild(dirTabs);
 
             const optCard = document.createElement('div');
             optCard.className = 'sts-card';
-            const optTitle = document.createElement('div');
-            optTitle.className = 'sts-section-title';
-            optTitle.textContent = '迁移与清理选项（选择「合并并删旧」时生效）';
-            optCard.appendChild(optTitle);
 
-            const switchRow = createCheckboxRow('将旧世界书的条目启用/关闭开关状态与常驻状态覆盖继承到新世界书', inheritSwitch);
-            switchRow.cb.onchange = () => { inheritSwitch = switchRow.cb.checked; };
-            optCard.appendChild(switchRow.lbl);
+            if (direction === 'new_base') {
+                const checkGrid = document.createElement('div');
+                checkGrid.className = 'sts-check-grid';
+                optCard.appendChild(checkGrid);
 
-            const relinkRow = createCheckboxRow('自动将原来绑定旧世界书的角色卡（主书/附加书）无缝改绑到这本新世界书', relinkChars);
-            relinkRow.cb.onchange = () => { relinkChars = relinkRow.cb.checked; };
-            optCard.appendChild(relinkRow.lbl);
+                const switchRow = createCheckItem('继承旧条目开关与常驻', inheritSwitch);
+                switchRow.cb.onchange = () => { inheritSwitch = switchRow.cb.checked; };
+                checkGrid.appendChild(switchRow.lbl);
 
-            const carrySet = new Set();
-            if (uniqueOldEntries.length > 0) {
-                const uTitle = document.createElement('div');
-                uTitle.className = 'sts-section-title';
-                uTitle.style.marginTop = '10px';
-                uTitle.textContent = `检测到旧世界书中有 ${uniqueOldEntries.length} 个新书没有的独有条目（勾选可一并迁移至新书）：`;
-                optCard.appendChild(uTitle);
+                const relinkRow = createCheckItem('角色/人设改绑新书', relinkChars);
+                relinkRow.cb.onchange = () => { relinkChars = relinkRow.cb.checked; };
+                checkGrid.appendChild(relinkRow.lbl);
 
-                const uList = document.createElement('div');
-                uList.className = 'sts-list';
-                uList.style.maxHeight = '160px';
-                for (const ue of uniqueOldEntries) {
-                    const idKey = getEntryCarryKey(ue);
-                    const r = document.createElement('label');
-                    r.className = 'sts-list-item';
-                    r.style.cursor = 'pointer';
-                    const cb = document.createElement('input');
-                    cb.type = 'checkbox';
-                    cb.onchange = () => {
-                        if (cb.checked) carrySet.add(idKey);
-                        else carrySet.delete(idKey);
-                    };
-                    const keys = Array.isArray(ue.key) ? ue.key : (Array.isArray(ue.keys) ? ue.keys : []);
-                    const m = document.createElement('div');
-                    m.className = 'sts-list-main';
-                    m.innerHTML = `<div class="sts-list-title">${escapeHtml(ue.comment || '(无标题条目)')}</div><div class="sts-list-sub">触发词：${escapeHtml(keys.join(', ') || '无')}</div>`;
-                    r.append(cb, m);
-                    uList.appendChild(r);
+                if (uniqueOldEntries.length > 0) {
+                    const uTitle = document.createElement('div');
+                    uTitle.className = 'sts-section-title';
+                    uTitle.style.marginTop = '8px';
+                    uTitle.textContent = `旧书独有条目 (${uniqueOldEntries.length})`;
+                    optCard.appendChild(uTitle);
+
+                    const uList = document.createElement('div');
+                    uList.className = 'sts-list';
+                    uList.style.maxHeight = '145px';
+                    for (const ue of uniqueOldEntries) {
+                        const idKey = getEntryCarryKey(ue);
+                        const r = document.createElement('label');
+                        r.className = 'sts-list-item';
+                        r.style.cursor = 'pointer';
+                        const cb = document.createElement('input');
+                        cb.type = 'checkbox';
+                        cb.checked = carrySet.has(idKey);
+                        cb.onchange = () => {
+                            if (cb.checked) carrySet.add(idKey);
+                            else carrySet.delete(idKey);
+                        };
+                        const keys = Array.isArray(ue.key) ? ue.key : (Array.isArray(ue.keys) ? ue.keys : []);
+                        const m = document.createElement('div');
+                        m.className = 'sts-list-main';
+                        m.innerHTML = `<div class="sts-list-title">${escapeHtml(ue.comment || '(无标题)')}</div><div class="sts-list-sub">触发词：${escapeHtml(keys.join(', ') || '无')}</div>`;
+                        r.append(cb, m);
+                        uList.appendChild(r);
+                    }
+                    optCard.appendChild(uList);
                 }
-                optCard.appendChild(uList);
+
+                if (modifiedEntries.length > 0) {
+                    const modFold = document.createElement('details');
+                    modFold.style.marginTop = '8px';
+                    modFold.innerHTML = `<summary class="sts-hint">正文差异（${modifiedEntries.length} 条，勾选保留旧版）</summary>`;
+                    const mList = document.createElement('div');
+                    mList.className = 'sts-list';
+                    mList.style.cssText = 'margin-top:6px;max-height:140px;';
+                    for (const m of modifiedEntries) {
+                        const r = document.createElement('label');
+                        r.className = 'sts-list-item';
+                        r.style.cursor = 'pointer';
+                        const cb = document.createElement('input');
+                        cb.type = 'checkbox';
+                        cb.checked = keepOldContentKeys.has(m.key);
+                        cb.onchange = () => {
+                            if (cb.checked) keepOldContentKeys.add(m.key);
+                            else keepOldContentKeys.delete(m.key);
+                        };
+                        const main = document.createElement('div');
+                        main.className = 'sts-list-main';
+                        main.innerHTML = `<div class="sts-list-title">${escapeHtml(m.oldEntry.comment || m.key)}</div>`;
+                        r.append(cb, main);
+                        mList.appendChild(r);
+                    }
+                    modFold.appendChild(mList);
+                    optCard.appendChild(modFold);
+                }
+            } else {
+                const hint = document.createElement('div');
+                hint.className = 'sts-hint';
+                hint.textContent = '保留旧书全部条目与绑定，仅并入勾选新增项。';
+                optCard.appendChild(hint);
+
+                if (uniqueNewEntries.length > 0) {
+                    const nTitle = document.createElement('div');
+                    nTitle.className = 'sts-section-title';
+                    nTitle.style.marginTop = '8px';
+                    nTitle.textContent = `新书新增条目 (${uniqueNewEntries.length})`;
+                    optCard.appendChild(nTitle);
+
+                    const nList = document.createElement('div');
+                    nList.className = 'sts-list';
+                    nList.style.maxHeight = '160px';
+                    for (const ne of uniqueNewEntries) {
+                        const idKey = getEntryCarryKey(ne);
+                        const r = document.createElement('label');
+                        r.className = 'sts-list-item';
+                        r.style.cursor = 'pointer';
+                        const cb = document.createElement('input');
+                        cb.type = 'checkbox';
+                        cb.checked = carryNewSet.has(idKey);
+                        cb.onchange = () => {
+                            if (cb.checked) carryNewSet.add(idKey);
+                            else carryNewSet.delete(idKey);
+                        };
+                        const keys = Array.isArray(ne.key) ? ne.key : (Array.isArray(ne.keys) ? ne.keys : []);
+                        const m = document.createElement('div');
+                        m.className = 'sts-list-main';
+                        m.innerHTML = `<div class="sts-list-title">${escapeHtml(ne.comment || '(无标题)')}</div><div class="sts-list-sub">触发词：${escapeHtml(keys.join(', ') || '无')}</div>`;
+                        r.append(cb, m);
+                        nList.appendChild(r);
+                    }
+                    optCard.appendChild(nList);
+                } else {
+                    const noNew = document.createElement('div');
+                    noNew.className = 'sts-hint';
+                    noNew.style.marginTop = '6px';
+                    noNew.textContent = '无新增条目，将直接保留旧书并删新。';
+                    optCard.appendChild(noNew);
+                }
             }
 
             body.appendChild(optCard);
 
-            footer.replaceChildren();
             const actions = document.createElement('div');
             actions.className = 'sts-footer-actions';
 
             const coexistBtn = document.createElement('button');
             coexistBtn.type = 'button';
             coexistBtn.className = 'sts-btn';
-            coexistBtn.textContent = '保留两者（直接共存导入）';
+            coexistBtn.textContent = isImport ? '共存导入' : '取消';
             coexistBtn.onclick = () => { finish({ action: 'coexist' }); close(); };
+            actions.appendChild(coexistBtn);
 
-            const replaceOnlyBtn = document.createElement('button');
-            replaceOnlyBtn.type = 'button';
-            replaceOnlyBtn.className = 'sts-btn sts-btn-danger';
-            replaceOnlyBtn.textContent = '直接导入新书并删掉旧书';
-            replaceOnlyBtn.onclick = () => {
-                finish({
-                    action: 'replace',
-                    oldName: chosenOld.name,
-                    oldData: chosenOld.data,
-                    inheritSwitchState: false,
-                    carryEntryUids: new Set(),
-                    relinkChars,
-                });
-                close();
-            };
+            if (direction === 'new_base') {
+                const replaceOnlyBtn = document.createElement('button');
+                replaceOnlyBtn.type = 'button';
+                replaceOnlyBtn.className = 'sts-btn sts-btn-danger';
+                replaceOnlyBtn.textContent = '纯新书删旧';
+                replaceOnlyBtn.onclick = () => {
+                    finish({
+                        action: 'replace',
+                        direction: 'new_base',
+                        newName: effNewName,
+                        newBookData: effNewData,
+                        oldName: effOldName,
+                        oldData: effOldData,
+                        inheritSwitchState: false,
+                        carryEntryUids: new Set(),
+                        keepOldContentKeys: new Set(),
+                        relinkChars,
+                    });
+                    close();
+                };
+                actions.appendChild(replaceOnlyBtn);
+            }
 
             const mergeBtn = document.createElement('button');
             mergeBtn.type = 'button';
             mergeBtn.className = 'sts-btn sts-btn-primary';
-            mergeBtn.textContent = '✨ 迁移开关/勾选条目并删旧书';
+            mergeBtn.textContent = direction === 'new_base' ? '合并至新书并删旧' : '并入旧书并删新';
             mergeBtn.onclick = () => {
                 finish({
                     action: 'merge_and_delete',
-                    oldName: chosenOld.name,
-                    oldData: chosenOld.data,
+                    direction,
+                    newName: effNewName,
+                    newBookData: effNewData,
+                    oldName: effOldName,
+                    oldData: effOldData,
                     inheritSwitchState: inheritSwitch,
                     carryEntryUids: carrySet,
+                    keepOldContentKeys,
+                    carryNewEntryUids: carryNewSet,
                     relinkChars,
                 });
                 close();
             };
 
-            actions.append(coexistBtn, replaceOnlyBtn, mergeBtn);
+            actions.appendChild(mergeBtn);
             footer.appendChild(actions);
         };
 
         renderContent();
     });
+}
+
+async function applyWorldbookMergeDecision(decision, { isImport = true } = {}) {
+    const isOldBase = decision.direction === 'old_base';
+    const targetSaveName = isOldBase ? decision.oldName : decision.newName;
+    const redundantDeleteName = isOldBase ? decision.newName : decision.oldName;
+
+    const finalBookData = decision.action === 'merge_and_delete'
+        ? mergeWorldbookData(decision.newBookData, decision.oldData, {
+            direction: decision.direction || 'new_base',
+            inheritSwitchState: decision.inheritSwitchState,
+            carryEntryUids: decision.carryEntryUids,
+            keepOldContentKeys: decision.keepOldContentKeys,
+            carryNewEntryUids: decision.carryNewEntryUids,
+        })
+        : decision.newBookData;
+
+    const sameFile = isSameResourceName(redundantDeleteName, targetSaveName);
+    await saveWorldbookData(targetSaveName, finalBookData);
+
+    const shouldDeleteRedundant = !sameFile && !(isImport && isOldBase);
+    if (shouldDeleteRedundant) {
+        if (decision.relinkChars) {
+            await relinkCharactersFromOldWorldToNew(redundantDeleteName, targetSaveName);
+        }
+        await deleteWorldbookByName(redundantDeleteName);
+    }
+    await refreshWorldInfoList();
+    notify('success', `已更新世界书「${targetSaveName}」${shouldDeleteRedundant ? `并清理「${redundantDeleteName}」` : ''}`);
 }
 
 /**
@@ -754,7 +1037,7 @@ async function scanWorldImportCandidates(file, settings) {
     return { newName, newBookData, candidates };
 }
 
-async function processWorldImport(input, file) {
+export async function processWorldImport(input, file) {
     const settings = getSettings();
     let plan = null;
     try {
@@ -769,51 +1052,13 @@ async function processWorldImport(input, file) {
     }
 
     const { newName, newBookData, candidates } = plan;
-    const decision = await openWorldbookSimilarityModal({ newName, newBookData, candidates });
+    const decision = await openWorldbookSimilarityModal({ newName, newBookData, candidates, isImport: true });
 
     if (decision.action === 'coexist') {
         resumeNativeFileInput(input);
         return;
     }
 
-    const finalBookData = decision.action === 'merge_and_delete'
-        ? mergeWorldbookData(newBookData, decision.oldData, {
-            inheritSwitchState: decision.inheritSwitchState,
-            carryEntryUids: decision.carryEntryUids,
-        })
-        : newBookData;
-
-    // 仅大小写不同的名字在 Windows/macOS 上是同一个文件：此时不能再删「旧书」，否则会把刚写入的新书删掉
-    const sameFile = isSameResourceName(decision.oldName, newName);
     input.value = '';
-    await saveWorldbookData(newName, finalBookData);
-    if (sameFile) {
-        notify('success', `已覆盖导入世界书「${newName}」`);
-        return;
-    }
-    if (decision.relinkChars) {
-        await relinkCharactersFromOldWorldToNew(decision.oldName, newName);
-    }
-    await deleteWorldbookByName(decision.oldName);
-    await refreshWorldInfoList();
-    notify('success', `已导入世界书「${newName}」并清理旧版「${decision.oldName}」`);
-}
-
-let worldInterceptorBound = false;
-
-/**
- * 挂载独立导入世界书静默查重拦截器
- * 未开启或未检测到相似项时 100% 放行原生导入，绝不阻塞
- */
-export function initWorldbookImportInterceptor() {
-    if (typeof document === 'undefined' || worldInterceptorBound) return;
-    worldInterceptorBound = true;
-
-    bindFileInputInterceptor({
-        inputIds: WORLD_IMPORT_INPUT_IDS,
-        extRegex: WORLD_IMPORT_EXT_RE,
-        isEnabled: () => Boolean(getSettings().interceptWorldImport),
-        onFile: processWorldImport,
-        errorLabel: '世界书导入查重处理异常',
-    });
+    await applyWorldbookMergeDecision(decision, { isImport: true });
 }

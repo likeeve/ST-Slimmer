@@ -2,7 +2,7 @@
  * 会话瘦身核心引擎 (Chat Slimmer Engine)
  * - Token 级安全解析器（跳过代码块、检测未闭合标签与注释、防空正文保护）
  * - 自动扫描发现会话中的 <xxx> 标签生成快捷胶囊
- * - 支持清理 swipes 未选中版本、extra.reasoning 隐藏原生思维链及插件残留字段
+ * - 支持清理 swipes 未选中版本与 extra.reasoning 隐藏原生思维链
  * - 支持当前会话即时真删、跨角色后台历史旧档直剪、以及满 K 楼 (100+n) 滑动窗口自动真删
  */
 
@@ -24,7 +24,7 @@ import {
     saveSettings,
     updateCharacterSlimProfile,
 } from '../core/settings.js';
-import { confirmModal, openModal } from '../core/ui-modal.js';
+import { confirmModal, createHelpTipToggle, openModal } from '../core/ui-modal.js';
 
 // 内置常见冗余标签库（全部小写匹配）
 export const BUILTIN_STORY_TAGS = new Map([
@@ -58,19 +58,35 @@ export const BUILTIN_STORY_TAGS = new Map([
     ['image', 'other'],
 ]);
 
-export const EXTRA_CLEANABLE_ITEMS = [
-    { id: 'provider_replay', label: '供应商回放报文', keys: ['provider_replay'] },
-    { id: 'vertex_paygo_cost', label: 'Vertex 费用明细', keys: ['vertex_paygo_cost'] },
-    { id: 'reasoning_signature', label: '思维链签名', keys: ['reasoning_signature'] },
-    { id: 'starmap_illust', label: '星图插画记录', keys: ['starmap_illust'] },
-    { id: 'bbiImage', label: '绘图记录数据', keys: ['bbiImage'] },
-    { id: 'gouhua_snapshot', label: '勾画快照数据', keys: ['gouhua_snapshot'] },
-    { id: 'native_parts', label: '原生附件报文', keys: ['native', 'native_parts'] },
-    { id: 'qrf_plot', label: '剧情任务残留', keys: ['qrf_plot', 'qrf_plot_tasks'], topLevel: true },
+// 对齐 SillyTavern reasoning.js 完整思维链字段（含展示缓存、加密签名及反代详情，避免删后残留孤立签名导致重发校验报错）
+const REASONING_EXTRA_KEYS = [
+    'reasoning',
+    'reasoning_duration',
+    'reasoning_type',
+    'reasoning_display_text',
+    'reasoning_signature',
+    'reasoning_details',
 ];
 
-const REASONING_EXTRA_KEYS = ['reasoning', 'reasoning_duration', 'reasoning_type'];
+// SillyTavern 官方原生消息顶层与 extra 标准字段白名单（零第三方硬编码，用于动态反查未知插件塞入的大体积隐藏数据）
+const NATIVE_TOP_MESSAGE_KEYS = new Set([
+    'name', 'is_user', 'is_system', 'is_name', 'send_date', 'mes',
+    'swipes', 'swipe_id', 'swipe_info', 'extra', 'force_avatar', 'original_avatar',
+    'title', 'gen_started', 'gen_finished', 'timer', 'created_at',
+    'id', 'cid', 'uid', 'character_avatar', 'group_id',
+]);
+
+const NATIVE_EXTRA_MESSAGE_KEYS = new Set([
+    ...REASONING_EXTRA_KEYS,
+    'api', 'model', 'token_count', 'time_taken', 'gen_id', 'bias', 'isSmallSys',
+    'append_title', 'display_text', 'display_mode', 'character_id', 'group_id', 'swipe_id',
+    'image', 'inline_image', 'image_swipes', 'title', 'media', 'media_display', 'media_index',
+    'audio', 'video', 'file', 'files', 'fileLength', 'memory', 'note', 'translate',
+    'tts', 'objective', 'variables', 'custom_model', 'proxy', 'include_in_prompt', 'exclude_from_prompt',
+]);
+
 const XML_TAG_SOURCE = /<\/?[\p{L}\p{N}_][\p{L}\p{N}_.:-]*(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?\/?\s*>/u.source;
+const BRACKET_TAG_SOURCE = /\[\/?[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,24}\]|【\/?[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,24}】/u.source;
 
 // 匹配超过约 768 字节的内嵌图片/音频/视频 Data URI（避开 1x1 透明占位小图标；严格限定合法 Base64 段与末尾 = 填充，不吞空格/HTML 属性/后续段落）
 const BASE64_BODY_SOURCE = '(?:[A-Za-z0-9+/]{4,}\\r?\\n)*[A-Za-z0-9+/]{2,}={0,2}';
@@ -372,11 +388,20 @@ function applyCutRanges(text, ranges) {
         .trim();
 }
 
+function parseBracketTagToken(raw) {
+    const sq = /^\[(\/?)([\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,24})\]$/u.exec(raw);
+    if (sq) return { kind: 'sq', name: sq[2], isClose: Boolean(sq[1]), openWrap: '[', closeWrap: ']' };
+    const cjk = /^【(\/?)([\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,24})】$/u.exec(raw);
+    if (cjk) return { kind: 'cjk', name: cjk[2], isClose: Boolean(cjk[1]), openWrap: '【', closeWrap: '】' };
+    return null;
+}
+
 /**
- * 自动扫描一组消息文本中出现的成对/自闭合 XML 标签
+ * 自动扫描一组消息文本中出现的成对/自闭合标签（支持 <tag>...</tag>、[tag]...[/tag]、【tag】...【/tag】）
  */
 export function discoverXmlTagsInMessages(messages, { startFloor = 0, endFloor = messages.length - 1, includeUser = true, includeAi = true } = {}) {
     const discovered = new Map();
+    const scanPattern = `${XML_TAG_SOURCE}|${BRACKET_TAG_SOURCE}`;
     const hi = Math.min(endFloor, messages.length - 1);
     for (let i = Math.max(0, startFloor); i <= hi; i++) {
         const msg = messages[i];
@@ -389,25 +414,76 @@ export function discoverXmlTagsInMessages(messages, { startFloor = 0, endFloor =
         const stack = [];
         let broken = false;
         const localFound = new Map();
-        for (const tok of tokenizeStory(text, XML_TAG_SOURCE)) {
+        for (const tok of tokenizeStory(text, scanPattern)) {
             if (tok.unclosedComment) {
                 broken = true;
                 break;
             }
             if (!tok.custom) continue;
+
+            const br = parseBracketTagToken(tok.custom);
+            if (br) {
+                const lower = br.name.toLowerCase();
+                if (!br.isClose) {
+                    stack.push({ kind: br.kind, lower, name: br.name, openWrap: br.openWrap, closeWrap: br.closeWrap });
+                } else {
+                    let openIdx = -1;
+                    for (let s = stack.length - 1; s >= 0; s--) {
+                        if (stack[s].kind === br.kind && stack[s].lower === lower) {
+                            openIdx = s;
+                            break;
+                        }
+                    }
+                    if (openIdx < 0) continue;
+                    const opened = stack[openIdx];
+                    stack.length = openIdx;
+                    const disp = `${opened.openWrap}${opened.name}${opened.closeWrap}`;
+                    localFound.set(`${br.kind}:${lower}`, {
+                        kind: br.kind,
+                        name: opened.name,
+                        display: disp,
+                        start: disp,
+                        end: `${opened.openWrap}/${opened.name}${opened.closeWrap}`,
+                        single: false,
+                    });
+                }
+                continue;
+            }
+
             const parsed = parseXmlTagToken(tok.custom);
             if (!parsed) continue;
+            const lower = parsed.name.toLowerCase();
             if (parsed.isSelfClosing) {
-                localFound.set(`${parsed.name}/`, { name: parsed.name, start: `<${parsed.name}/>`, end: `<${parsed.name}/>`, single: true });
+                localFound.set(`xml:${lower}/`, {
+                    kind: 'xml',
+                    name: parsed.name,
+                    display: `<${parsed.name}/>`,
+                    start: `<${parsed.name}/>`,
+                    end: `<${parsed.name}/>`,
+                    single: true,
+                });
             } else if (!parsed.isClose) {
-                stack.push(parsed.name);
+                stack.push({ kind: 'xml', lower, name: parsed.name });
             } else {
                 // 自栈顶向下寻找同名起始标签：中间未闭合的 <br>/<img> 等 HTML 空元素直接丢弃，
                 // 找不到同名起始标签的游离闭合标签忽略，避免错误弹栈导致外层成对标签漏检
-                const openIdx = stack.lastIndexOf(parsed.name);
+                let openIdx = -1;
+                for (let s = stack.length - 1; s >= 0; s--) {
+                    if (stack[s].kind === 'xml' && stack[s].lower === lower) {
+                        openIdx = s;
+                        break;
+                    }
+                }
                 if (openIdx < 0) continue;
                 stack.length = openIdx;
-                localFound.set(parsed.name, { name: parsed.name, start: `<${parsed.name}>`, end: `</${parsed.name}>`, single: false });
+                localFound.set(`xml:${lower}`, {
+                    kind: 'xml',
+                    name: parsed.name,
+                    display: `<${parsed.name}>`,
+                    start: `<${parsed.name}>`,
+                    end: `</${parsed.name}>`,
+                    single: false,
+                });
             }
         }
         if (!broken) {
@@ -418,32 +494,143 @@ export function discoverXmlTagsInMessages(messages, { startFloor = 0, endFloor =
 }
 
 /**
+ * 在跳过 Markdown 代码块与注释的前提下，扫描单边标记在文本中的所有命中位置
+ */
+function findSingleMarkerHits(text, marker) {
+    if (!marker) return [];
+    const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // 若用户填写的分界符本身就包含反引号、波浪线围栏或注释符号，直接在原文扫描字面量
+    if (/[`~]|<!--|<!––/.test(marker)) {
+        const hits = [];
+        let pos = 0;
+        while (pos <= text.length - marker.length) {
+            const idx = text.indexOf(marker, pos);
+            if (idx < 0) break;
+            hits.push({ start: idx, end: idx + marker.length });
+            pos = idx + marker.length;
+        }
+        return hits;
+    }
+
+    const xmlM = parseXmlTagToken(marker);
+    const isPlainXmlTag = Boolean(
+        xmlM && !xmlM.isSelfClosing
+        && marker.toLowerCase() === `<${xmlM.isClose ? '/' : ''}${xmlM.name.toLowerCase()}>`,
+    );
+    const brM = !isPlainXmlTag ? parseBracketTagToken(marker) : null;
+    const pattern = isPlainXmlTag ? XML_TAG_SOURCE : (brM ? BRACKET_TAG_SOURCE : escapeRe(marker));
+    const targetNameLower = isPlainXmlTag ? xmlM.name.toLowerCase() : (brM ? brM.name.toLowerCase() : '');
+    const hits = [];
+
+    for (const tok of tokenizeStory(text, pattern)) {
+        if (tok.unclosedComment || !tok.custom) continue;
+        if (isPlainXmlTag) {
+            const parsed = parseXmlTagToken(tok.custom);
+            if (parsed && !parsed.isSelfClosing && parsed.isClose === xmlM.isClose && parsed.name.toLowerCase() === targetNameLower) {
+                hits.push({ start: tok.start, end: tok.end });
+            }
+        } else if (brM) {
+            const parsedBr = parseBracketTagToken(tok.custom);
+            if (parsedBr && parsedBr.kind === brM.kind && parsedBr.isClose === brM.isClose && parsedBr.name.toLowerCase() === targetNameLower) {
+                hits.push({ start: tok.start, end: tok.end });
+            }
+        } else if (tok.custom === marker) {
+            hits.push({ start: tok.start, end: tok.end });
+        }
+    }
+    return hits;
+}
+
+/**
  * 对单条消息正文执行安全裁剪（纯函数，可用于预览、真删、或 TXT 导出清洗）
- * @returns {{ text: string, changed: boolean, skipped: boolean, reason?: string }}
+ * 支持双边区间（前+后）、单边剪前面（前空+后填，默认按末个）、单边剪后面（前填+后空，默认按首个），以及空正文报错拦截保护
+ * @returns {{ text: string, changed: boolean, skipped: boolean, emptyBlocked?: boolean, blockedRuleIndices?: number[], reason?: string }}
  */
 export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripComments = true, tagRules = [] } = {}) {
     if (typeof rawText !== 'string' || !rawText.trim()) {
         return { text: rawText, changed: false, skipped: false };
     }
 
-    const activeRules = (Array.isArray(tagRules) ? tagRules : []).filter(
-        r => r && r.enabled !== false && String(r.start || '').trim() && String(r.end || '').trim(),
-    );
+    const indexedRules = [];
+    (Array.isArray(tagRules) ? tagRules : []).forEach((r, idx) => {
+        if (!r || r.enabled === false) return;
+        const start = String(r.start || '').trim();
+        const end = String(r.end || '').trim();
+        if (!start && !end) return;
+        indexedRules.push({ rule: r, ruleIdx: idx, start, end });
+    });
 
-    // 收集自定义起止标记对
+    const beforeEndRules = indexedRules.filter(x => !x.start && x.end);
+    const afterStartRules = indexedRules.filter(x => x.start && !x.end);
+    const pairedRules = indexedRules.filter(x => x.start && x.end);
+
+    const touchedRuleIndices = new Set();
+    let prefixCutEnd = 0;
+    for (const br of beforeEndRules) {
+        const hits = findSingleMarkerHits(rawText, br.end);
+        if (!hits.length) continue;
+        // 前空后填：默认按最后一个标签截断前面内容（含该标签），允许用户显式选 'first'
+        const pickFirst = br.rule.anchor === 'first';
+        const chosen = pickFirst ? hits[0] : hits[hits.length - 1];
+        if (chosen.end > prefixCutEnd) prefixCutEnd = chosen.end;
+        touchedRuleIndices.add(br.ruleIdx);
+    }
+
+    let suffixCutStart = rawText.length;
+    for (const ar of afterStartRules) {
+        const hits = findSingleMarkerHits(rawText, ar.start);
+        if (!hits.length) continue;
+        // 前填后空：默认按第一个标签截断后面内容（含该标签），允许用户显式选 'last'
+        const pickLast = ar.rule.anchor === 'last';
+        const chosen = pickLast ? hits[hits.length - 1] : hits[0];
+        if (chosen.start < suffixCutStart) suffixCutStart = chosen.start;
+        touchedRuleIndices.add(ar.ruleIdx);
+    }
+
+    if (prefixCutEnd >= suffixCutStart) {
+        if (hasVisibleStoryText(rawText)) {
+            return {
+                text: rawText,
+                changed: false,
+                skipped: true,
+                emptyBlocked: true,
+                blockedRuleIndices: [...touchedRuleIndices],
+                reason: '裁剪后正文将为空，已报错拦截并保留原文',
+            };
+        }
+        return { text: rawText, changed: false, skipped: false };
+    }
+
+    const midText = (prefixCutEnd > 0 || suffixCutStart < rawText.length)
+        ? rawText.slice(prefixCutEnd, suffixCutStart)
+        : rawText;
+
+    // 收集双边成对自定义起止标记对
     const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const ruleMarkers = new Map();
-    const xmlRuleMap = new Map(); // tagNameLower -> rule
+    const xmlRuleMap = new Map(); // tagNameLower -> { ...rule, _ruleIdx }
+    const bracketRuleMap = new Map(); // `${kind}:${nameLower}` -> { ...rule, _ruleIdx }
 
-    for (const r of activeRules) {
-        const start = r.start.trim();
-        const end = r.end.trim();
+    for (const { rule: r, ruleIdx, start, end } of pairedRules) {
+        const taggedRule = { ...r, _ruleIdx: ruleIdx };
         const parsedStart = parseXmlTagToken(start);
         const parsedEnd = parseXmlTagToken(end);
-        if (parsedStart && start === `<${parsedStart.name}>` && end === `</${parsedStart.name}>`) {
-            xmlRuleMap.set(parsedStart.name.toLowerCase(), r);
+        const brStart = !parsedStart ? parseBracketTagToken(start) : null;
+        const brEnd = !parsedEnd ? parseBracketTagToken(end) : null;
+        if (
+            parsedStart && parsedEnd && !parsedStart.isClose && parsedEnd.isClose
+            && start === `<${parsedStart.name}>` && end === `</${parsedEnd.name}>`
+            && parsedStart.name.toLowerCase() === parsedEnd.name.toLowerCase()
+        ) {
+            xmlRuleMap.set(parsedStart.name.toLowerCase(), taggedRule);
         } else if (parsedStart?.isSelfClosing && start === end) {
-            xmlRuleMap.set(`${parsedStart.name.toLowerCase()}/`, { ...r, single: true });
+            xmlRuleMap.set(`${parsedStart.name.toLowerCase()}/`, { ...taggedRule, single: true });
+        } else if (
+            brStart && brEnd && !brStart.isClose && brEnd.isClose
+            && brStart.kind === brEnd.kind
+            && brStart.name.toLowerCase() === brEnd.name.toLowerCase()
+        ) {
+            bracketRuleMap.set(`${brStart.kind}:${brStart.name.toLowerCase()}`, taggedRule);
         } else if (
             parsedStart && !parsedStart.isClose && !parsedStart.isSelfClosing
             && parsedEnd?.isClose && !parsedEnd.isSelfClosing
@@ -452,34 +639,38 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
         ) {
             // 带属性的 HTML/XML 起始标签（如 <div class="status"> ... </div>）：起始按精确字面量入栈，闭合交由同名 XML 标签深度追踪
             ruleMarkers.set(start, {
-                rule: r,
+                rule: taggedRule,
                 isEnd: false,
                 single: false,
                 xmlCloseTag: parsedStart.name.toLowerCase(),
             });
+        } else if (start === end) {
+            // 前后填写相同分隔符（如 === 与 ===）：按成对开关栈匹配并裁剪两分隔符之间的内容
+            ruleMarkers.set(start, { rule: taggedRule, symmetric: true, single: false });
         } else {
-            ruleMarkers.set(start, { rule: r, isEnd: false, single: start === end });
-            if (start !== end) {
-                ruleMarkers.set(end, { rule: r, isEnd: true, single: false });
-            }
+            ruleMarkers.set(start, { rule: taggedRule, isEnd: false, single: false });
+            ruleMarkers.set(end, { rule: taggedRule, isEnd: true, single: false });
         }
     }
 
     const literalPatterns = [...ruleMarkers.keys()]
         .sort((a, b) => b.length - a.length)
         .map(escapeRe);
-    const tokenPattern = [...literalPatterns, XML_TAG_SOURCE].filter(Boolean).join('|');
+    const tokenPattern = [
+        ...literalPatterns,
+        ...(bracketRuleMap.size > 0 ? [BRACKET_TAG_SOURCE] : []),
+        XML_TAG_SOURCE,
+    ].filter(Boolean).join('|');
 
     const stack = [];
     const matchedBlocks = [];
     const commentRanges = [];
 
-    for (const tok of tokenizeStory(rawText, tokenPattern)) {
+    for (const tok of tokenizeStory(midText, tokenPattern)) {
         if (tok.unclosedComment) {
             return { text: rawText, changed: false, skipped: true, reason: '包含未闭合的注释标记' };
         }
         if (tok.comment) {
-            // 词法器已自动跳过代码块内的注释，此处只收集正文中的完整注释
             if (stripComments) commentRanges.push({ start: tok.start, end: tok.end });
             continue;
         }
@@ -500,19 +691,45 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
         }
         if (!tok.custom) continue;
 
-        // 优先匹配非标准字面量自定义标记
         const lit = ruleMarkers.get(tok.custom);
         if (lit) {
             if (lit.single) {
-                matchedBlocks.push({ key: tok.custom, mode: lit.rule.mode || 'remove', start: tok.start, innerStart: tok.start, innerEnd: tok.end, end: tok.end, single: true });
+                matchedBlocks.push({
+                    key: tok.custom,
+                    mode: lit.rule.mode || 'remove',
+                    ruleIdx: lit.rule._ruleIdx,
+                    start: tok.start,
+                    innerStart: tok.start,
+                    innerEnd: tok.end,
+                    end: tok.end,
+                    single: true,
+                });
                 continue;
             }
             const top = stack.at(-1);
+            if (lit.symmetric) {
+                if (top?.rule === lit.rule) {
+                    stack.pop();
+                    matchedBlocks.push({ ...top, innerEnd: tok.start, end: tok.end });
+                } else {
+                    stack.push({
+                        key: lit.rule.start,
+                        rule: lit.rule,
+                        ruleIdx: lit.rule._ruleIdx,
+                        mode: lit.rule.mode || 'remove',
+                        xmlCloseTag: '',
+                        innerDepth: 0,
+                        start: tok.start,
+                        innerStart: tok.end,
+                    });
+                }
+                continue;
+            }
             if (!lit.isEnd) {
-                // 起始标记一律入栈（允许同一规则自身嵌套），不再把重复出现的起始标记误当作结束标记
                 stack.push({
                     key: lit.rule.start,
                     rule: lit.rule,
+                    ruleIdx: lit.rule._ruleIdx,
                     mode: lit.rule.mode || 'remove',
                     xmlCloseTag: lit.xmlCloseTag || '',
                     innerDepth: 0,
@@ -529,7 +746,33 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
             continue;
         }
 
-        // XML 标准标签匹配（支持带属性的起始标签 <think attr="1">）
+        const br = bracketRuleMap.size > 0 ? parseBracketTagToken(tok.custom) : null;
+        if (br) {
+            const brLower = br.name.toLowerCase();
+            const brRule = bracketRuleMap.get(`${br.kind}:${brLower}`);
+            if (brRule) {
+                const stackKey = `${br.openWrap}${brLower}${br.closeWrap}`;
+                const mode = brRule.mode || 'remove';
+                if (!br.isClose) {
+                    stack.push({
+                        key: stackKey,
+                        mode,
+                        ruleIdx: brRule._ruleIdx,
+                        start: tok.start,
+                        innerStart: tok.end,
+                    });
+                } else {
+                    const top = stack.at(-1);
+                    if (!top || top.key !== stackKey) {
+                        return { text: rawText, changed: false, skipped: true, reason: `标签 ${tok.custom} 边界未闭合或嵌套交错` };
+                    }
+                    stack.pop();
+                    matchedBlocks.push({ ...top, innerEnd: tok.start, end: tok.end });
+                }
+            }
+            continue;
+        }
+
         const xml = parseXmlTagToken(tok.custom);
         if (!xml) continue;
         const lowerName = xml.name.toLowerCase();
@@ -537,12 +780,20 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
         if (xml.isSelfClosing) {
             const selfRule = xmlRuleMap.get(`${lowerName}/`);
             if (selfRule && (selfRule.mode || 'remove') === 'remove') {
-                matchedBlocks.push({ key: lowerName, mode: 'remove', start: tok.start, innerStart: tok.start, innerEnd: tok.end, end: tok.end, single: true });
+                matchedBlocks.push({
+                    key: lowerName,
+                    mode: 'remove',
+                    ruleIdx: selfRule._ruleIdx,
+                    start: tok.start,
+                    innerStart: tok.start,
+                    innerEnd: tok.end,
+                    end: tok.end,
+                    single: true,
+                });
             }
             continue;
         }
 
-        // 若栈顶正在等待带属性 HTML/XML 规则的闭合标签（如 <div class="status"> 等待对应的 </div>），按嵌套深度精确配对
         const topItem = stack.at(-1);
         if (topItem?.xmlCloseTag === lowerName) {
             if (!xml.isClose) {
@@ -559,15 +810,19 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
         const customXmlRule = xmlRuleMap.get(lowerName);
         const builtInKind = useBuiltInTags ? BUILTIN_STORY_TAGS.get(lowerName) : null;
         if (!customXmlRule && !builtInKind) {
-            // 普通无关标签不入裁剪栈，避免误判非裁剪类的普通 HTML 标签
             continue;
         }
 
         const mode = customXmlRule ? (customXmlRule.mode || 'remove') : 'remove';
         if (!xml.isClose) {
-            stack.push({ key: lowerName, mode, start: tok.start, innerStart: tok.end });
+            stack.push({
+                key: lowerName,
+                mode,
+                ruleIdx: customXmlRule?._ruleIdx,
+                start: tok.start,
+                innerStart: tok.end,
+            });
         } else {
-            // 闭合标签必须与栈顶同名，否则视为边界交错，整楼安全跳过
             const top = stack.at(-1);
             if (!top || top.key !== lowerName) {
                 return { text: rawText, changed: false, skipped: true, reason: `标签 <${xml.name}> 边界未闭合或嵌套交错` };
@@ -579,35 +834,45 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
 
     if (stack.length > 0) {
         const k = stack[0].key;
-        const label = /^[<\[]/.test(k) ? k : `<${k}>`;
+        const label = (stack[0].rule || /^[<\[【]/.test(k)) ? k : `<${k}>`;
         return { text: rawText, changed: false, skipped: true, reason: `标记 ${label} 缺少结束标签` };
     }
 
-    // 计算保留保护区 (keep / unwrap)
     const protectedSpans = matchedBlocks.filter(b => b.mode === 'keep' || b.mode === 'unwrap');
-    const overlaps = (a, b) => a.start < b.end && b.start < a.end;
+    // 仅当删除外层块 blk 会吞掉其内部受保护的 keep / unwrap 子块时跳过 blk；外层 unwrap（如 <content> 去壳）绝不阻断其内部 <think> 等块的删除
+    const swallowsProtected = (blk, p) => blk.start <= p.start && p.end <= blk.end;
 
     const cutRanges = [];
     for (const blk of matchedBlocks) {
         if (blk.mode === 'remove') {
-            // 与受保护块存在重叠（包含或被包含）时，不跨越保护区硬切
-            const touchesProtected = protectedSpans.some(p => p !== blk && overlaps(p, blk));
+            const touchesProtected = protectedSpans.some(p => p !== blk && swallowsProtected(blk, p));
             if (!touchesProtected) {
                 cutRanges.push({ start: blk.start, end: blk.end });
+                if (blk.ruleIdx !== undefined) touchedRuleIndices.add(blk.ruleIdx);
             }
         } else if (blk.mode === 'unwrap' && !blk.single) {
             cutRanges.push({ start: blk.start, end: blk.innerStart });
             cutRanges.push({ start: blk.innerEnd, end: blk.end });
+            if (blk.ruleIdx !== undefined) touchedRuleIndices.add(blk.ruleIdx);
         }
     }
-    // 注释与标签区间合并一次性裁剪（代码块内的注释示例原样保留，不再因代码块里的未闭合注释误跳过整楼）
     cutRanges.push(...commentRanges);
 
-    const nextText = cutRanges.length ? applyCutRanges(rawText, cutRanges) : rawText;
+    const hasSingleCut = prefixCutEnd > 0 || suffixCutStart < rawText.length;
+    const nextText = cutRanges.length
+        ? applyCutRanges(midText, cutRanges)
+        : (hasSingleCut ? applyCutRanges(midText, [{ start: 0, end: 0 }]) : rawText);
 
-    // 防误吞保护：原本有可见文字，但裁剪后正文完全变空，则拒绝裁剪该楼！
+    // 防误吞兜底报错保护：原本有可见文字，但裁剪后正文完全变空，则拒绝裁剪并标红上报！
     if (nextText !== rawText && !hasVisibleStoryText(nextText) && hasVisibleStoryText(rawText)) {
-        return { text: rawText, changed: false, skipped: true, reason: '裁剪后将无剩余正文，已自动保护跳过' };
+        return {
+            text: rawText,
+            changed: false,
+            skipped: true,
+            emptyBlocked: true,
+            blockedRuleIndices: [...touchedRuleIndices],
+            reason: '裁剪后正文将为空，已报错拦截并保留原文',
+        };
     }
 
     return {
@@ -665,29 +930,28 @@ export function planChatMessagesTrim(messages, {
     const maxAllowedFloor = totalLen - protect - 1;
 
     if (totalLen === 0 || maxAllowedFloor < 0) {
-        return { edits: [], changedFloors: 0, savedBytes: 0, skippedReport: [] };
+        return { edits: [], changedFloors: 0, savedBytes: 0, skippedReport: [], emptyBlockedFloors: [], emptyBlockedByRule: new Map() };
     }
 
     const spans = scope === 'custom'
         ? parseFloorRanges(rangeText, totalLen)
         : [[0, maxAllowedFloor]];
 
-    // 汇总需要清理的 extra / topLevel 字段名
-    const cleanKeySet = new Set(opts.extraCleanKeys || []);
-    const extraKeysToRemove = [];
-    const topKeysToRemove = [];
-    for (const item of EXTRA_CLEANABLE_ITEMS) {
-        if (cleanKeySet.has(item.id) || item.keys.some(k => cleanKeySet.has(k))) {
-            extraKeysToRemove.push(...item.keys);
-            if (item.topLevel) topKeysToRemove.push(...item.keys);
-        }
-    }
-    if (opts.stripReasoningExtra) {
-        extraKeysToRemove.push(...REASONING_EXTRA_KEYS);
-    }
+    // 原生思维链 extra 字段 + 用户动态勾选的非原生附加字段清理
+    const dynTargets = Array.isArray(opts.dynamicExtraTargets) ? opts.dynamicExtraTargets : [];
+    const dynTopKeys = dynTargets.filter(t => String(t).startsWith('top:')).map(t => String(t).slice(4)).filter(Boolean);
+    const dynExtraKeys = dynTargets.filter(t => String(t).startsWith('extra:')).map(t => String(t).slice(6)).filter(Boolean);
+    const fullExtraKeysToRemove = [...new Set([
+        ...(opts.stripReasoningExtra ? REASONING_EXTRA_KEYS : []),
+        ...dynExtraKeys,
+    ])];
+    // 未勾选「修剪 User 消息」时，保护 User 楼层可能手动添加的原生思考备注不被误删，但显式勾选的动态未知字段仍按勾选清理
+    const userFloorExtraKeys = dynExtraKeys;
 
     const edits = [];
     const skippedReport = [];
+    const emptyBlockedFloors = [];
+    const emptyBlockedByRule = new Map(); // ruleIdx -> count
     let savedBytes = 0;
     let lastVisited = -1;
 
@@ -703,21 +967,24 @@ export function planChatMessagesTrim(messages, {
                 Object.prototype.hasOwnProperty.call(msg, 'TavernDB_ACU_NativeSwipeState');
 
             const nextMsg = { ...msg };
+            const isUserMsg = nextMsg.is_user === true;
+            const extraKeysForFloor = (isUserMsg && !opts.trimUserText)
+                ? userFloorExtraKeys
+                : fullExtraKeysToRemove;
             let floorChanged = false;
 
-            // 1. 顶层残留键清理
-            for (const tk of topKeysToRemove) {
+            for (const tk of dynTopKeys) {
                 if (Object.prototype.hasOwnProperty.call(nextMsg, tk)) {
                     delete nextMsg[tk];
                     floorChanged = true;
                 }
             }
 
-            // 2. extra 字段清理
+            // 1. extra 原生思维链与勾选的动态隐藏字段清理
             const stripExtraObj = (ext) => {
-                if (!ext || typeof ext !== 'object' || Array.isArray(ext)) return ext;
+                if (!ext || typeof ext !== 'object' || Array.isArray(ext) || !extraKeysForFloor.length) return ext;
                 let copied = null;
-                for (const ek of extraKeysToRemove) {
+                for (const ek of extraKeysForFloor) {
                     if (Object.prototype.hasOwnProperty.call(ext, ek)) {
                         if (!copied) copied = { ...ext };
                         delete copied[ek];
@@ -756,7 +1023,7 @@ export function planChatMessagesTrim(messages, {
             }
 
             // 清理 swipe_info 中的 extra
-            if (Array.isArray(nextMsg.swipe_info) && extraKeysToRemove.length > 0) {
+            if (Array.isArray(nextMsg.swipe_info) && extraKeysForFloor.length > 0) {
                 let swipeInfoChanged = false;
                 const nextInfo = nextMsg.swipe_info.map((info, sIdx) => {
                     if (opts.swipesMode === 'keep' && sIdx !== activeSwipeIdx) {
@@ -777,7 +1044,6 @@ export function planChatMessagesTrim(messages, {
             }
 
             // 4. 正文裁剪（区分 AI 回复与 User 消息）
-            const isUserMsg = nextMsg.is_user === true;
             const isAiMsg = nextMsg.is_user === false && (nextMsg.is_system !== true || Boolean(nextMsg.extra?.api) || Array.isArray(nextMsg.swipes));
             const shouldTrimText = (isAiMsg && opts.trimAiText) || (isUserMsg && opts.trimUserText);
 
@@ -793,7 +1059,18 @@ export function planChatMessagesTrim(messages, {
                     };
                     const mainTrim = trimSingleMessageText(nextMsg.mes, ruleArg);
                     if (mainTrim.skipped) {
-                        skippedReport.push({ floor: idx, reason: mainTrim.reason || '标签边界异常' });
+                        const reportEntry = {
+                            floor: idx,
+                            reason: mainTrim.reason || '标签边界异常',
+                            emptyBlocked: Boolean(mainTrim.emptyBlocked),
+                        };
+                        skippedReport.push(reportEntry);
+                        if (mainTrim.emptyBlocked) {
+                            emptyBlockedFloors.push(reportEntry);
+                            for (const rIdx of (mainTrim.blockedRuleIndices || [])) {
+                                emptyBlockedByRule.set(rIdx, (emptyBlockedByRule.get(rIdx) || 0) + 1);
+                            }
+                        }
                     } else if (mainTrim.changed) {
                         nextMsg.mes = mainTrim.text;
                         floorChanged = true;
@@ -835,9 +1112,7 @@ export function planChatMessagesTrim(messages, {
             }
 
             if (floorChanged) {
-                const beforeBytes = byteLength(JSON.stringify(msg));
-                const afterBytes = byteLength(JSON.stringify(nextMsg));
-                const delta = Math.max(0, beforeBytes - afterBytes);
+                const delta = Math.max(0, estimateValueBytes(msg, 0) - estimateValueBytes(nextMsg, 0));
                 savedBytes += delta;
                 edits.push({
                     floor: idx,
@@ -858,6 +1133,8 @@ export function planChatMessagesTrim(messages, {
         changedFloors: edits.length,
         savedBytes,
         skippedReport,
+        emptyBlockedFloors,
+        emptyBlockedByRule,
     };
 }
 
@@ -886,23 +1163,37 @@ export async function commitTrimToActiveChat(plan) {
     }
     if (!plan?.edits?.length) return 0;
 
-    // 落盘前先整体校验：预览生成后若会话已切换、被自动裁剪或楼层被编辑，拒绝用过期计划覆盖
-    for (const edit of plan.edits) {
-        const targetMsg = ctx.chat[edit.floor];
-        const stale = !targetMsg ||
-            (edit.sourceMsg && targetMsg !== edit.sourceMsg) ||
-            targetMsg.mes !== edit.beforeMes;
-        if (stale) {
-            throw new Error(`第 ${edit.floor} 楼内容已发生变化（会话可能已切换或被修改），请重新生成预览后再裁剪`);
-        }
-    }
-
+    const sourceChat = ctx.chat;
     const activeTarget = getActiveChatTarget();
+    const validatePlan = () => {
+        if (isGenerating()) {
+            throw new Error('酒馆正在生成回复，请等待回复结束后再执行裁剪');
+        }
+        const currentTarget = getActiveChatTarget();
+        const chatChanged = getSTContext()?.chat !== sourceChat || (activeTarget && (
+            !currentTarget || currentTarget.chatId !== activeTarget.chatId ||
+            currentTarget.isGroup !== activeTarget.isGroup ||
+            (activeTarget.isGroup ? currentTarget.groupId !== activeTarget.groupId : currentTarget.avatar !== activeTarget.avatar)
+        ));
+        for (const edit of plan.edits) {
+            const targetMsg = sourceChat[edit.floor];
+            const stale = chatChanged || !targetMsg ||
+                (edit.sourceMsg && targetMsg !== edit.sourceMsg) ||
+                targetMsg.mes !== edit.beforeMes;
+            if (stale) {
+                throw new Error(`第 ${edit.floor} 楼内容已发生变化（会话可能已切换或被修改），请重新生成预览后再裁剪`);
+            }
+        }
+    };
+
+    validatePlan();
     await materializePendingMediaUploads(plan, activeTarget?.charName || ctx.name2 || '');
     if (!plan.edits.length) return 0;
+    // 图片转存会等待网络请求；返回后聊天和楼层可能已改变，写入前必须再次校验。
+    validatePlan();
 
     for (const edit of plan.edits) {
-        applyEditInPlace(ctx.chat[edit.floor], edit.nextMsg);
+        applyEditInPlace(sourceChat[edit.floor], edit.nextMsg);
     }
 
     await ctx.saveChat();
@@ -1052,9 +1343,10 @@ export async function runAutoSlidingTrimIfNeeded() {
     if (total <= eff.keepFloors) return;
 
     autoTrimRunning = true;
+    const sourceChat = ctx.chat;
     try {
         // 仅扫描滑出保护窗口的楼层 [0 .. total - eff.keepFloors - 1]
-        const plan = planChatMessagesTrim(ctx.chat, {
+        const plan = planChatMessagesTrim(sourceChat, {
             scope: 'all',
             protectRecentFloors: eff.keepFloors,
             trimOptions: eff.trimOptions,
@@ -1065,19 +1357,39 @@ export async function runAutoSlidingTrimIfNeeded() {
         await materializePendingMediaUploads(plan, active.charName || '');
         if (!plan.edits.length) return;
 
-        for (const edit of plan.edits) {
-            const msg = ctx.chat[edit.floor];
-            if (!msg) continue;
-            applyEditInPlace(msg, edit.nextMsg);
+        // 图片转存异步返回后校验会话未切换且未进入新一轮流式生成
+        const liveCtx = getSTContext();
+        const curActive = getActiveChatTarget();
+        if (isGenerating() || !liveCtx || liveCtx.chat !== sourceChat || !curActive || curActive.profileKey !== active.profileKey || curActive.chatId !== active.chatId) {
+            return;
+        }
 
-            // 若该旧楼层在当前页面 DOM 已渲染，顺手触发酒馆单楼重绘以保持一致（未渲染楼层跳过，避免酒馆内部报错）
-            if (typeof ctx.updateMessageBlock === 'function' && document.querySelector(`#chat .mes[mesid="${edit.floor}"]`)) {
-                try { ctx.updateMessageBlock(edit.floor, msg); } catch {}
+        let appliedFloors = 0;
+        for (const edit of plan.edits) {
+            const msg = sourceChat[edit.floor];
+            if (!msg || (edit.sourceMsg && msg !== edit.sourceMsg) || msg.mes !== edit.beforeMes) continue;
+            applyEditInPlace(msg, edit.nextMsg);
+            appliedFloors++;
+
+            // 若该旧楼层在当前页面 DOM 已渲染，顺手触发酒馆单楼重绘并收起已清空的原生思考折叠条
+            const mesEl = typeof document !== 'undefined' ? document.querySelector(`#chat .mes[mesid="${edit.floor}"]`) : null;
+            if (typeof liveCtx.updateMessageBlock === 'function' && mesEl) {
+                try {
+                    liveCtx.updateMessageBlock(edit.floor, msg);
+                    if (!msg.extra?.reasoning) {
+                        const detailsEl = mesEl.querySelector('.mes_reasoning_details');
+                        if (detailsEl) {
+                            detailsEl.removeAttribute('open');
+                            detailsEl.dataset.hasContent = 'false';
+                        }
+                    }
+                } catch {}
             }
         }
-        await ctx.saveChat();
+        if (!appliedFloors) return;
+        await liveCtx.saveChat();
         bumpArchiveCacheEpoch();
-        console.log(`[ST-Slimmer] 自动滑动裁剪完成：清理 ${plan.changedFloors} 楼，释放 ${formatBytes(plan.savedBytes)}`);
+        console.log(`[ST-Slimmer] 自动滑动裁剪完成：清理 ${appliedFloors} 楼，释放 ${formatBytes(plan.savedBytes)}`);
     } catch (err) {
         console.warn('[ST-Slimmer] 自动滑动裁剪跳过:', err);
     } finally {
@@ -1094,6 +1406,192 @@ function sameRuleAsTag(rule, info) {
     return norm(rule.start) === info.start.toLowerCase() && norm(rule.end) === info.end.toLowerCase();
 }
 
+export const RANGE_TRIM_HELP_HTML = `
+    <ul>
+        <li><b>前后都填</b>：剪掉两标签之间的内容（含标签）。</li>
+        <li><b>前空后填</b>：剪掉后标签<b>之前</b>的内容（默认按<b>末个</b>，可点按钮切首个）。</li>
+        <li><b>前填后空</b>：剪掉前标签<b>之后</b>的内容（默认按<b>首个</b>，可点按钮切末个）。</li>
+        <li><b>防空保护</b>：裁剪后整楼变空时自动拦截不执行并标红。</li>
+    </ul>
+`;
+
+/**
+ * 渲染通用「前/后双框区间裁剪规则列表」（供会话瘦身与 TXT 导出共用，支持单边首/末锚点自选与致空原地标红）
+ */
+export function renderDualBoxRangeRulesList(rulesListEl, {
+    rules,
+    allowModeSelect = true,
+    emptyHintText = '暂无额外自定义区间规则。',
+    onTextDebounced,
+    onImmediateChange,
+}) {
+    let blockedMap = new Map(); // ruleIdx -> count
+    let rowHolders = [];
+
+    function applyBlockedHighlights() {
+        rowHolders.forEach((holder, idx) => {
+            if (!holder) return;
+            const count = blockedMap.get(idx) || 0;
+            holder.row.classList.toggle('sts-rule-row-danger', count > 0);
+            if (count > 0) {
+                holder.errBadge.hidden = false;
+                holder.errBadge.textContent = `致空拦截 ${count} 楼`;
+            } else {
+                holder.errBadge.hidden = true;
+                holder.errBadge.textContent = '';
+            }
+        });
+    }
+
+    function render() {
+        rulesListEl.replaceChildren();
+        rowHolders = [];
+        if (!rules.length) {
+            const hint = document.createElement('div');
+            hint.className = 'sts-hint';
+            hint.style.marginTop = '4px';
+            hint.textContent = emptyHintText;
+            rulesListEl.appendChild(hint);
+            return;
+        }
+
+        rules.forEach((rule, rIdx) => {
+            const row = document.createElement('div');
+            row.className = 'sts-row';
+            row.style.marginTop = '6px';
+
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = rule.enabled !== false;
+            cb.onchange = () => {
+                rule.enabled = cb.checked;
+                onImmediateChange?.();
+            };
+
+            const sIn = document.createElement('input');
+            sIn.className = 'sts-input';
+            sIn.placeholder = '前标签（可留空=剪前面）';
+            sIn.style.cssText = 'flex:1 1 135px;min-width:115px;';
+            sIn.value = rule.start || '';
+
+            const eIn = document.createElement('input');
+            eIn.className = 'sts-input';
+            eIn.placeholder = '后标签（可留空=剪后面）';
+            eIn.style.cssText = 'flex:1 1 135px;min-width:115px;';
+            eIn.value = rule.end || '';
+
+            const modeSel = document.createElement('select');
+            modeSel.className = 'sts-select';
+            if (allowModeSelect) {
+                for (const [mv, ml] of [
+                    ['remove', '整段删除(含标签)'],
+                    ['keep', '保护保留'],
+                    ['unwrap', '仅去标签留文字'],
+                ]) {
+                    const o = document.createElement('option');
+                    o.value = mv;
+                    o.textContent = ml;
+                    if ((rule.mode || 'remove') === mv) o.selected = true;
+                    modeSel.appendChild(o);
+                }
+                modeSel.onchange = () => {
+                    rule.mode = modeSel.value;
+                    onImmediateChange?.();
+                };
+            }
+
+            const anchorBtn = document.createElement('button');
+            anchorBtn.type = 'button';
+            anchorBtn.className = 'sts-btn sts-anchor-btn';
+
+            const syncRowModeControls = () => {
+                const hasS = Boolean(String(rule.start || '').trim());
+                const hasE = Boolean(String(rule.end || '').trim());
+                const isBeforeEnd = !hasS && hasE;
+                const isAfterStart = hasS && !hasE;
+                if (isBeforeEnd) {
+                    modeSel.style.display = 'none';
+                    anchorBtn.style.display = '';
+                    const isFirst = rule.anchor === 'first';
+                    anchorBtn.textContent = isFirst ? '剪前面 · 按首个' : '剪前面 · 按末个';
+                    anchorBtn.title = '前空后填：剪掉该标签之前的内容（含标签）。点击切换遇到多个同名标签时按「末个（默认）」还是「首个」截断';
+                } else if (isAfterStart) {
+                    modeSel.style.display = 'none';
+                    anchorBtn.style.display = '';
+                    const isLast = rule.anchor === 'last';
+                    anchorBtn.textContent = isLast ? '剪后面 · 按末个' : '剪后面 · 按首个';
+                    anchorBtn.title = '前填后空：剪掉该标签之后的内容（含标签）。点击切换遇到多个同名标签时按「首个（默认）」还是「末个」截断';
+                } else {
+                    anchorBtn.style.display = 'none';
+                    modeSel.style.display = allowModeSelect ? '' : 'none';
+                }
+            };
+
+            anchorBtn.onclick = () => {
+                const hasS = Boolean(String(rule.start || '').trim());
+                const hasE = Boolean(String(rule.end || '').trim());
+                if (!hasS && hasE) {
+                    rule.anchor = rule.anchor === 'first' ? 'last' : 'first';
+                } else if (hasS && !hasE) {
+                    rule.anchor = rule.anchor === 'last' ? 'first' : 'last';
+                }
+                syncRowModeControls();
+                onImmediateChange?.();
+            };
+
+            sIn.oninput = () => {
+                rule.start = sIn.value;
+                syncRowModeControls();
+                onTextDebounced?.();
+            };
+            eIn.oninput = () => {
+                rule.end = eIn.value;
+                syncRowModeControls();
+                onTextDebounced?.();
+            };
+
+            const errBadge = document.createElement('span');
+            errBadge.className = 'sts-badge sts-badge-danger';
+            errBadge.hidden = true;
+
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'sts-btn sts-btn-sm sts-btn-danger';
+            delBtn.textContent = '移除';
+            delBtn.onclick = () => {
+                rules.splice(rIdx, 1);
+                const shifted = new Map();
+                for (const [k, v] of blockedMap) {
+                    if (k < rIdx) shifted.set(k, v);
+                    else if (k > rIdx) shifted.set(k - 1, v);
+                }
+                blockedMap = shifted;
+                render();
+                onImmediateChange?.();
+            };
+
+            syncRowModeControls();
+            row.append(cb, sIn, eIn);
+            if (allowModeSelect) row.appendChild(modeSel);
+            row.append(anchorBtn, errBadge, delBtn);
+            rulesListEl.appendChild(row);
+            rowHolders[rIdx] = { row, errBadge };
+        });
+
+        applyBlockedHighlights();
+    }
+
+    render();
+
+    return {
+        rerender: render,
+        setEmptyBlockedRules(nextMap) {
+            blockedMap = nextMap instanceof Map ? nextMap : new Map();
+            applyBlockedHighlights();
+        },
+    };
+}
+
 /**
  * 渲染通用标签规则与扫描配置子面板（供当前会话面板和总控台共用）
  */
@@ -1107,6 +1605,7 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
     const debouncedTextChange = () => {
         clearTimeout(textChangeTimer);
         textChangeTimer = setTimeout(() => {
+            if (!container.isConnected) return;
             for (const sync of chipSyncers) sync();
             onChange?.();
         }, 250);
@@ -1137,27 +1636,30 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
         grid.appendChild(lbl);
     };
 
-    addToggle('修剪 AI 回复正文标签', 'trimAiText');
-    addToggle('修剪 User 消息正文标签', 'trimUserText');
-    addToggle('启用内置标签规则 (<think>/<summy>/状态栏等)', 'useBuiltInTags');
-    addToggle('彻底删除 <!-- 注释 -->', 'stripComments');
-    addToggle('清理独立原生思维链 (extra.reasoning)', 'stripReasoningExtra');
+    addToggle('修剪 AI 回复', 'trimAiText');
+    addToggle('修剪 User 消息', 'trimUserText');
+    addToggle('内置标签规则', 'useBuiltInTags', '<think>、<summy>、状态栏、小剧场等常见冗余标签');
+    addToggle('删除 <!-- 注释 -->', 'stripComments');
+    addToggle('清理原生思维链', 'stripReasoningExtra', 'extra.reasoning 等独立思维链字段');
 
     sec.appendChild(grid);
 
+    const formGrid = document.createElement('div');
+    formGrid.className = 'sts-form-grid';
+    formGrid.style.marginTop = '10px';
+
     // Swipes 处理模式
-    const swipeRow = document.createElement('div');
-    swipeRow.className = 'sts-row';
-    swipeRow.style.marginTop = '8px';
+    const swipeRow = document.createElement('label');
+    swipeRow.className = 'sts-field';
     const swipeLabel = document.createElement('span');
-    swipeLabel.textContent = '未选中的重生成版本 (Swipes)：';
-    swipeLabel.style.fontSize = '13px';
+    swipeLabel.className = 'sts-field-label';
+    swipeLabel.textContent = '未选中的 Swipes';
     const swipeSelect = document.createElement('select');
     swipeSelect.className = 'sts-select';
     for (const [val, txt] of [
         ['keep', '保留不动'],
-        ['sync', '同步修剪其他版本正文'],
-        ['delete', '直接删除未选中废稿（大幅瘦身）'],
+        ['sync', '同步修剪正文'],
+        ['delete', '直接删除（瘦身最多）'],
     ]) {
         const opt = document.createElement('option');
         opt.value = val;
@@ -1170,21 +1672,21 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
         onChange?.();
     };
     swipeRow.append(swipeLabel, swipeSelect);
-    sec.appendChild(swipeRow);
+    formGrid.appendChild(swipeRow);
 
     // 内嵌 Base64 大图处理模式（外置落盘 vs 直接剥离）
-    const mediaRow = document.createElement('div');
-    mediaRow.className = 'sts-row';
-    mediaRow.style.marginTop = '6px';
+    const mediaRow = document.createElement('label');
+    mediaRow.className = 'sts-field';
+    mediaRow.title = '转存：图片照常显示，存档体积大幅缩小';
     const mediaLabel = document.createElement('span');
-    mediaLabel.textContent = '内嵌 Base64 大图/媒体：';
-    mediaLabel.style.fontSize = '13px';
+    mediaLabel.className = 'sts-field-label';
+    mediaLabel.textContent = '内嵌 Base64 媒体';
     const mediaSelect = document.createElement('select');
     mediaSelect.className = 'sts-select';
     for (const [val, txt] of [
         ['keep', '保留不动'],
-        ['externalize', '无损转存为本地图片文件（图片照常显示，存档缩小 99%）'],
-        ['strip', '直接移除内嵌 Base64 数据'],
+        ['externalize', '转存为本地图片（无损）'],
+        ['strip', '直接移除'],
     ]) {
         const opt = document.createElement('option');
         opt.value = val;
@@ -1197,46 +1699,48 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
         onChange?.();
     };
     mediaRow.append(mediaLabel, mediaSelect);
-    sec.appendChild(mediaRow);
+    formGrid.appendChild(mediaRow);
+    sec.appendChild(formGrid);
 
-    // Extra 附加垃圾折叠区
-    const extraDetails = document.createElement('details');
-    extraDetails.style.marginTop = '8px';
-    const extraSummary = document.createElement('summary');
-    extraSummary.className = 'sts-hint';
-    extraSummary.style.cursor = 'pointer';
-    extraSummary.textContent = '展开选择要一并清理的插件隐藏附加数据 (extra)';
-    extraDetails.appendChild(extraSummary);
+    // 零硬编码动态反查：仅当当前会话实际检出非原生大体积隐藏附加字段时才显示，平时 0 占位
+    if (Array.isArray(messagesForScan) && messagesForScan.length > 0) {
+        const bloatItems = discoverNonNativeExtraBloat(messagesForScan);
+        if (bloatItems.length > 0) {
+            const dynFold = document.createElement('details');
+            dynFold.style.marginTop = '8px';
+            const dynSum = document.createElement('summary');
+            dynSum.className = 'sts-hint';
+            dynSum.title = '第三方插件写入的隐藏数据，按需勾选清理';
+            dynSum.textContent = `非原生附加数据（${bloatItems.length} 项）`;
+            dynFold.appendChild(dynSum);
 
-    const extraGrid = document.createElement('div');
-    extraGrid.className = 'sts-check-grid';
-    extraGrid.style.marginTop = '6px';
-    const extraSet = new Set(trimOptions.extraCleanKeys || []);
-    for (const item of EXTRA_CLEANABLE_ITEMS) {
-        const lbl = document.createElement('label');
-        lbl.className = 'sts-check-item';
-        lbl.style.fontSize = '12.5px';
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = extraSet.has(item.id) || item.keys.some(k => extraSet.has(k));
-        cb.onchange = () => {
-            if (cb.checked) {
-                extraSet.add(item.id);
-            } else {
-                // 规划器同时识别条目 id 与字段名，取消勾选时需一并移除，否则仍会被清理
-                extraSet.delete(item.id);
-                for (const k of item.keys) extraSet.delete(k);
+            const dynGrid = document.createElement('div');
+            dynGrid.className = 'sts-check-grid';
+            dynGrid.style.marginTop = '6px';
+            const pickedDyn = new Set(Array.isArray(trimOptions.dynamicExtraTargets) ? trimOptions.dynamicExtraTargets : []);
+            for (const item of bloatItems) {
+                const lbl = document.createElement('label');
+                lbl.className = 'sts-check-item';
+                lbl.style.fontSize = '12.5px';
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = pickedDyn.has(item.id);
+                cb.onchange = () => {
+                    if (cb.checked) pickedDyn.add(item.id);
+                    else pickedDyn.delete(item.id);
+                    trimOptions.dynamicExtraTargets = [...pickedDyn];
+                    onChange?.();
+                };
+                const sp = document.createElement('span');
+                sp.textContent = `${item.label} (${item.floors}楼 · ${formatBytes(item.totalBytes)})`;
+                lbl.append(cb, sp);
+                dynGrid.appendChild(lbl);
             }
-            trimOptions.extraCleanKeys = [...extraSet];
-            onChange?.();
-        };
-        const sp = document.createElement('span');
-        sp.textContent = item.label;
-        lbl.append(cb, sp);
-        extraGrid.appendChild(lbl);
+            dynFold.appendChild(dynGrid);
+            sec.appendChild(dynFold);
+        }
     }
-    extraDetails.appendChild(extraGrid);
-    sec.appendChild(extraDetails);
+
     container.appendChild(sec);
 
     // 标签扫描与自定义规则卡
@@ -1245,17 +1749,27 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
     const tagHeader = document.createElement('div');
     tagHeader.className = 'sts-row';
     tagHeader.style.justifyContent = 'space-between';
-    tagHeader.innerHTML = `<span class="sts-section-title" style="margin:0;">自定义标签裁剪规则</span>`;
+
+    const titleWrap = document.createElement('span');
+    titleWrap.className = 'sts-section-title';
+    titleWrap.style.margin = '0';
+    titleWrap.textContent = '标签与区间规则';
+    const { btn: helpBtn, panel: helpPanel } = createHelpTipToggle(RANGE_TRIM_HELP_HTML);
+    titleWrap.appendChild(helpBtn);
+    tagHeader.appendChild(titleWrap);
 
     const btnGroup = document.createElement('div');
     btnGroup.className = 'sts-row';
     btnGroup.style.margin = '0';
 
+    let rangeListCtrl = null;
+
     if (Array.isArray(messagesForScan) && messagesForScan.length > 0) {
         const scanBtn = document.createElement('button');
         scanBtn.type = 'button';
         scanBtn.className = 'sts-btn sts-btn-sm';
-        scanBtn.textContent = '🔍 扫描当前聊天中的标签';
+        scanBtn.textContent = '扫描标签';
+        scanBtn.title = '扫描当前聊天前 300 楼中出现的标签';
         btnGroup.appendChild(scanBtn);
 
         const chipsWrap = document.createElement('div');
@@ -1271,7 +1785,7 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
             if (!found.size) {
                 const empty = document.createElement('span');
                 empty.className = 'sts-hint';
-                empty.textContent = '前 300 楼内未发现成对 XML 标签。';
+                empty.textContent = '前 300 楼内未发现成对标签。';
                 chipsWrap.appendChild(empty);
                 return;
             }
@@ -1279,9 +1793,8 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
                 const chip = document.createElement('button');
                 chip.type = 'button';
                 chip.className = 'sts-chip';
-                const isBuiltInTag = !info.single && BUILTIN_STORY_TAGS.has(info.name.toLowerCase());
+                const isBuiltInTag = (!info.kind || info.kind === 'xml') && !info.single && BUILTIN_STORY_TAGS.has(info.name.toLowerCase());
 
-                // 无自定义规则时的默认生效模式：内置标签为删除，其余为忽略
                 const defaultMode = () => (isBuiltInTag && trimOptions.useBuiltInTags ? 'remove' : 'ignore');
                 const findRuleIdx = () => tagRules.findIndex(r => sameRuleAsTag(r, info));
                 const currentMode = () => {
@@ -1292,8 +1805,8 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
                 const syncChipState = () => {
                     const mode = currentMode();
                     chip.setAttribute('data-mode', mode);
-                    const prefix = mode === 'remove' ? '🗑️删 ' : mode === 'keep' ? '🛡️留 ' : mode === 'unwrap' ? '✂️去壳 ' : '';
-                    chip.textContent = `${prefix}<${info.name}>`;
+                    const prefix = mode === 'remove' ? '删 · ' : mode === 'keep' ? '留 · ' : mode === 'unwrap' ? '去壳 · ' : '';
+                    chip.textContent = `${prefix}${info.display || `<${info.name}>`}`;
                     chip.title = info.single
                         ? '点击切换：整段删除 ↔ 忽略'
                         : '点击切换：整段删除 → 保留内容 → 去标签外壳留文字 → 忽略';
@@ -1302,13 +1815,11 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
                 chip.onclick = () => {
                     const cycle = info.single ? ['remove', 'ignore'] : ['remove', 'keep', 'unwrap', 'ignore'];
                     const def = defaultMode();
-                    // 内置标签在没有自定义规则时本身就会被删除，「忽略」状态无法表达，故从循环中剔除
                     const effCycle = def === 'remove' ? cycle.filter(m => m !== 'ignore') : cycle;
                     const curMode = currentMode();
                     const nextMode = effCycle[(effCycle.indexOf(curMode) + 1) % effCycle.length];
                     const idx = findRuleIdx();
                     if (nextMode === def) {
-                        // 回到默认模式时直接移除自定义规则，避免产生冗余规则
                         if (idx >= 0) tagRules.splice(idx, 1);
                     } else if (idx >= 0) {
                         tagRules[idx].mode = nextMode;
@@ -1316,7 +1827,8 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
                     } else {
                         tagRules.push({ enabled: true, start: info.start, end: info.end, mode: nextMode });
                     }
-                    renderRulesList();
+                    rangeListCtrl?.rerender();
+                    for (const sync of chipSyncers) sync();
                     onChange?.();
                 };
 
@@ -1325,113 +1837,110 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
                 chipsWrap.appendChild(chip);
             }
         };
-        tagCard.append(tagHeader, chipsWrap);
+        tagCard.append(tagHeader, helpPanel, chipsWrap);
     } else {
-        tagCard.appendChild(tagHeader);
+        tagCard.append(tagHeader, helpPanel);
     }
 
     const addRuleBtn = document.createElement('button');
     addRuleBtn.type = 'button';
     addRuleBtn.className = 'sts-btn sts-btn-sm';
-    addRuleBtn.textContent = '＋ 手动添加标记';
+    addRuleBtn.textContent = '＋ 添加匹配区间';
     btnGroup.appendChild(addRuleBtn);
     tagHeader.appendChild(btnGroup);
 
     const rulesListEl = document.createElement('div');
     tagCard.appendChild(rulesListEl);
 
-    function renderRulesList() {
-        rulesListEl.replaceChildren();
-        // 规则增删改后同步刷新已扫描出的标签胶囊状态
-        for (const sync of chipSyncers) sync();
-        if (!tagRules.length) {
-            const hint = document.createElement('div');
-            hint.className = 'sts-hint';
-            hint.style.marginTop = '4px';
-            hint.textContent = '暂无额外自定义标记（内置规则已涵盖 <think>、<summy>、<status>、<options>、<小剧场> 等常见标签）。';
-            rulesListEl.appendChild(hint);
-            return;
-        }
-        tagRules.forEach((rule, rIdx) => {
-            const row = document.createElement('div');
-            row.className = 'sts-row';
-            row.style.marginTop = '6px';
-
-            const cb = document.createElement('input');
-            cb.type = 'checkbox';
-            cb.checked = rule.enabled !== false;
-            cb.onchange = () => {
-                rule.enabled = cb.checked;
-                for (const sync of chipSyncers) sync();
-                onChange?.();
-            };
-
-            const sIn = document.createElement('input');
-            sIn.className = 'sts-input';
-            sIn.placeholder = '起始如 <小剧场>';
-            sIn.style.width = '130px';
-            sIn.value = rule.start || '';
-            sIn.oninput = () => { rule.start = sIn.value; debouncedTextChange(); };
-
-            const eIn = document.createElement('input');
-            eIn.className = 'sts-input';
-            eIn.placeholder = '结束如 </小剧场>';
-            eIn.style.width = '135px';
-            eIn.value = rule.end || '';
-            eIn.oninput = () => { rule.end = eIn.value; debouncedTextChange(); };
-
-            const modeSel = document.createElement('select');
-            modeSel.className = 'sts-select';
-            for (const [mv, ml] of [
-                ['remove', '整段删除(含标签)'],
-                ['keep', '保护保留'],
-                ['unwrap', '仅去标签留文字'],
-            ]) {
-                const o = document.createElement('option');
-                o.value = mv;
-                o.textContent = ml;
-                if (rule.mode === mv) o.selected = true;
-                modeSel.appendChild(o);
-            }
-            modeSel.onchange = () => {
-                rule.mode = modeSel.value;
-                for (const sync of chipSyncers) sync();
-                onChange?.();
-            };
-
-            const delBtn = document.createElement('button');
-            delBtn.type = 'button';
-            delBtn.className = 'sts-btn sts-btn-sm sts-btn-danger';
-            delBtn.textContent = '移除';
-            delBtn.onclick = () => {
-                tagRules.splice(rIdx, 1);
-                renderRulesList();
-                onChange?.();
-            };
-
-            row.append(cb, sIn, eIn, modeSel, delBtn);
-            rulesListEl.appendChild(row);
-        });
-    }
+    rangeListCtrl = renderDualBoxRangeRulesList(rulesListEl, {
+        rules: tagRules,
+        allowModeSelect: true,
+        emptyHintText: '暂无自定义区间，点 ? 查看用法。',
+        onTextDebounced: debouncedTextChange,
+        onImmediateChange: () => {
+            for (const sync of chipSyncers) sync();
+            onChange?.();
+        },
+    });
 
     addRuleBtn.onclick = () => {
-        tagRules.push({ enabled: true, start: '', end: '', mode: 'remove' });
-        renderRulesList();
+        tagRules.push({ enabled: true, start: '', end: '', mode: 'remove', anchor: 'auto' });
+        rangeListCtrl.rerender();
     };
 
-    renderRulesList();
     container.appendChild(tagCard);
+    return {
+        setEmptyBlockedRules: (map) => rangeListCtrl?.setEmptyBlockedRules(map),
+    };
 }
 
 /**
- * 快速递归估算消息对象的 UTF-8 字节体积，避免对含百万字重roll或 Base64 大图的楼层反复执行巨型 JSON.stringify 分配
+ * 零硬编码动态反查会话中由未知第三方插件写入的非原生隐藏大数据字段（不匹配任何写死插件名单，没有则返空）
  */
+export function discoverNonNativeExtraBloat(messages) {
+    if (!Array.isArray(messages) || !messages.length) return [];
+    const stats = new Map(); // id ('extra:k' | 'top:k') -> { id, scope, key, label, floors, totalBytes }
+
+    const addHit = (scope, key, val, floorSeenSet) => {
+        const id = `${scope}:${key}`;
+        const bytes = estimateValueBytes(val, 0);
+        let rec = stats.get(id);
+        if (!rec) {
+            rec = {
+                id,
+                scope,
+                key,
+                label: scope === 'extra' ? `extra.${key}` : key,
+                floors: 0,
+                totalBytes: 0,
+            };
+            stats.set(id, rec);
+        }
+        rec.totalBytes += bytes;
+        if (!floorSeenSet.has(id)) {
+            floorSeenSet.add(id);
+            rec.floors++;
+        }
+    };
+
+    for (const msg of messages) {
+        if (!msg || typeof msg !== 'object') continue;
+        const floorSeen = new Set();
+        for (const k of Object.keys(msg)) {
+            if (!NATIVE_TOP_MESSAGE_KEYS.has(k) && msg[k] !== undefined && msg[k] !== null) {
+                addHit('top', k, msg[k], floorSeen);
+            }
+        }
+        if (msg.extra && typeof msg.extra === 'object' && !Array.isArray(msg.extra)) {
+            for (const ek of Object.keys(msg.extra)) {
+                if (!NATIVE_EXTRA_MESSAGE_KEYS.has(ek) && msg.extra[ek] !== undefined && msg.extra[ek] !== null) {
+                    addHit('extra', ek, msg.extra[ek], floorSeen);
+                }
+            }
+        }
+        if (Array.isArray(msg.swipe_info)) {
+            for (const info of msg.swipe_info) {
+                const sExt = info?.extra;
+                if (!sExt || typeof sExt !== 'object' || Array.isArray(sExt)) continue;
+                for (const ek of Object.keys(sExt)) {
+                    if (!NATIVE_EXTRA_MESSAGE_KEYS.has(ek) && sExt[ek] !== undefined && sExt[ek] !== null) {
+                        addHit('extra', ek, sExt[ek], floorSeen);
+                    }
+                }
+            }
+        }
+    }
+
+    return [...stats.values()]
+        .filter(item => item.totalBytes >= 1024 || (item.floors >= 3 && item.totalBytes >= 256))
+        .sort((a, b) => b.totalBytes - a.totalBytes);
+}
 function estimateValueBytes(val, depth = 0) {
     if (val == null) return 4;
     const t = typeof val;
     if (t === 'string') return byteLength(val) + 2;
     if (t === 'number' || t === 'boolean') return 6;
-    if (depth > 5) return 16;
+    if (depth > 8) return 16;
     if (Array.isArray(val)) {
         let sum = 2;
         for (let i = 0; i < val.length; i++) sum += estimateValueBytes(val[i], depth + 1) + 1;
@@ -1457,7 +1966,7 @@ export function findHeaviestChatFloors(messages, topN = 10) {
         const totalBytes = estimateValueBytes(m, 0);
         const mesBytes = byteLength(m.mes || '');
         const swipeCount = Array.isArray(m.swipes) ? m.swipes.length : 1;
-        const hasReasoning = Boolean(m.extra?.reasoning);
+        const hasReasoning = Boolean(m.extra?.reasoning || m.extra?.reasoning_signature || m.extra?.reasoning_details);
         return {
             floor: idx,
             sender: m.name || (m.is_user ? 'User' : 'AI'),
@@ -1508,7 +2017,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
     footer.replaceChildren();
 
     if (!active || !Array.isArray(ctx?.chat)) {
-        body.innerHTML = `<div class="sts-view-stage"><div class="sts-empty">请先进入一个聊天会话，或切换到「📊 全馆存档」清理历史记录。</div></div>`;
+        body.innerHTML = `<div class="sts-view-stage"><div class="sts-empty">请先进入一个聊天会话，或切换到「全馆存档」清理历史记录。</div></div>`;
         return;
     }
 
@@ -1523,42 +2032,59 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
     let currentPlan = null;
 
     const stage = document.createElement('div');
-    stage.className = 'sts-view-stage';
+    stage.className = 'sts-view-stage sts-chat-slimmer';
 
     const tabs = document.createElement('div');
-    tabs.className = 'sts-tabs';
+    tabs.className = 'sts-tabs sts-chat-tabs';
     const tabManual = document.createElement('button');
     tabManual.type = 'button';
     tabManual.className = 'sts-tab active';
-    tabManual.textContent = `立即裁剪 (${active.charName} · ${ctx.chat.length} 楼)`;
+    tabManual.textContent = '立即裁剪';
     const tabAuto = document.createElement('button');
     tabAuto.type = 'button';
     tabAuto.className = 'sts-tab';
+    tabAuto.textContent = '自动裁剪';
+    const contextCard = document.createElement('div');
+    contextCard.className = 'sts-chat-context';
+    const contextName = document.createElement('span');
+    contextName.className = 'sts-chat-context-name';
+    contextName.textContent = active.charName;
+    const contextDetails = document.createElement('div');
+    contextDetails.className = 'sts-chat-context-details';
+    const contextFloors = document.createElement('span');
+    contextFloors.className = 'sts-badge';
+    contextFloors.textContent = `${ctx.chat.length} 楼`;
+    const contextAuto = document.createElement('span');
+    contextAuto.className = 'sts-chat-auto-status';
+    contextDetails.append(contextFloors, contextAuto);
+    contextCard.append(contextName, contextDetails);
     const refreshAutoTabLabel = () => {
         const cur = getEffectiveChatSlimConfig(active.profileKey);
-        tabAuto.textContent = `自动滑动裁剪 (100+n) ${cur.autoEnabled ? '🟢已开启' : '⚪默认关'}`;
+        contextAuto.textContent = `自动裁剪 · ${cur.autoEnabled ? '已开启' : '未开启'}`;
     };
     refreshAutoTabLabel();
     tabs.append(tabManual, tabAuto);
 
     const contentWrap = document.createElement('div');
-    stage.append(tabs, contentWrap);
+    stage.append(tabs, contextCard, contentWrap);
     body.appendChild(stage);
 
     const footerStatus = document.createElement('span');
-    footerStatus.style.cssText = 'font-size:13px;color:var(--sts-muted);';
+    footerStatus.className = 'sts-footer-status';
     const footerActions = document.createElement('div');
     footerActions.className = 'sts-footer-actions';
     footer.append(footerStatus, footerActions);
 
     function persistWorkingRules() {
+        const cleanOpts = structuredClone(workingTrimOptions);
+        delete cleanOpts.dynamicExtraTargets;
         if (eff.customRulesEnabled) {
             updateCharacterSlimProfile(active.profileKey, {
-                trimOptions: structuredClone(workingTrimOptions),
+                trimOptions: cleanOpts,
                 tagRules: structuredClone(workingTagRules),
             });
         } else {
-            settings.trimOptions = structuredClone(workingTrimOptions);
+            settings.trimOptions = cleanOpts;
             settings.tagRules = structuredClone(workingTagRules);
             saveSettings();
         }
@@ -1578,41 +2104,40 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
 
         const warn = document.createElement('div');
         warn.className = 'sts-alert sts-alert-warn';
-        warn.innerHTML = '⚠️ <strong>裁剪模式</strong>：将直接从聊天记录中移除选中的冗余内容（不生成备份、不可恢复），仅保留干净正文。';
+        warn.innerHTML = '<strong>直接修改聊天记录</strong>：移除选中的冗余内容，不生成备份，无法恢复。';
         contentWrap.appendChild(warn);
 
         // 范围设置卡片
         const rangeCard = document.createElement('div');
-        rangeCard.className = 'sts-card';
-        rangeCard.innerHTML = `<div class="sts-section-title">裁剪楼层范围（共 0 ~ ${Math.max(0, ctx.chat.length - 1)} 楼）</div>`;
+        rangeCard.className = 'sts-card sts-chat-range-card';
+        rangeCard.innerHTML = `<div class="sts-section-title">裁剪范围 <span class="sts-hint" style="font-weight:400;">0 ~ ${Math.max(0, ctx.chat.length - 1)} 楼</span></div>`;
 
         const rRow = document.createElement('div');
-        rRow.className = 'sts-row';
+        rRow.className = 'sts-row sts-chat-range-controls';
 
         const scopeSel = document.createElement('select');
         scopeSel.className = 'sts-select';
-        scopeSel.innerHTML = `<option value="all">全部历史楼层</option><option value="custom">自定义指定楼层区间</option>`;
+        scopeSel.innerHTML = `<option value="all">全部楼层</option><option value="custom">指定区间</option>`;
         scopeSel.value = scopeMode;
 
         const rangeIn = document.createElement('input');
         rangeIn.type = 'text';
-        rangeIn.className = 'sts-input';
+        rangeIn.className = 'sts-input sts-chat-range-input';
         rangeIn.placeholder = '例如 0-50, 80-100';
         rangeIn.value = customRangeText;
         rangeIn.style.display = scopeMode === 'custom' ? '' : 'none';
 
         const protLbl = document.createElement('label');
-        protLbl.className = 'sts-row';
-        protLbl.style.marginLeft = 'auto';
-        protLbl.innerHTML = `<span>保护末尾最近</span>`;
+        protLbl.className = 'sts-chat-protection';
+        protLbl.title = '填 0 则全部裁剪';
+        protLbl.innerHTML = `<span>保护最近</span>`;
         const protIn = document.createElement('input');
         protIn.type = 'number';
         protIn.min = '0';
         protIn.className = 'sts-input';
-        protIn.style.width = '72px';
         protIn.value = String(protectFloors);
         const protTail = document.createElement('span');
-        protTail.textContent = '楼不剪 (填 0 则整档全剪)';
+        protTail.textContent = '楼';
         protLbl.append(protIn, protTail);
 
         rRow.append(scopeSel, rangeIn, protLbl);
@@ -1628,7 +2153,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
             if (!heavyFloors.length) return;
             const heavyFold = document.createElement('details');
             heavyFold.style.marginTop = '8px';
-            heavyFold.innerHTML = `<summary class="sts-hint" style="cursor:pointer;">🏋️ 查看占用体积最高的重灾楼层 Top ${heavyFloors.length}（支持一键跳转查看或单独指定裁剪）</summary>`;
+            heavyFold.innerHTML = `<summary class="sts-hint">体积最大的楼层 Top ${heavyFloors.length}</summary>`;
             const hList = document.createElement('div');
             hList.className = 'sts-list';
             hList.style.marginTop = '6px';
@@ -1664,7 +2189,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
                 const jumpBtn = document.createElement('button');
                 jumpBtn.type = 'button';
                 jumpBtn.className = 'sts-btn sts-btn-sm';
-                jumpBtn.textContent = '📍 跳转';
+                jumpBtn.textContent = '跳转';
                 jumpBtn.onclick = () => {
                     if (jumpToChatFloorAndHighlight(hf.floor)) {
                         onClose?.();
@@ -1697,12 +2222,13 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         const execBtn = document.createElement('button');
         execBtn.type = 'button';
         execBtn.className = 'sts-btn sts-btn-danger';
-        const EXEC_LABEL = '✂️ 立即彻底裁剪（无备份）';
+        const EXEC_LABEL = '立即裁剪（无备份）';
         execBtn.textContent = EXEC_LABEL;
         execBtn.disabled = true;
         footerStatus.textContent = '正在分析会话…';
 
         let previewTimer = null;
+        let ruleConfigCtrl = null;
         const recomputePreview = (shouldPersist = true) => {
             clearTimeout(previewTimer);
             previewTimer = null;
@@ -1716,31 +2242,39 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
                     trimOptions: workingTrimOptions,
                     tagRules: workingTagRules,
                 });
+                ruleConfigCtrl?.setEmptyBlockedRules(currentPlan.emptyBlockedByRule);
+
                 const skipped = currentPlan.skippedReport;
-                // 安全跳过明细（最多列出 30 条，便于排查哪些楼层因边界异常未被裁剪）
+                const emptyFloors = currentPlan.emptyBlockedFloors || [];
+                const emptyAlertHtml = emptyFloors.length ? `
+                    <div class="sts-alert sts-alert-danger" style="margin-bottom:8px;">
+                        <strong>已拦截 ${emptyFloors.length} 楼</strong>：第 ${emptyFloors.slice(0, 8).map(e => '#' + e.floor).join('、')}${emptyFloors.length > 8 ? ' 等' : ''} 楼裁剪后正文为空，已保留原文。请检查标红规则。
+                    </div>` : '';
+
+                // 安全跳过明细（最多列出 30 条，致空拦截项显著标红）
                 const skippedHtml = skipped.length ? `
-                    <details style="margin-top:8px;">
-                        <summary class="sts-hint" style="cursor:pointer;">查看安全跳过明细（${skipped.length} 条）</summary>
+                    <details style="margin-top:8px;" ${emptyFloors.length ? 'open' : ''}>
+                        <summary class="sts-hint" style="${emptyFloors.length ? 'color:var(--sts-danger);font-weight:600;' : ''}">跳过与拦截明细（${skipped.length} 条）</summary>
                         <div class="sts-list" style="margin-top:6px;max-height:150px;">
-                            ${skipped.slice(0, 30).map(s => `<div class="sts-kv"><span>#${s.floor} 楼</span><span>${escapeHtml(s.reason)}</span></div>`).join('')}
+                            ${skipped.slice(0, 30).map(s => `<div class="sts-kv" style="${s.emptyBlocked ? 'color:var(--sts-danger);font-weight:600;' : ''}"><span>#${s.floor} 楼</span><span style="${s.emptyBlocked ? 'color:var(--sts-danger);' : ''}">${escapeHtml(s.reason)}</span></div>`).join('')}
                             ${skipped.length > 30 ? `<div class="sts-hint">… 其余 ${skipped.length - 30} 条省略</div>` : ''}
                         </div>
                     </details>` : '';
                 if (!currentPlan.changedFloors) {
-                    previewBox.innerHTML = `<div class="sts-hint" style="font-size:13px;">当前范围内没有检测到可裁剪的冗余内容。${skipped.length ? `（安全跳过 ${skipped.length} 楼）` : ''}</div>${skippedHtml}`;
-                    footerStatus.textContent = '无可裁剪楼层';
+                    previewBox.innerHTML = `${emptyAlertHtml}<div class="sts-hint" style="font-size:13px;">当前范围内没有可执行裁剪的楼层。${skipped.length ? `（已拦截/跳过 ${skipped.length} 楼）` : ''}</div>${skippedHtml}`;
+                    footerStatus.textContent = emptyFloors.length ? `${emptyFloors.length} 楼裁剪后为空，已拦截` : '无可裁剪楼层';
                     execBtn.disabled = true;
                 } else {
-                    // 优先挑选正文确有变化的楼层作为差异示例（仅清理 extra/swipes 的楼层正文前后相同，示例无意义）
                     const sample = currentPlan.edits.find(e => e.beforeMes !== e.afterMes) || currentPlan.edits[0];
                     const clip = s => String(s || '').length > 260 ? String(s || '').slice(0, 260) + '…' : String(s || '');
                     previewBox.innerHTML = `
+                        ${emptyAlertHtml}
                         <div style="font-weight:600;color:var(--sts-good);">
                             预计清理 ${currentPlan.changedFloors} 个楼层 · 释放体积约 ${formatBytes(currentPlan.savedBytes)}
-                            ${skipped.length ? `<span class="sts-badge sts-badge-warn" style="margin-left:6px;">安全保护跳过 ${skipped.length} 楼</span>` : ''}
+                            ${skipped.length ? `<span class="sts-badge ${emptyFloors.length ? 'sts-badge-danger' : 'sts-badge-warn'}" style="margin-left:6px;">${emptyFloors.length ? `含致空拦截 ${emptyFloors.length} 楼` : `安全跳过 ${skipped.length} 楼`}</span>` : ''}
                         </div>
                         <details style="margin-top:8px;">
-                            <summary class="sts-hint" style="cursor:pointer;">查看示例差异（第 ${sample.floor} 楼）</summary>
+                            <summary class="sts-hint">查看差异（第 ${sample.floor} 楼）</summary>
                             <div class="sts-diff-grid">
                                 <div><small style="color:var(--sts-danger);">裁剪前</small><pre class="sts-pre">${escapeHtml(clip(sample.beforeMes))}</pre></div>
                                 <div><small style="color:var(--sts-good);">裁剪后</small><pre class="sts-pre">${escapeHtml(clip(sample.afterMes))}</pre></div>
@@ -1753,6 +2287,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
                 }
             } catch (err) {
                 currentPlan = null;
+                ruleConfigCtrl?.setEmptyBlockedRules(new Map());
                 previewBox.innerHTML = `<div style="color:var(--sts-danger);font-size:13px;">${escapeHtml(err.message)}</div>`;
                 footerStatus.textContent = err.message;
                 execBtn.disabled = true;
@@ -1762,6 +2297,13 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         const schedulePreview = () => {
             clearTimeout(previewTimer);
             previewTimer = setTimeout(recomputePreview, 250);
+        };
+        activePreviewFlush = () => {
+            if (previewTimer) {
+                clearTimeout(previewTimer);
+                previewTimer = null;
+            }
+            persistWorkingRules();
         };
 
         scopeSel.onchange = () => {
@@ -1780,7 +2322,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
             schedulePreview();
         };
 
-        renderTrimRuleConfigurator(ruleHolder, {
+        ruleConfigCtrl = renderTrimRuleConfigurator(ruleHolder, {
             trimOptions: workingTrimOptions,
             tagRules: workingTagRules,
             messagesForScan: ctx.chat,
@@ -1794,7 +2336,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
             const plan = currentPlan;
             execBtn.disabled = true; // 确认框打开期间防止重复点击叠加多个确认框
             const ok = await confirmModal({
-                title: '⚠️ 确认执行裁剪',
+                title: '确认执行裁剪',
                 messageHtml: `即将裁剪当前会话的 <strong>${plan.changedFloors}</strong> 个楼层（预计释放 <strong>${formatBytes(plan.savedBytes)}</strong>）。<br><br>本次操作<strong>不会创建备份且无法恢复</strong>，确认执行吗？`,
                 confirmText: '确认裁剪',
                 danger: true,
@@ -1833,21 +2375,24 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         const card = document.createElement('div');
         card.className = 'sts-card';
         card.innerHTML = `
-            <div class="sts-section-title">当前角色/群聊：自动滑动窗口裁剪（100+n 模式）</div>
+            <div class="sts-section-title">自动滑动裁剪</div>
             <div class="sts-hint" style="margin-bottom:10px;">
-                开启后，当聊天超过设定保留楼层数 K（如 100 楼）时，每新增回复会自动将滑出窗口的前面旧楼层冗余内容裁剪掉，保留最近 K 楼完整不变。默认全部关闭。
+                超过保留楼层数后，每次新回复自动裁剪更早楼层的冗余内容，最近楼层保持完整。默认关闭。
             </div>
         `;
 
-        const modeRow = document.createElement('div');
-        modeRow.className = 'sts-row';
-        modeRow.innerHTML = `<span style="min-width:110px;">本卡自动开关：</span>`;
+        const formGrid = document.createElement('div');
+        formGrid.className = 'sts-form-grid';
+
+        const modeRow = document.createElement('label');
+        modeRow.className = 'sts-field';
+        modeRow.innerHTML = `<span class="sts-field-label">本卡自动裁剪</span>`;
         const modeSel = document.createElement('select');
         modeSel.className = 'sts-select';
         for (const [val, label] of [
-            ['inherit', `跟随全局默认（当前全局：${settings.autoTrimGlobalEnabled ? '开启' : '关闭'}）`],
-            ['on', '🟢 本卡独立强制开启'],
-            ['off', '🛡️ 本卡强制关闭（豁免保护）'],
+            ['inherit', `跟随全局（当前：${settings.autoTrimGlobalEnabled ? '开启' : '关闭'}）`],
+            ['on', '本卡开启'],
+            ['off', '本卡关闭（豁免）'],
         ]) {
             const opt = document.createElement('option');
             opt.value = val;
@@ -1857,28 +2402,27 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         }
         modeRow.appendChild(modeSel);
 
-        const floorRow = document.createElement('div');
-        floorRow.className = 'sts-row';
-        floorRow.innerHTML = `<span style="min-width:110px;">滑动保留最近：</span>`;
+        const floorRow = document.createElement('label');
+        floorRow.className = 'sts-field';
+        floorRow.title = '超过此楼层数后，自动裁剪更早楼层的冗余内容';
+        floorRow.innerHTML = `<span class="sts-field-label">保留最近楼层数</span>`;
         const keepIn = document.createElement('input');
         keepIn.type = 'number';
         keepIn.min = '5';
         keepIn.className = 'sts-input';
-        keepIn.style.width = '90px';
         keepIn.value = String(curEff.keepFloors);
-        const floorHint = document.createElement('span');
-        floorHint.className = 'sts-hint';
-        floorHint.textContent = '楼完整不剪（达到 K + n 楼时，自动剪掉前 n 楼冗余内容）';
-        floorRow.append(keepIn, floorHint);
+        floorRow.append(keepIn);
+        formGrid.append(modeRow, floorRow);
 
         const customRuleRow = document.createElement('label');
         customRuleRow.className = 'sts-row';
-        customRuleRow.style.cursor = 'pointer';
+        customRuleRow.style.cssText = 'cursor:pointer;margin-top:10px;';
+        customRuleRow.title = '不与其他角色卡共用全局规则';
         const customRuleCb = document.createElement('input');
         customRuleCb.type = 'checkbox';
         customRuleCb.checked = curEff.customRulesEnabled;
         const customRuleText = document.createElement('span');
-        customRuleText.textContent = '为这张角色卡单独保存一套专属标签/裁剪规则（不与其他卡共用全局规则）';
+        customRuleText.textContent = '本卡使用独立的裁剪规则';
         customRuleRow.append(customRuleCb, customRuleText);
 
         // 全局默认快捷开关
@@ -1889,17 +2433,17 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         globalCb.type = 'checkbox';
         globalCb.checked = settings.autoTrimGlobalEnabled === true;
         const globalSp = document.createElement('span');
-        globalSp.textContent = '开启【全局默认】自动滑动裁剪（所有未单独豁免的角色卡都会自动生效，请谨慎勾选）';
+        globalSp.textContent = '全局默认开启（对所有未豁免的角色卡生效，谨慎）';
         globalRow.append(globalCb, globalSp);
 
-        card.append(modeRow, floorRow, customRuleRow, globalRow);
+        card.append(formGrid, customRuleRow, globalRow);
         contentWrap.appendChild(card);
 
         const refreshAutoStatus = () => {
             const cur = getEffectiveChatSlimConfig(active.profileKey);
             footerStatus.textContent = cur.autoEnabled
-                ? `🟢 当前会话自动裁剪已激活（保留最近 ${cur.keepFloors} 楼）`
-                : '⚪ 当前会话自动裁剪处于关闭状态';
+                ? `自动裁剪已启用 · 保留最近 ${cur.keepFloors} 楼`
+                : '当前会话未启用自动裁剪';
             refreshAutoTabLabel();
         };
 
@@ -1951,8 +2495,8 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         globalCb.onchange = async () => {
             if (globalCb.checked) {
                 const ok = await confirmModal({
-                    title: '⚠️ 确认开启全局自动滑动裁剪？',
-                    messageHtml: '开启全局默认后，所有跟随全局的角色卡在超过设定楼层后都会自动执行不可逆裁剪。建议优先使用「本卡独立开启」。确定要开启全局开关吗？',
+                    title: '确认开启全局自动滑动裁剪？',
+                    messageHtml: '所有跟随全局的角色卡超过设定楼层后，都会自动执行不可逆裁剪。建议优先使用「本卡开启」。',
                     confirmText: '仍要开启全局',
                     danger: true,
                 });
@@ -1977,6 +2521,8 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         footerActions.appendChild(doneBtn);
     }
 
+    let activePreviewFlush = null;
+
     tabManual.onclick = () => {
         tabManual.classList.add('active');
         tabAuto.classList.remove('active');
@@ -1984,15 +2530,23 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
     };
 
     tabAuto.onclick = () => {
+        activePreviewFlush?.();
         tabAuto.classList.add('active');
         tabManual.classList.remove('active');
         renderAutoTab();
     };
 
     renderManualTab();
+    return () => { activePreviewFlush?.(); };
 }
 
 export function openCurrentChatSlimmerModal({ onStateChanged } = {}) {
-    const { body, footer, close } = openModal({ title: '✂️ 会话瘦身', size: 'wide' });
-    renderCurrentChatSlimmerView(body, footer, { onClose: close, onStateChanged });
+    let cleanup = null;
+    const { body, footer, close } = openModal({
+        id: 'sts-modal-chat-slim',
+        title: '<i class="fa-solid fa-scissors"></i><span>会话瘦身</span>',
+        size: 'wide',
+        onClose: () => { try { cleanup?.(); } catch {} },
+    });
+    cleanup = renderCurrentChatSlimmerView(body, footer, { onClose: close, onStateChanged });
 }

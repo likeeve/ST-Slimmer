@@ -1,6 +1,6 @@
 /**
  * 使用指南（分步引导小窗）
- * - 扩展页折叠栏标题处的「❓ 指南」小按钮随时打开
+ * - 扩展页折叠栏标题处的「指南」小按钮随时打开
  * - 初次载入插件（或指南版本更新）时自动弹出一次
  */
 
@@ -8,69 +8,87 @@ import { EXTENSION_DISPLAY_NAME } from './context.js';
 import { GUIDE_VERSION, getSettings, saveSettings } from './settings.js';
 import { openModal } from './ui-modal.js';
 
+const step = (icon, html) => `<li><i class="fa-solid ${icon}"></i><div>${html}</div></li>`;
+
 const GUIDE_PAGES = [
     {
-        icon: '🧹',
+        icon: 'fa-broom',
         title: `欢迎使用${EXTENSION_DISPLAY_NAME}`,
         html: `
-            <p class="sts-guide-lead">一站式给酒馆「减肥」：清理臃肿的聊天记录、重复的角色卡 / 世界书 / 预设 / 正则 / 美化主题，并排查插件冲突。</p>
+            <p class="sts-guide-lead">给酒馆减负：清理臃肿的聊天记录，合并重复的角色卡、世界书、预设、正则与美化主题，并排查插件冲突和残留缓存。</p>
             <div class="sts-guide-grid">
-                <div class="sts-guide-tile"><b>✂️ 会话瘦身</b><span>裁剪冗余标签与 swipe、Base64 大图无损转存、滑动窗口自动裁剪</span></div>
-                <div class="sts-guide-tile"><b>📖 小说导出</b><span>一键导出排版干净的纯文本 TXT</span></div>
-                <div class="sts-guide-tile"><b>📊 存档管理</b><span>体积排行、免打开直剪、0~1 楼空废档一键清理</span></div>
-                <div class="sts-guide-tile"><b>🗄️ 资产与缓存</b><span>角色 / 世界书 / 预设 / 正则 / 主题 / QR / 历史备份与僵尸设置清理</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-scissors"></i><b>会话瘦身</b><span>裁掉思维链、状态栏、废稿 swipe 与内嵌大图</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-box-archive"></i><b>存档与导出</b><span>全馆存档体积排行、免打开裁剪、导出纯净 TXT</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-layer-group"></i><b>资产清理</b><span>批量删除与导入查重合并，使用中的项目自动加锁</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-stethoscope"></i><b>缓存与插件</b><span>僵尸配置、浏览器缓存残留、插件冲突与负载</span></div>
             </div>
-            <div class="sts-alert sts-alert-warn">🛡️ 所有「自动裁剪」开关出厂均为<b>关闭</b>，清理与删除前都会二次确认，可放心探索。</div>
+            <div class="sts-alert sts-alert-good">自动裁剪出厂<b>全部关闭</b>；任何删除、裁剪前都会汇总确认，可以放心探索。</div>
         `,
     },
     {
-        icon: '🚪',
-        title: '从哪里打开？',
+        icon: 'fa-door-open',
+        title: '从哪里打开',
         html: `
-            <ul class="sts-guide-list">
-                <li><b>扩展页</b>：顶栏「扩展」→「🧹 ${EXTENSION_DISPLAY_NAME}」折叠栏 → <i>瘦身总控台</i>。</li>
-                <li><b>输入栏快捷按钮</b>：进入聊天后显示 <code>✂️ 瘦身</code> 与 <code>📖 TXT</code>；在首页则显示 <code>📊 聊天管理</code>。</li>
-                <li><b>🪄 魔棒菜单</b>：输入框左侧魔棒菜单内也有入口，美化隐藏了快捷栏时可用。</li>
-                <li><b>斜杠命令</b>：<code>/slimmer</code>（总控台）、<code>/slimmer chat</code>、<code>/slimmer txt</code>、<code>/slimmer doctor</code>、<code>/slimmer guide</code>。</li>
-                <li><b>快捷键</b>：在扩展页点击快捷键输入框后直接按下组合键即可录制（如 <code>Alt+S</code>）。</li>
+            <ul class="sts-guide-steps">
+                ${step('fa-puzzle-piece', `<b>扩展页</b>：「${EXTENSION_DISPLAY_NAME}」折叠栏 → <b>打开总控台</b>。下方分组可点开，按需关闭各个入口。`)}
+                ${step('fa-bolt', '<b>快捷输入栏</b>：聊天内显示「瘦身」「导出TXT」，首页显示「聊天管理」。按钮变成「瘦身 · 自动」表示本会话已开启自动裁剪。')}
+                ${step('fa-wand-magic-sparkles', '<b>魔棒菜单</b>：输入框左侧魔棒内同样有对应入口。')}
+                ${step('fa-list-check', '<b>原生面板小图标</b>：预设、世界书、角色列表、美化主题按钮旁的同风格图标，正则面板的「查重」按钮，点开即是对应清理窗。')}
+                ${step('fa-terminal', '<b>斜杠命令</b>：<code>/slimmer</code>，可加 <code>chat</code> <code>txt</code> <code>storage</code> <code>doctor</code> <code>guide</code>。')}
+                ${step('fa-keyboard', '<b>快捷键</b>：在扩展页「快捷键」分组里点输入框，直接按下组合键（如 <span class="sts-kbd">Alt+S</span>）即可录制。')}
             </ul>
         `,
     },
     {
-        icon: '✂️',
-        title: '会话瘦身 & 自动裁剪',
+        icon: 'fa-scissors',
+        title: '会话瘦身',
         html: `
-            <ul class="sts-guide-list">
-                <li>打开<b>当前会话瘦身</b>可按规则清理 AI / 用户楼层中的思维链、HTML 注释、自定义标签（删除 / 保留 / 去壳）。</li>
-                <li>修改前会展示<b>前后对比预览</b>，确认后才写入；生成中会自动拒绝修改当前会话。</li>
-                <li><b>滑动窗口自动裁剪</b>：开启后每次生成结束只保留最近 N 楼的完整内容，可全局开启，也可对单个角色卡独立设置。</li>
-                <li>快捷按钮上出现 <span class="sts-auto-dot"></span> 绿点，表示当前会话已启用自动裁剪。</li>
+            <ul class="sts-guide-steps">
+                ${step('fa-crosshairs', '<b>立即裁剪</b>：选范围 → 勾选裁剪项 → 看底部预计释放体积与差异预览 → 执行。生成中会自动拒绝修改。')}
+                ${step('fa-tags', '<b>标签规则</b>：点「扫描标签」后，点按标签胶囊在 <b>删除 / 保留 / 去壳</b> 间切换；也可添加前后标签区间。')}
+                ${step('fa-shield', '<b>致空保护</b>：某楼裁完会变空时自动拦截并把对应规则标红。')}
+                ${step('fa-image', '<b>内嵌大图</b>：Base64 图片可无损转存为本地文件，图片照常显示，存档体积大幅下降。')}
+                ${step('fa-weight-hanging', '<b>体积最大的楼层</b>：可一键跳转查看，或只裁剪这一楼。')}
+                ${step('fa-rotate', '<b>自动裁剪</b>：每次回复后只保留最近 K 楼完整内容。可对单张卡开启，也可设全局默认；本卡还能保存独立规则。')}
             </ul>
         `,
     },
     {
-        icon: '🗂️',
+        icon: 'fa-box-archive',
+        title: '全馆存档与 TXT 导出',
+        html: `
+            <ul class="sts-guide-steps">
+                ${step('fa-ranking-star', '<b>存档体积排行</b>：总控台「全馆存档」按需扫描，可筛出空废档与大体积存档。')}
+                ${step('fa-scissors', '<b>免打开裁剪</b>：选中旧档后按整档、保留最近 N 楼或指定区间直接裁剪。')}
+                ${step('fa-trash-can', '<b>删整档</b>：角色当前使用的存档会自动保护跳过。')}
+                ${step('fa-book-open', '<b>导出 TXT</b>：当前会话或任意旧档都能导出，支持排版清洗、区间裁剪、去标签保留正文，导出前可预览。')}
+            </ul>
+        `,
+    },
+    {
+        icon: 'fa-layer-group',
         title: '资产清理与导入查重',
         html: `
-            <ul class="sts-guide-list">
-                <li>预设、世界书、角色列表、正则、美化主题面板的原生按钮旁会多出一个<b>同风格小图标</b>，点开即是多选清理窗。</li>
-                <li>清理窗<b>默认零勾选</b>；正在使用 / 已上锁的项目需先勾选「解除保护」才能选中。</li>
-                <li>导入预设、角色卡、世界书、主题时会自动<b>查重</b>：可迁移旧预设开关、无损覆盖同名卡（保留全部聊天）、合并重复世界书条目。</li>
-                <li>删除角色时可顺带清理其<b>独占绑定</b>的世界书。</li>
+            <ul class="sts-guide-steps">
+                ${step('fa-square-check', '<b>批量清理</b>：清理窗默认不勾选任何项；使用中或已上锁的项目需先勾选「解除保护」。')}
+                ${step('fa-clone', '<b>导入查重</b>：导入预设、角色卡、世界书、美化主题时识别旧版本，可迁移开关、无损覆盖同名卡（保留全部聊天）、合并重复条目。')}
+                ${step('fa-link-slash', '<b>删卡联动</b>：删除角色时可顺带清理它独占绑定的世界书。')}
+                ${step('fa-code', '<b>正则体检</b>：区分全局与预设正则，查重并检测失效 / 高危写法。')}
+                ${step('fa-palette', '<b>美化主题</b>：试穿预览、上锁保护、ZIP 打包备份、外链图床体检。')}
             </ul>
         `,
     },
     {
-        icon: '🩺',
-        title: '插件体检 & 小贴士',
+        icon: 'fa-stethoscope',
+        title: '缓存残留与插件体检',
         html: `
-            <ul class="sts-guide-list">
-                <li><b>插件体检</b>会检测重复安装与已知冲突的扩展，支持仅禁用或物理删除。</li>
-                <li>弹窗配色会自动跟随酒馆主题，并在背景全透明或前背景色差过小时自动补实底色、拉开文字对比度。</li>
-                <li>扩展页折叠栏内的复选框可单独关闭任意快捷图标或导入拦截，按需精简界面。</li>
-                <li>插件完全运行在前端并做了异常隔离，出现问题时在「管理扩展」中停用即可完全还原。</li>
+            <ul class="sts-guide-steps">
+                ${step('fa-database', '<b>缓存残留</b>：清理 settings.json 里已删角色 / 已卸载插件的配置、浏览器 localStorage 与 IndexedDB 遗留、历史备份、缩略图、闲置快捷回复与背景图。疑似数据默认加锁并附脱敏预览。')}
+                ${step('fa-heart-pulse', '<b>插件体检</b>：检测重复安装与冲突，按资源、配置、缓存体积排行；卸载时可选连带清理其数据。')}
+                ${step('fa-arrows-rotate', '<b>检查更新</b>：扩展页折叠栏顶部的「检查更新」按钮。')}
+                ${step('fa-circle-half-stroke', '弹窗配色自动跟随美化主题，透明或对比度不足时会自动补底色。')}
             </ul>
-            <div class="sts-alert">💡 随时点击扩展页标题旁的 <b>❓ 指南</b> 或输入 <code>/slimmer guide</code> 再次查看本指南。</div>
+            <div class="sts-alert">随时点扩展页标题旁的「指南」或输入 <code>/slimmer guide</code> 再次查看。插件纯前端运行，遇到问题在「管理扩展」中停用即可完全还原。</div>
         `,
     },
 ];
@@ -94,16 +112,16 @@ export function openGuideModal({ onClose = null } = {}) {
     guideOpen = true;
 
     let page = 0;
-    const { body, footer, close, setTitle } = openModal({
+    const { modal, body, footer, close, setTitle } = openModal({
         id: 'sts-guide-modal',
         title: '',
-        size: 'compact',
         onClose: () => {
             guideOpen = false;
             markGuideSeen();
             if (typeof onClose === 'function') onClose();
         },
     });
+    modal.style.maxWidth = '560px';
 
     const dots = document.createElement('div');
     dots.className = 'sts-guide-dots';
@@ -121,7 +139,7 @@ export function openGuideModal({ onClose = null } = {}) {
     actions.className = 'sts-footer-actions';
     const prevBtn = document.createElement('button');
     prevBtn.type = 'button';
-    prevBtn.className = 'sts-btn';
+    prevBtn.className = 'sts-btn sts-btn-ghost';
     prevBtn.textContent = '上一步';
     prevBtn.onclick = () => go(page - 1);
     const nextBtn = document.createElement('button');
@@ -134,12 +152,12 @@ export function openGuideModal({ onClose = null } = {}) {
     function go(index) {
         page = Math.max(0, Math.min(GUIDE_PAGES.length - 1, index));
         const p = GUIDE_PAGES[page];
-        setTitle(`<span>${p.icon}</span><span>${p.title}</span><span class="sts-guide-step">${page + 1} / ${GUIDE_PAGES.length}</span>`);
+        setTitle(`<i class="fa-solid ${p.icon}"></i><span>${p.title}</span><span class="sts-guide-step">${page + 1} / ${GUIDE_PAGES.length}</span>`);
         body.innerHTML = `<div class="sts-view-stage sts-guide-page">${p.html}</div>`;
         body.scrollTop = 0;
         dotEls.forEach((d, i) => d.classList.toggle('active', i === page));
         prevBtn.disabled = page === 0;
-        nextBtn.textContent = page >= GUIDE_PAGES.length - 1 ? '开始使用 🎉' : '下一步';
+        nextBtn.textContent = page >= GUIDE_PAGES.length - 1 ? '开始使用' : '下一步';
     }
 
     // 指南内支持左右方向键翻页
@@ -149,12 +167,4 @@ export function openGuideModal({ onClose = null } = {}) {
     });
 
     go(0);
-}
-
-/**
- * 是否需要在本次载入时自动弹出指南
- */
-export function shouldAutoShowGuide() {
-    const seen = Number(getSettings().guideSeenVersion) || 0;
-    return seen < GUIDE_VERSION;
 }

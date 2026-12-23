@@ -19,11 +19,6 @@ import {
 import { getSettings, saveSettings } from '../core/settings.js';
 import { refreshQuickInputBarButtons } from '../core/shortcuts.js';
 import { confirmModal, openModal } from '../core/ui-modal.js';
-import {
-    renderCurrentChatSlimmerView,
-    renderTrimRuleConfigurator,
-    trimSavedChatFile,
-} from './chat-slimmer.js';
 
 let activeHubController = null;
 let cachedArchives = null;
@@ -112,7 +107,7 @@ export async function scanAllTavernChats({ concurrency = 6, onProgress, shouldAb
                         uid: `group:${job.groupId}::${job.chatId}`,
                         isGroup: true,
                         groupId: job.groupId,
-                        charName: `👥 ${job.groupName}`,
+                        charName: job.groupName,
                         avatar: '',
                         chatId: job.chatId,
                         sizeStr,
@@ -204,12 +199,12 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
     const headRow = document.createElement('div');
     headRow.className = 'sts-row';
     headRow.style.justifyContent = 'space-between';
-    headRow.innerHTML = `<strong class="sts-section-title">📊 全馆聊天存档体积排行</strong>`;
+    headRow.innerHTML = `<strong class="sts-section-title" style="margin:0;"><i class="fa-solid fa-ranking-star"></i>存档体积排行</strong>`;
 
     const scanBtn = document.createElement('button');
     scanBtn.type = 'button';
-    scanBtn.className = 'sts-btn sts-btn-primary sts-btn-sm';
-    scanBtn.textContent = hasScanned ? '🔄 重新扫描' : '🔍 开始扫描';
+    scanBtn.className = 'sts-btn sts-btn-sm';
+    scanBtn.textContent = hasScanned ? '重新扫描' : '开始扫描';
     headRow.appendChild(scanBtn);
     chatCard.appendChild(headRow);
 
@@ -230,10 +225,9 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
     const filterRow = document.createElement('div');
     filterRow.className = 'sts-toolbar';
     const searchIn = document.createElement('input');
-    searchIn.type = 'text';
-    searchIn.className = 'sts-input';
+    searchIn.type = 'search';
+    searchIn.className = 'sts-input sts-search';
     searchIn.placeholder = '搜索角色或存档名…';
-    searchIn.style.flex = '1';
     searchIn.oninput = () => {
         searchQuery = searchIn.value.trim().toLowerCase();
         archiveRenderLimit = ARCHIVE_PAGE_SIZE;
@@ -273,68 +267,83 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
 
     // 裁剪范围与折叠规则
     const scopeBox = document.createElement('div');
-    scopeBox.style.cssText = 'margin-top:9px;padding-top:9px;border-top:1px solid var(--sts-border);';
+    scopeBox.style.cssText = 'margin-top:12px;padding-top:12px;border-top:1px solid var(--sts-border-soft);';
 
     const scopeRow = document.createElement('div');
-    scopeRow.className = 'sts-row';
-    scopeRow.innerHTML = `<span style="font-size:13px;font-weight:600;">裁剪范围：</span>`;
+    scopeRow.className = 'sts-form-grid';
+    scopeRow.style.gridTemplateColumns = 'minmax(0, 2fr) minmax(0, 1fr)';
 
+    const modeField = document.createElement('label');
+    modeField.className = 'sts-field';
+    modeField.innerHTML = '<span class="sts-field-label">裁剪范围</span>';
     const modeSel = document.createElement('select');
     modeSel.className = 'sts-select';
-    modeSel.style.flex = '1';
     modeSel.innerHTML = `
-        <option value="full">整档全部楼层（0 ~ 末楼，适合完结旧档）</option>
-        <option value="keep_recent">保留末尾最近 N 楼，裁剪前面楼层</option>
-        <option value="custom">指定楼层区间（如 0-100, 150-200）</option>
+        <option value="full">整档全部楼层</option>
+        <option value="keep_recent">保留最近 N 楼，裁剪更早的</option>
+        <option value="custom">指定楼层区间</option>
     `;
     modeSel.value = rangeMode;
+    modeField.appendChild(modeSel);
+
+    const paramField = document.createElement('label');
+    paramField.className = 'sts-field';
+    const paramLabel = document.createElement('span');
+    paramLabel.className = 'sts-field-label';
+    paramField.appendChild(paramLabel);
 
     const keepIn = document.createElement('input');
     keepIn.type = 'number';
     keepIn.min = '1';
     keepIn.className = 'sts-input';
-    keepIn.style.width = '76px';
     keepIn.value = String(keepRecentCount);
-    keepIn.style.display = 'none';
 
     const customIn = document.createElement('input');
     customIn.type = 'text';
     customIn.className = 'sts-input';
-    customIn.placeholder = '如 0-100';
-    customIn.style.width = '130px';
+    customIn.placeholder = '如 0-100, 150-200';
     customIn.value = customRangeStr;
-    customIn.style.display = 'none';
+    paramField.append(keepIn, customIn);
+
+    const syncScopeInputs = () => {
+        paramField.style.visibility = rangeMode === 'full' ? 'hidden' : '';
+        keepIn.style.display = rangeMode === 'keep_recent' ? '' : 'none';
+        customIn.style.display = rangeMode === 'custom' ? '' : 'none';
+        paramLabel.textContent = rangeMode === 'custom' ? '楼层区间' : '保留最近楼层数';
+    };
+    syncScopeInputs();
 
     modeSel.onchange = () => {
         rangeMode = modeSel.value;
-        keepIn.style.display = rangeMode === 'keep_recent' ? '' : 'none';
-        customIn.style.display = rangeMode === 'custom' ? '' : 'none';
+        syncScopeInputs();
     };
     keepIn.oninput = () => { keepRecentCount = Math.max(1, parseInt(keepIn.value, 10) || 1); };
     customIn.oninput = () => { customRangeStr = customIn.value; };
 
-    scopeRow.append(modeSel, keepIn, customIn);
+    scopeRow.append(modeField, paramField);
     scopeBox.appendChild(scopeRow);
 
     const ruleFold = document.createElement('details');
-    ruleFold.style.marginTop = '6px';
     const ruleSum = document.createElement('summary');
-    ruleSum.style.cssText = 'cursor:pointer;font-size:12.5px;color:var(--sts-muted);';
-    ruleSum.textContent = '⚙️ 展开调整裁剪项与自定义标签规则';
+    ruleSum.textContent = '裁剪项与标签规则';
     const ruleBody = document.createElement('div');
     ruleBody.style.marginTop = '8px';
     ruleFold.append(ruleSum, ruleBody);
     scopeBox.appendChild(ruleFold);
 
     let ruleRendered = false;
-    ruleFold.addEventListener('toggle', () => {
+    ruleFold.addEventListener('toggle', async () => {
         if (!ruleFold.open || ruleRendered) return;
         ruleRendered = true;
+        const { renderTrimRuleConfigurator } = await import('./chat-slimmer.js');
+        if (!ruleBody.isConnected) return;
         renderTrimRuleConfigurator(ruleBody, {
             trimOptions: workingTrimOptions,
             tagRules: workingTagRules,
             onChange: () => {
-                settings.trimOptions = structuredClone(workingTrimOptions);
+                const cleanOpts = structuredClone(workingTrimOptions);
+                delete cleanOpts.dynamicExtraTargets;
+                settings.trimOptions = cleanOpts;
                 settings.tagRules = structuredClone(workingTagRules);
                 saveSettings();
             },
@@ -364,14 +373,15 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
     batchDeleteBtn.type = 'button';
     batchDeleteBtn.className = 'sts-btn sts-btn-danger';
     batchDeleteBtn.disabled = true;
-    batchDeleteBtn.textContent = '🗑️ 删除废档';
-    batchDeleteBtn.title = '彻底删除选中的非活跃历史存档（角色当前默认存档自动保护跳过）';
+    batchDeleteBtn.textContent = '删整档';
+    batchDeleteBtn.title = '彻底删除选中的历史存档（角色当前默认存档自动保护跳过）';
 
     const batchTrimBtn = document.createElement('button');
     batchTrimBtn.type = 'button';
     batchTrimBtn.className = 'sts-btn sts-btn-primary';
     batchTrimBtn.disabled = true;
-    batchTrimBtn.textContent = '✂️ 裁剪选中';
+    batchTrimBtn.textContent = '裁剪内容';
+    batchTrimBtn.title = '按下方「裁剪范围」与规则清理选中存档内的冗余内容';
 
     footerActions.append(closeBtn, batchDeleteBtn, batchTrimBtn);
     footer.append(statusSpan, footerActions);
@@ -382,15 +392,16 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
         const stubCount = archives.filter(isStubArchive).length;
         const largeCount = archives.filter(a => a.sizeBytes >= 512 * 1024).length;
         filterTabs.replaceChildren();
-        for (const [val, label] of [
-            ['all', `全部存档 (${archives.length})`],
-            ['stub', `🗑️ 0~1 楼空废档 (${stubCount})`],
-            ['large', `🏋️ 大体积 ≥500KB (${largeCount})`],
+        for (const [val, label, count, tip] of [
+            ['all', '全部', archives.length, ''],
+            ['stub', '空废档', stubCount, '只有 0~1 楼的存档，全选时自动跳过角色当前存档'],
+            ['large', '≥500KB', largeCount, '体积不小于 500KB 的存档'],
         ]) {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = `sts-tab ${filterType === val ? 'active' : ''}`;
-            btn.textContent = label;
+            btn.innerHTML = `<span>${label}</span><span class="sts-badge">${count}</span>`;
+            if (tip) btn.title = tip;
             btn.onclick = () => {
                 filterType = val;
                 archiveRenderLimit = ARCHIVE_PAGE_SIZE;
@@ -432,9 +443,9 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
         const selCount = selectedUids.size;
         const delTargets = getDeletableSelected();
         statusSpan.textContent = `${archives.length} 份存档 (${formatBytes(totalBytes)}) · 已选 ${selCount} 份`;
-        batchTrimBtn.textContent = selCount > 0 ? `✂️ 裁剪内容 (${selCount})` : '✂️ 裁剪内容';
+        batchTrimBtn.textContent = selCount > 0 ? `裁剪内容 (${selCount})` : '裁剪内容';
         batchTrimBtn.disabled = busy || scanning || selCount === 0;
-        batchDeleteBtn.textContent = delTargets.length > 0 ? `🗑️ 删整档 (${delTargets.length})` : '🗑️ 删整档';
+        batchDeleteBtn.textContent = delTargets.length > 0 ? `删整档 (${delTargets.length})` : '删整档';
         batchDeleteBtn.disabled = busy || scanning || delTargets.length === 0;
     }
 
@@ -450,11 +461,11 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
             readyBox.className = 'sts-empty';
             readyBox.style.cssText = 'display:flex;flex-direction:column;align-items:center;gap:10px;padding:24px 12px;';
             const tip = document.createElement('div');
-            tip.textContent = `就绪：共 ${cLen} 个角色、${gLen} 个群聊。为避免打开窗口时瞬间读写全馆磁盘文件造成卡顿，请按需点击开始扫描（扫描结果在本次会话内自动缓存）。`;
+            tip.innerHTML = `共 <b>${cLen}</b> 个角色、<b>${gLen}</b> 个群聊<br><span class="sts-hint">扫描会读取全部聊天文件，结果在本次会话内缓存</span>`;
             const startBtn = document.createElement('button');
             startBtn.type = 'button';
             startBtn.className = 'sts-btn sts-btn-primary';
-            startBtn.textContent = '🔍 开始扫描全馆聊天存档';
+            startBtn.innerHTML = '<i class="fa-solid fa-magnifying-glass"></i><span>扫描全馆存档</span>';
             startBtn.onclick = triggerScan;
             readyBox.append(tip, startBtn);
             listEl.appendChild(readyBox);
@@ -504,6 +515,7 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
             main.innerHTML = `
                 <div class="sts-list-title">
                     <span>${escapeHtml(item.charName)}</span>
+                    ${item.isGroup ? '<span class="sts-badge">群聊</span>' : ''}
                     <span class="sts-badge ${sizeBadgeType ? 'sts-badge-' + sizeBadgeType : ''}">${escapeHtml(item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : item.sizeStr)}</span>
                     <span class="sts-badge">${item.floors} 楼</span>
                     ${item.isCurrentOfOwner ? `<span class="sts-badge sts-badge-em" title="角色/群聊当前指向的默认存档，批量删整档时自动保护跳过">当前档</span>` : ''}
@@ -514,9 +526,9 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
 
             const txtBtn = document.createElement('button');
             txtBtn.type = 'button';
-            txtBtn.className = 'sts-btn sts-btn-sm';
-            txtBtn.title = '原地切换预览并导出纯净小说 TXT';
-            txtBtn.textContent = '📖 TXT';
+            txtBtn.className = 'sts-btn sts-btn-sm sts-btn-ghost';
+            txtBtn.title = '预览并导出纯净小说 TXT';
+            txtBtn.innerHTML = '<i class="fa-solid fa-book-open"></i><span>TXT</span>';
             txtBtn.disabled = busy;
             txtBtn.onclick = (e) => {
                 e.stopPropagation();
@@ -568,7 +580,7 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
         scanning = true;
         abortScan = false;
         selectedUids.clear();
-        scanBtn.textContent = '⏹ 停止';
+        scanBtn.textContent = '停止';
         progressWrap.style.display = 'block';
         progressBar.value = 0;
         progressBar.max = 100;
@@ -600,7 +612,7 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
             notify('error', `扫描存档失败：${err?.message || err}`);
         } finally {
             scanning = false;
-            scanBtn.textContent = hasScanned ? '🔄 重新扫描' : '🔍 开始扫描';
+            scanBtn.textContent = hasScanned ? '重新扫描' : '开始扫描';
             progressWrap.style.display = 'none';
             if (listEl.isConnected) renderArchiveList();
         }
@@ -619,7 +631,7 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
         const moreHtml = targets.length > 12 ? `<li>…等共 ${targets.length} 份存档</li>` : '';
 
         const ok = await confirmModal({
-            title: '⚠️ 确认永久删除聊天存档',
+            title: '确认永久删除聊天存档',
             messageHtml: `即将彻底删除以下 <strong>${targets.length}</strong> 份历史聊天文件（不可恢复）：${skippedProtected > 0 ? `<br><span class="sts-hint">（已自动跳过 ${skippedProtected} 份角色当前默认存档）</span>` : ''}<ul style="margin:8px 0;padding-left:20px;max-height:160px;overflow:auto;">${previewHtml}${moreHtml}</ul>确认删除？`,
             confirmText: `确认删除 (${targets.length})`,
             danger: true,
@@ -682,8 +694,8 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
                 : `指定楼层区间 (${customRangeStr})`;
 
         const ok = await confirmModal({
-            title: '⚠️ 确认批量裁剪',
-            messageHtml: `即将对选中的 <strong>${targets.length}</strong> 份聊天存档执行裁剪：<br>• 范围：<strong>${escapeHtml(scopeDesc)}</strong><br>• 直接覆盖原档，无备份不可恢复。确认执行？`,
+            title: '确认批量裁剪',
+            messageHtml: `即将裁剪选中的 <strong>${targets.length}</strong> 份存档：<br>范围：<strong>${escapeHtml(scopeDesc)}</strong><br><span class="sts-hint">直接覆盖原档，不生成备份。</span>`,
             confirmText: `确认裁剪 (${targets.length})`,
             danger: true,
         });
@@ -700,6 +712,7 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
         let totalSaved = 0;
 
         try {
+            const { trimSavedChatFile } = await import('./chat-slimmer.js');
             for (let i = 0; i < targets.length; i++) {
                 const t = targets[i];
                 progressBar.value = i;
@@ -727,6 +740,9 @@ function renderAllChatsManagerView(body, footer, { onClose, onOpenArchiveTxt }) 
                     t.resultNote = `跳过: ${err?.message || err}`;
                 }
                 await nextFrame();
+            }
+            if (cachedArchives === archives) {
+                cachedArchivesEpoch = getArchiveCacheEpoch();
             }
             progressBar.value = targets.length;
             notify(
@@ -759,19 +775,35 @@ export function openSlimmerDashboard(arg = 'chats') {
     }
 
     const hasActiveChat = Boolean(getActiveChatTarget());
-    const navItems = [
-        ...(hasActiveChat ? [
-            { id: 'current_chat', label: '✂️ 当前会话' },
-            { id: 'novel_txt', label: '📖 导出TXT' },
-        ] : []),
-        { id: 'chats', label: '📊 全馆存档' },
-        { id: 'characters', label: '🎭 角色' },
-        { id: 'worldbooks', label: '🌍 世界书' },
-        { id: 'presets', label: '⚙️ 预设' },
-        { id: 'regex', label: '🧬 正则' },
-        { id: 'themes', label: '🎨 美化' },
-        { id: 'storage', label: '🗄️ 缓存残留' },
-        { id: 'plugins', label: '🩺 插件' },
+    // 侧栏分组导航：会话 / 资产 / 维护
+    const navGroups = [
+        {
+            label: '聊天',
+            items: [
+                ...(hasActiveChat ? [
+                    { id: 'current_chat', label: '当前会话', icon: 'fa-scissors' },
+                    { id: 'novel_txt', label: '导出 TXT', icon: 'fa-book-open' },
+                ] : []),
+                { id: 'chats', label: '全馆存档', icon: 'fa-box-archive' },
+            ],
+        },
+        {
+            label: '资产',
+            items: [
+                { id: 'characters', label: '角色卡', icon: 'fa-user-group' },
+                { id: 'worldbooks', label: '世界书', icon: 'fa-book-atlas' },
+                { id: 'presets', label: '预设', icon: 'fa-sliders' },
+                { id: 'regex', label: '正则', icon: 'fa-code' },
+                { id: 'themes', label: '美化主题', icon: 'fa-palette' },
+            ],
+        },
+        {
+            label: '维护',
+            items: [
+                { id: 'storage', label: '缓存残留', icon: 'fa-database' },
+                { id: 'plugins', label: '插件体检', icon: 'fa-stethoscope' },
+            ],
+        },
     ];
 
     let cleanupCurrentView = null;
@@ -779,8 +811,8 @@ export function openSlimmerDashboard(arg = 'chats') {
 
     const { navSlot, body, footer, close } = openModal({
         id: 'sts-hub-overlay',
-        title: '🧹 酒馆瘦身管家',
-        size: 'wide',
+        title: '<i class="fa-solid fa-broom"></i><span>酒馆瘦身管家</span>',
+        size: 'hub',
         withNavSlot: true,
         onClose: () => {
             closed = true;
@@ -791,15 +823,26 @@ export function openSlimmerDashboard(arg = 'chats') {
     });
 
     const tabButtons = new Map();
-    for (const item of navItems) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'sts-hub-tab';
-        btn.textContent = item.label;
-        btn.onclick = () => switchTo(item.id);
-        navSlot.appendChild(btn);
-        tabButtons.set(item.id, btn);
-    }
+    navGroups.forEach((group, gi) => {
+        if (gi > 0) {
+            const sep = document.createElement('span');
+            sep.className = 'sts-hub-sep';
+            navSlot.appendChild(sep);
+        }
+        const head = document.createElement('div');
+        head.className = 'sts-hub-group';
+        head.textContent = group.label;
+        navSlot.appendChild(head);
+        for (const item of group.items) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'sts-hub-tab';
+            btn.innerHTML = `<i class="fa-solid ${item.icon}"></i><span>${item.label}</span>`;
+            btn.onclick = () => switchTo(item.id);
+            navSlot.appendChild(btn);
+            tabButtons.set(item.id, btn);
+        }
+    });
 
     // 每次切换递增序号：异步视图（如插件体检、世界书扫描）加载期间若用户已切到别的标签，旧视图的晚到渲染必须作废
     let switchSeq = 0;
@@ -854,12 +897,15 @@ export function openSlimmerDashboard(arg = 'chats') {
                 });
             } else {
                 switch (targetId) {
-                    case 'current_chat':
+                    case 'current_chat': {
+                        const { renderCurrentChatSlimmerView } = await import('./chat-slimmer.js');
+                        if (mySeq !== switchSeq || closed) return;
                         cleanup = renderCurrentChatSlimmerView(viewBody, viewFooter, {
                             ...common,
-                            onStateChanged: () => refreshQuickInputBarButtons(true),
+                            onStateChanged: () => refreshQuickInputBarButtons(false),
                         });
                         break;
+                    }
                     case 'novel_txt': {
                         const { renderNovelExportView } = await import('./novel-exporter.js');
                         if (mySeq !== switchSeq || closed) return;

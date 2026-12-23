@@ -177,15 +177,29 @@ function computeThemeVariables() {
     const goodRgb = adaptSemanticColor(isDark ? [62, 198, 145] : [25, 132, 92], bgRgb, isDark);
     const warnRgb = adaptSemanticColor(isDark ? [238, 174, 72] : [172, 108, 14], bgRgb, isDark);
 
+    // 强调色：取酒馆引用色 (QuoteColor)，缺失或几近透明时回退柔和蓝；保证在底色上至少 3:1 可辨
+    const pAccent = parseRgbNumbers(readVar('--SmartThemeQuoteColor') || pus.quote_text_color || '', document);
+    const baseAccent = pAccent && pAccent[3] > 0.3 ? [pAccent[0], pAccent[1], pAccent[2]] : (isDark ? [110, 168, 254] : [37, 99, 235]);
+    const accentRgb = ensureContrastRgb(baseAccent, bgRgb, 3, isDark);
+    const onAccentRgb = luminance(accentRgb) > 0.42 ? [20, 22, 28] : [255, 255, 255];
+    const raisedRgb = isDark ? mixRgb(bgRgb, textRgb, 0.09) : mixRgb(bgRgb, [255, 255, 255], 0.85);
+
     const solidStr = `rgb(${bgRgb[0]}, ${bgRgb[1]}, ${bgRgb[2]})`;
+    const a = accentRgb.join(', ');
     cachedThemeVars = {
         '--sts-bg': solidStr,
         '--sts-bg-solid': solidStr,
+        '--sts-bg-raised': `rgb(${raisedRgb.join(', ')})`,
         '--sts-text': `rgb(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]})`,
         '--sts-muted': `rgb(${mutedRgb[0]}, ${mutedRgb[1]}, ${mutedRgb[2]})`,
         '--sts-border': `rgb(${borderRgb[0]}, ${borderRgb[1]}, ${borderRgb[2]})`,
-        '--sts-surface': `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, ${isDark ? 0.07 : 0.05})`,
-        '--sts-surface-hover': `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, ${isDark ? 0.13 : 0.095})`,
+        '--sts-border-soft': `rgba(${borderRgb[0]}, ${borderRgb[1]}, ${borderRgb[2]}, 0.7)`,
+        '--sts-surface': `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, ${isDark ? 0.045 : 0.035})`,
+        '--sts-surface-hover': `rgba(${textRgb[0]}, ${textRgb[1]}, ${textRgb[2]}, ${isDark ? 0.1 : 0.07})`,
+        '--sts-accent': `rgb(${a})`,
+        '--sts-accent-soft': `rgba(${a}, ${isDark ? 0.16 : 0.11})`,
+        '--sts-accent-line': `rgba(${a}, 0.5)`,
+        '--sts-on-accent': `rgb(${onAccentRgb.join(', ')})`,
         '--sts-danger': `rgb(${dangerRgb[0]}, ${dangerRgb[1]}, ${dangerRgb[2]})`,
         '--sts-good': `rgb(${goodRgb[0]}, ${goodRgb[1]}, ${goodRgb[2]})`,
         '--sts-warn': `rgb(${warnRgb[0]}, ${warnRgb[1]}, ${warnRgb[2]})`,
@@ -213,7 +227,7 @@ export function refreshAllOpenModalThemes() {
     cachedThemeVars = null;
     cachedThemeAt = 0;
     if (typeof document === 'undefined') return;
-    document.querySelectorAll('.sts-modal-overlay').forEach(applySafeThemeVariables);
+    document.querySelectorAll('.sts-modal-overlay, #sts-theme-tryon-pill').forEach(applySafeThemeVariables);
 }
 
 /**
@@ -264,10 +278,72 @@ function syncOverlayViewportRect(overlay) {
     }
 }
 
+const openOverlays = new Set();
+const activeModalsById = new Map();
+const overlayCloseMap = new WeakMap();
+let globalViewportRafId = 0;
+
+function scheduleAllViewportsSync() {
+    if (globalViewportRafId || !openOverlays.size) return;
+    globalViewportRafId = requestAnimationFrame(() => {
+        globalViewportRafId = 0;
+        for (const ov of openOverlays) {
+            if (ov.isConnected) syncOverlayViewportRect(ov);
+            else openOverlays.delete(ov);
+        }
+    });
+}
+
+function onGlobalModalKeyDown(e) {
+    if (e.key !== 'Escape' || !openOverlays.size) return;
+    const allOverlays = document.querySelectorAll('.sts-modal-overlay:not(.sts-overlay-tryon-hidden)');
+    if (!allOverlays.length) return;
+    const topOverlay = allOverlays[allOverlays.length - 1];
+    const closeFn = topOverlay ? overlayCloseMap.get(topOverlay) : null;
+    if (!closeFn) return;
+    // 捕获阶段拦截，避免同时触发试穿胶囊的 Esc 或酒馆自身的 Esc 关闭面板逻辑
+    e.stopImmediatePropagation();
+    e.preventDefault();
+    closeFn();
+}
+
+function trackOpenOverlay(overlay, closeFn) {
+    const wasEmpty = openOverlays.size === 0;
+    openOverlays.add(overlay);
+    overlayCloseMap.set(overlay, closeFn);
+    if (wasEmpty && typeof window !== 'undefined') {
+        document.addEventListener('keydown', onGlobalModalKeyDown, true);
+        window.addEventListener('resize', scheduleAllViewportsSync, { passive: true });
+        window.addEventListener('orientationchange', scheduleAllViewportsSync, { passive: true });
+        window.visualViewport?.addEventListener('resize', scheduleAllViewportsSync, { passive: true });
+        window.visualViewport?.addEventListener('scroll', scheduleAllViewportsSync, { passive: true });
+    }
+}
+
+function untrackOpenOverlay(overlay) {
+    openOverlays.delete(overlay);
+    overlayCloseMap.delete(overlay);
+    if (openOverlays.size === 0 && typeof window !== 'undefined') {
+        if (globalViewportRafId) {
+            cancelAnimationFrame(globalViewportRafId);
+            globalViewportRafId = 0;
+        }
+        document.removeEventListener('keydown', onGlobalModalKeyDown, true);
+        window.removeEventListener('resize', scheduleAllViewportsSync);
+        window.removeEventListener('orientationchange', scheduleAllViewportsSync);
+        window.visualViewport?.removeEventListener('resize', scheduleAllViewportsSync);
+        window.visualViewport?.removeEventListener('scroll', scheduleAllViewportsSync);
+    }
+}
+
 /**
- * 创建并打开模态框
+ * 创建并打开模态框（支持同 ID 单例自动去重替换 + 多弹窗共享全局视口与键盘监听）
  */
 export function openModal({ id = '', title = '', size = '', withNavSlot = false, onClose = null } = {}) {
+    if (id && activeModalsById.has(id)) {
+        activeModalsById.get(id).close();
+    }
+
     const openedAt = Date.now();
     const overlay = document.createElement('div');
     overlay.className = 'sts-modal-overlay';
@@ -275,7 +351,8 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
     applySafeThemeVariables(overlay);
 
     const modal = document.createElement('div');
-    modal.className = `sts-modal ${size === 'wide' ? 'sts-modal-wide' : size === 'compact' ? 'sts-modal-compact' : ''}`.trim();
+    const sizeClass = { wide: 'sts-modal-wide', compact: 'sts-modal-compact', hub: 'sts-modal-hub' }[size] || '';
+    modal.className = `sts-modal ${sizeClass}`.trim();
     modal.setAttribute('role', 'dialog');
     modal.setAttribute('aria-modal', 'true');
 
@@ -290,47 +367,45 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
     closeBtn.type = 'button';
     closeBtn.className = 'sts-modal-close';
     closeBtn.setAttribute('aria-label', '关闭窗口');
-    closeBtn.textContent = '×';
+    closeBtn.title = '关闭 (Esc)';
+    closeBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
 
     header.append(titleEl, closeBtn);
     modal.appendChild(header);
 
-    let navSlot = null;
-    if (withNavSlot) {
-        navSlot = document.createElement('nav');
-        navSlot.className = 'sts-hub-nav';
-        modal.appendChild(navSlot);
-    }
-
     const body = document.createElement('div');
     body.className = 'sts-modal-body';
+
+    // 带导航时：宽屏为左侧竖向分组侧栏，窄屏由 CSS 折叠为顶部横向滚动条
+    let navSlot = null;
+    if (withNavSlot) {
+        const main = document.createElement('div');
+        main.className = 'sts-modal-main';
+        navSlot = document.createElement('nav');
+        navSlot.className = 'sts-hub-nav';
+        main.append(navSlot, body);
+        modal.appendChild(main);
+    } else {
+        modal.appendChild(body);
+    }
 
     const footer = document.createElement('div');
     footer.className = 'sts-modal-footer';
 
-    modal.append(body, footer);
+    modal.append(footer);
     overlay.append(modal);
 
     let closed = false;
-    let rafId = 0;
     const previousFocus = document.activeElement;
-    const scheduleViewportSync = () => {
-        if (closed || rafId) return;
-        rafId = requestAnimationFrame(() => {
-            rafId = 0;
-            syncOverlayViewportRect(overlay);
-        });
-    };
+    let controller = null;
 
     function close() {
         if (closed) return;
         closed = true;
-        if (rafId) cancelAnimationFrame(rafId);
-        document.removeEventListener('keydown', onKeyDown, true);
-        window.removeEventListener('resize', scheduleViewportSync);
-        window.removeEventListener('orientationchange', scheduleViewportSync);
-        window.visualViewport?.removeEventListener('resize', scheduleViewportSync);
-        window.visualViewport?.removeEventListener('scroll', scheduleViewportSync);
+        if (id && activeModalsById.get(id) === controller) {
+            activeModalsById.delete(id);
+        }
+        untrackOpenOverlay(overlay);
         overlay.remove();
         // 关闭后把焦点还给触发按钮，便于键盘操作连续进行
         try {
@@ -339,17 +414,6 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
             }
         } catch {}
         if (typeof onClose === 'function') onClose();
-    }
-
-    function onKeyDown(e) {
-        if (e.key === 'Escape') {
-            const allOverlays = document.querySelectorAll('.sts-modal-overlay');
-            if (allOverlays[allOverlays.length - 1] !== overlay) return;
-            // 捕获阶段拦截，避免同时触发酒馆自身的 Esc 关闭面板逻辑
-            e.stopPropagation();
-            e.preventDefault();
-            close();
-        }
     }
 
     closeBtn.onclick = close;
@@ -376,21 +440,17 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
         pointerDownOnBackdrop = false;
     });
 
-    document.addEventListener('keydown', onKeyDown, true);
-
     // 挂载到 documentElement 以绕开部分美化主题加在 body 上的 transform / filter 层叠上下文污染，并立即同步真实可视视口坐标
     (document.documentElement || document.body).appendChild(overlay);
+    trackOpenOverlay(overlay, close);
     syncOverlayViewportRect(overlay);
-    window.addEventListener('resize', scheduleViewportSync, { passive: true });
-    window.addEventListener('orientationchange', scheduleViewportSync, { passive: true });
-    window.visualViewport?.addEventListener('resize', scheduleViewportSync, { passive: true });
-    window.visualViewport?.addEventListener('scroll', scheduleViewportSync, { passive: true });
 
     modal.tabIndex = -1;
     // 移动端聚焦隐藏外框可能触发浏览器尝试滚动 html/body，聚焦后再做一次下一帧视口校准
     try { modal.focus({ preventScroll: true }); } catch {}
-    scheduleViewportSync();
-    return {
+    scheduleAllViewportsSync();
+
+    controller = {
         overlay,
         modal,
         navSlot,
@@ -399,6 +459,8 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
         close,
         setTitle: (html) => { titleEl.innerHTML = html; },
     };
+    if (id) activeModalsById.set(id, controller);
+    return controller;
 }
 
 /**
@@ -515,7 +577,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
     const searchInput = document.createElement('input');
     searchInput.type = 'search';
     searchInput.className = 'sts-input sts-search';
-    searchInput.placeholder = '🔍 搜索名称…';
+    searchInput.placeholder = '搜索名称…';
     searchInput.oninput = () => {
         searchQuery = searchInput.value.trim().toLowerCase();
         renderLimit = PAGE_SIZE;
@@ -592,8 +654,15 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
     footerEl.append(statusSpan, actions);
 
     function getFilteredItems() {
+        const activeFilterObj = activeFilter === 'all' ? null : filters.find(f => f.value === activeFilter);
         return items.filter(it => {
-            if (activeFilter !== 'all' && it.filterGroup !== activeFilter) return false;
+            if (activeFilter !== 'all') {
+                if (typeof activeFilterObj?.match === 'function') {
+                    if (!activeFilterObj.match(it)) return false;
+                } else if (it.filterGroup !== activeFilter) {
+                    return false;
+                }
+            }
             if (searchQuery) {
                 const hay = `${it.name} ${it.sub || ''}`.toLowerCase();
                 if (!hay.includes(searchQuery)) return false;
@@ -623,7 +692,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
         if (!visible.length) {
             const empty = document.createElement('div');
             empty.className = 'sts-empty';
-            empty.textContent = items.length ? '无匹配项' : '列表为空，暂无可清理项目 🎉';
+            empty.textContent = items.length ? '没有匹配的项目' : '很干净，暂无可清理项目';
             listEl.appendChild(empty);
             updateFooter();
             return;
@@ -729,7 +798,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
         const moreText = chosenItems.length > 15 ? `<li>…等共 ${chosenItems.length} 项</li>` : '';
 
         const ok = await confirmModal({
-            title: '⚠️ 确认永久删除',
+            title: '确认永久删除',
             messageHtml: `即将彻底删除以下 <strong>${chosenItems.length}</strong> 项，不可恢复：<ul style="margin:8px 0;padding-left:20px;max-height:170px;overflow:auto;">${previewNames}${moreText}</ul>确认继续？`,
             confirmText: `确认删除 (${chosenItems.length})`,
             danger: true,
@@ -761,15 +830,56 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
 }
 
 /**
- * 构建带复选框的表单选项行（供预设、世界书、角色卡迁移向导共用）
+ * 构建卡片式复选项（配合 .sts-check-grid，供各资产迁移向导共用）
  */
-export function createCheckboxRow(text, checked = false) {
+export function createCheckItem(text, checked = false) {
     const lbl = document.createElement('label');
-    lbl.className = 'sts-row';
-    lbl.style.cursor = 'pointer';
+    lbl.className = 'sts-check-item';
     const cb = document.createElement('input');
     cb.type = 'checkbox';
     cb.checked = Boolean(checked);
-    lbl.append(cb, document.createTextNode(text));
+    const sp = document.createElement('span');
+    sp.textContent = text;
+    lbl.append(cb, sp);
     return { lbl, cb };
+}
+
+/**
+ * 构建带垂直间距的独立复选框表单行
+ */
+export function createCheckboxRow(text, checked = false) {
+    const row = createCheckItem(text, checked);
+    row.lbl.style.margin = '6px 0';
+    return row;
+}
+
+/**
+ * 构建标题旁的小问号「?」功能说明按钮与可展开提示面板（兼容桌面点击与移动端触屏）
+ * @param {string} helpHtml 说明内容 HTML
+ * @returns {{ btn: HTMLButtonElement, panel: HTMLDivElement }}
+ */
+export function createHelpTipToggle(helpHtml) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sts-help-btn';
+    btn.innerHTML = '<i class="fa-regular fa-circle-question"></i>';
+    btn.title = '查看说明';
+    btn.setAttribute('aria-label', '查看说明');
+    btn.setAttribute('aria-expanded', 'false');
+
+    const panel = document.createElement('div');
+    panel.className = 'sts-help-panel';
+    panel.hidden = true;
+    panel.innerHTML = helpHtml;
+
+    btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const willOpen = panel.hidden;
+        panel.hidden = !willOpen;
+        btn.classList.toggle('is-open', willOpen);
+        btn.setAttribute('aria-expanded', String(willOpen));
+    };
+
+    return { btn, panel };
 }

@@ -60,15 +60,25 @@ export function diceTextSimilarity(strA, strB) {
  * 集合重合度（综合 Jaccard 与 Overlap 系数，防止新版新增大量条目导致分母过大漏判）
  */
 export function setOverlapScore(itemsA, itemsB) {
-    const setA = new Set([...(itemsA || [])].map(x => String(x ?? '').trim()).filter(Boolean));
-    const setB = new Set([...(itemsB || [])].map(x => String(x ?? '').trim()).filter(Boolean));
+    const toCleanSet = (items) => {
+        if (items instanceof Set) return items;
+        const s = new Set();
+        for (const x of (items || [])) {
+            const t = String(x ?? '').trim();
+            if (t) s.add(t);
+        }
+        return s;
+    };
+    const setA = toCleanSet(itemsA);
+    const setB = toCleanSet(itemsB);
     if (!setA.size || !setB.size) return 0;
+    const [smaller, larger] = setA.size <= setB.size ? [setA, setB] : [setB, setA];
     let common = 0;
-    for (const item of setA) {
-        if (setB.has(item)) common++;
+    for (const item of smaller) {
+        if (larger.has(item)) common++;
     }
     const jaccard = common / (setA.size + setB.size - common);
-    const containment = common / Math.min(setA.size, setB.size);
+    const containment = common / smaller.size;
     return jaccard * 0.6 + containment * 0.4;
 }
 
@@ -89,35 +99,28 @@ export const BUILTIN_PROMPT_IDS = new Set([
 ]);
 
 /**
- * 评估两个对话补全预设的相似度
- * 返回 { score: 0~1, reason: string, isExactName: boolean }
+ * 预提取单个对话补全预设的特征指纹（供批量 O(N^2) 两两比对前做一次 O(N) 预计算）
  */
-export function evaluatePresetSimilarity(newPreset, newName, oldPreset, oldName) {
-    const cleanNew = String(newName || '').replace(/\.json$/i, '').trim();
-    const cleanOld = String(oldName || '').replace(/\.json$/i, '').trim();
-    const isExactName = isSameResourceName(cleanNew, cleanOld);
+export function preparePresetFingerprint(preset, name) {
+    const cleanName = String(name || '').replace(/\.json$/i, '').trim();
+    const skel = normalizeSkeletonName(cleanName);
+    const prompts = Array.isArray(preset?.prompts) ? preset.prompts : [];
+    const ids = new Set();
+    const names = new Set();
+    for (const p of prompts) {
+        if (!p || BUILTIN_PROMPT_IDS.has(p.identifier)) continue;
+        if (p.identifier) ids.add(`id:${p.identifier}`);
+        const rawName = String(p.name ?? '').trim();
+        if (rawName) names.add(`nm:${normalizeSkeletonName(rawName) || rawName.toLowerCase()}`);
+    }
+    return { cleanName, skel, ids, names };
+}
 
-    const skelNew = normalizeSkeletonName(cleanNew);
-    const skelOld = normalizeSkeletonName(cleanOld);
-    const nameScore = skelNew && skelOld
-        ? (skelNew === skelOld ? 1 : diceTextSimilarity(skelNew, skelOld))
+export function evaluatePreparedPresetSimilarity(fpNew, fpOld) {
+    const isExactName = isSameResourceName(fpNew.cleanName, fpOld.cleanName);
+    const nameScore = fpNew.skel && fpOld.skel
+        ? (fpNew.skel === fpOld.skel ? 1 : diceTextSimilarity(fpNew.skel, fpOld.skel))
         : 0;
-
-    const extractCustomFingerprints = (preset) => {
-        const prompts = Array.isArray(preset?.prompts) ? preset.prompts : [];
-        const ids = [];
-        const names = [];
-        for (const p of prompts) {
-            if (!p || BUILTIN_PROMPT_IDS.has(p.identifier)) continue;
-            if (p.identifier) ids.push(`id:${p.identifier}`);
-            const rawName = String(p.name ?? '').trim();
-            if (rawName) names.push(`nm:${normalizeSkeletonName(rawName) || rawName.toLowerCase()}`);
-        }
-        return { ids, names };
-    };
-
-    const fpNew = extractCustomFingerprints(newPreset);
-    const fpOld = extractCustomFingerprints(oldPreset);
 
     const idOverlap = setOverlapScore(fpNew.ids, fpOld.ids);
     const promptNameOverlap = setOverlapScore(fpNew.names, fpOld.names);
@@ -128,7 +131,7 @@ export function evaluatePresetSimilarity(newPreset, newName, oldPreset, oldName)
     if (isExactName) {
         score = 1;
         reason = '预设名称完全相同';
-    } else if (skelNew && skelNew === skelOld && skelNew.length >= 2) {
+    } else if (fpNew.skel && fpNew.skel === fpOld.skel && fpNew.skel.length >= 2) {
         score = Math.max(0.88, entryScore);
         reason = `同系列预设名称（条目重合度 ${Math.round(entryScore * 100)}%）`;
     } else if (entryScore >= 0.55) {
@@ -140,6 +143,17 @@ export function evaluatePresetSimilarity(newPreset, newName, oldPreset, oldName)
     }
 
     return { score, nameScore, entryScore, isExactName, reason };
+}
+
+/**
+ * 评估两个对话补全预设的相似度
+ * 返回 { score: 0~1, reason: string, isExactName: boolean }
+ */
+export function evaluatePresetSimilarity(newPreset, newName, oldPreset, oldName) {
+    return evaluatePreparedPresetSimilarity(
+        preparePresetFingerprint(newPreset, newName),
+        preparePresetFingerprint(oldPreset, oldName),
+    );
 }
 
 /**
@@ -221,44 +235,52 @@ export function evaluateWorldbookSimilarity(newBook, newName, oldBook, oldName) 
 }
 
 /**
- * 评估两个 UI 美化主题的相似度
+ * 预提取单个 UI 美化主题特征指纹（供全馆批量两两查重前 O(N) 预计算）
  */
-export function evaluateThemeSimilarity(newTheme, oldTheme) {
-    const nameNew = String(newTheme?.name || '').trim();
-    const nameOld = String(oldTheme?.name || '').trim();
-    if (!nameNew || !nameOld) return { score: 0, isExactName: false, reason: '' };
+export function prepareThemeFingerprint(theme) {
+    const name = String(theme?.name || '').trim();
+    const lowerName = name.toLowerCase();
+    const skel = normalizeSkeletonName(name);
+    const css = String(theme?.custom_css || '').trim();
+    const head = css.length > 40 ? css.slice(0, 600) : '';
+    const selSet = new Set(css.length > 40 ? (css.match(/[#.][a-zA-Z_-][a-zA-Z0-9_-]*/g) || []).slice(0, 120) : []);
+    return { name, lowerName, skel, css, head, selSet };
+}
 
-    const isExactName = nameNew.toLowerCase() === nameOld.toLowerCase();
-    if (isExactName) {
+export function evaluatePreparedThemeSimilarity(fpNew, fpOld) {
+    if (!fpNew.name || !fpOld.name) return { score: 0, isExactName: false, reason: '' };
+    if (fpNew.lowerName === fpOld.lowerName) {
         return { score: 1, isExactName: true, reason: '美化主题名称完全相同' };
     }
 
-    const skelNew = normalizeSkeletonName(nameNew);
-    const skelOld = normalizeSkeletonName(nameOld);
-    const cssNew = String(newTheme?.custom_css || '').trim();
-    const cssOld = String(oldTheme?.custom_css || '').trim();
-
     let cssScore = 0;
-    if (cssNew.length > 40 && cssOld.length > 40) {
-        if (cssNew === cssOld) {
+    if (fpNew.css.length > 40 && fpOld.css.length > 40) {
+        if (fpNew.css === fpOld.css) {
             cssScore = 1;
         } else {
-            // 取前 600 字符（通常含作者头部注释与核心选择器）+ 选择器骨架比对
-            const headSim = diceTextSimilarity(cssNew.slice(0, 600), cssOld.slice(0, 600));
-            const selNew = (cssNew.match(/[#.][a-zA-Z_-][a-zA-Z0-9_-]*/g) || []).slice(0, 120);
-            const selOld = (cssOld.match(/[#.][a-zA-Z_-][a-zA-Z0-9_-]*/g) || []).slice(0, 120);
-            const selSim = setOverlapScore(selNew, selOld);
+            const headSim = diceTextSimilarity(fpNew.head, fpOld.head);
+            const selSim = setOverlapScore(fpNew.selSet, fpOld.selSet);
             cssScore = Math.max(headSim, selSim);
         }
     }
 
-    if (skelNew && skelNew === skelOld && skelNew.length >= 2) {
+    if (fpNew.skel && fpNew.skel === fpOld.skel && fpNew.skel.length >= 2) {
         return { score: Math.max(0.88, cssScore), isExactName: false, reason: '同系列主题名称（版本更新）' };
     }
     if (cssScore >= 0.78) {
         return { score: cssScore, isExactName: false, reason: `Custom CSS 代码重合度 ${Math.round(cssScore * 100)}%` };
     }
-    const nameSim = diceTextSimilarity(skelNew || nameNew, skelOld || nameOld);
+    const nameSim = diceTextSimilarity(fpNew.skel || fpNew.name, fpOld.skel || fpOld.name);
     const total = nameSim * 0.5 + cssScore * 0.5;
     return { score: total, isExactName: false, reason: `相似度 ${Math.round(total * 100)}%` };
+}
+
+/**
+ * 评估两个 UI 美化主题的相似度
+ */
+export function evaluateThemeSimilarity(newTheme, oldTheme) {
+    return evaluatePreparedThemeSimilarity(
+        prepareThemeFingerprint(newTheme),
+        prepareThemeFingerprint(oldTheme),
+    );
 }

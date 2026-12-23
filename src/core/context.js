@@ -35,6 +35,7 @@ export async function safeImport(relativePath) {
         moduleCache.set(relativePath, mod);
         return mod;
     } catch (err) {
+        moduleCache.set(relativePath, null);
         console.debug(`[${EXTENSION_ID}] 可选模块未命中 (${relativePath}):`, err?.message || err);
         return null;
     }
@@ -100,7 +101,7 @@ export async function apiPost(url, body = {}, { timeoutMs = 60000, rawText = fal
 /**
  * 封装带超时的后端 GET 请求
  */
-export async function apiGet(url, { timeoutMs = 30000 } = {}) {
+export async function apiGet(url, { timeoutMs = 30000, rawText = false } = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new DOMException('请求超时', 'TimeoutError')), timeoutMs);
     try {
@@ -114,7 +115,7 @@ export async function apiGet(url, { timeoutMs = 30000 } = {}) {
         if (!response.ok) {
             throw new Error(`HTTP ${response.status}`);
         }
-        return await response.json();
+        return rawText ? await response.text() : await response.json();
     } finally {
         clearTimeout(timer);
     }
@@ -138,20 +139,38 @@ export function notify(type, message, title = EXTENSION_DISPLAY_NAME) {
 
 /**
  * 判断酒馆当前是否正处于流式生成中（生成中严禁修改当前会话）
+ * 优先使用酒馆原生内存布尔态，避免每次判断都触发 DOM getClientRects/getComputedStyle 同步回流
  */
 export function isGenerating() {
     const ctx = getSTContext();
-    if (typeof ctx?.isGenerating === 'function' && ctx.isGenerating()) return true;
-    // streamingProcessor 在生成结束后可能残留为已完成状态的对象，需排除 isFinished / isStopped
+    if (typeof ctx?.isGenerating === 'function') {
+        if (ctx.isGenerating()) return true;
+        const sp = ctx.streamingProcessor;
+        return Boolean(sp && !sp.isFinished && !sp.isStopped);
+    }
     const sp = ctx?.streamingProcessor;
     if (sp && !sp.isFinished && !sp.isStopped) return true;
     if (typeof document !== 'undefined') {
         const stopBtn = document.getElementById('mes_stop');
-        if (stopBtn && stopBtn.getClientRects().length > 0 && getComputedStyle(stopBtn).display !== 'none') {
+        if (stopBtn && !stopBtn.hidden && stopBtn.style.display !== 'none'
+            && stopBtn.getClientRects().length > 0 && getComputedStyle(stopBtn).display !== 'none') {
             return true;
         }
     }
     return false;
+}
+
+/**
+ * 32 位 FNV-1a 快速指纹哈希（返回 8 位十六进制短串，供轻量拦截器与 CSS 基线共用）
+ */
+export function fnv1aHash(str) {
+    const s = String(str ?? '');
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
 }
 
 /**

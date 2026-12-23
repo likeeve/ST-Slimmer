@@ -13,14 +13,14 @@ export const DEFAULT_TRIM_OPTIONS = {
     stripReasoningExtra: true,
     swipesMode: 'keep',   // 'keep' | 'sync' | 'delete'
     inlineMediaMode: 'keep', // 'keep' | 'externalize' (Base64图片无损转存为本地文件) | 'strip' (直接移除内嵌Base64/附件媒体)
-    extraCleanKeys: ['provider_replay', 'vertex_paygo_cost', 'reasoning_signature'],
 };
 
 export const DEFAULT_TXT_EXPORT_CONFIG = {
     applyTrimRules: true,
-    stripHtmlTags: true,
-    stripCodeFences: true,
-    stripWrapSymbols: true,  // 一键清洗常见行内包裹符 (* / ` / ~)
+    stripComments: true,     // 默认可勾选项：剥离 HTML 注释 <!-- -->
+    stripHtmlTags: true,     // 默认可勾选项：剥离 HTML 美化标签
+    stripCodeFences: true,   // 默认可勾选项：剥离 ``` 代码块状态框
+    stripWrapSymbols: true,  // 默认可勾选项：一键去除常见行内包裹符 (** / * / ` / ~~)
     indentMode: 'smart',     // 'keep' | 'smart' | 'strip'
     speakerMode: 'hide',     // 'hide' | 'name' | 'bracket'
     includeUser: true,
@@ -28,9 +28,9 @@ export const DEFAULT_TXT_EXPORT_CONFIG = {
     skipFirstFloor: false,
     chapterEveryN: 0,        // 0 表示不自动插章节号，>0 表示每 N 楼插入「第 X 章」
     floorGapLines: 1,
-    customReplacements: [
-        // 示例结构：{ enabled: false, pattern: '`([^`]+)`', replace: '（$1）', isRegex: true }
-    ],
+    rangeRules: [],          // 自定义区间裁剪（双填剪中间 / 前空后填剪前面 / 前填后空剪后面，含空正文标红保护）
+    unwrapRules: [],         // 自定义纯去标签（只删标签不删内容，区分 `内容` 与 ```内容```）
+    customReplacements: [],  // 兼容旧版自定义替换规则
 };
 
 export const DEFAULT_SETTINGS = {
@@ -52,6 +52,8 @@ export const DEFAULT_SETTINGS = {
     promptWorldOnCharDelete: true,
     similarityThreshold: 0.55,
     startupPluginSelfCheck: true,
+    silentRegexGuard: true,
+    scannedRegexFingerprints: [],
 
     // 聊天记录裁剪全局默认配置（自动裁剪默认严格关闭！）
     autoTrimGlobalEnabled: false,
@@ -74,7 +76,13 @@ export const DEFAULT_SETTINGS = {
 };
 
 /** 指南内容有重大更新时递增，可让老用户也再看到一次 */
-export const GUIDE_VERSION = 1;
+export const GUIDE_VERSION = 2;
+
+/** 是否需要在本次载入时自动弹出使用指南（置于轻量 settings 层，避免启动期静态拉入 guide/ui-modal） */
+export function shouldAutoShowGuide() {
+    const seen = Number(getSettings().guideSeenVersion) || 0;
+    return seen < GUIDE_VERSION;
+}
 
 function deepMergeDefaults(target, defaults) {
     if (!target || typeof target !== 'object' || Array.isArray(target)) return structuredClone(defaults);
@@ -109,6 +117,12 @@ export function getSettings() {
             mergedRefs.add(current);
         } else if (!mergedRefs.has(current)) {
             deepMergeDefaults(current, DEFAULT_SETTINGS);
+            delete current.trimOptions?.extraCleanKeys;
+            if (current.characterProfiles && typeof current.characterProfiles === 'object') {
+                for (const p of Object.values(current.characterProfiles)) {
+                    delete p?.trimOptions?.extraCleanKeys;
+                }
+            }
             mergedRefs.add(current);
         }
         return current;

@@ -8,7 +8,6 @@
 
 import {
     apiPost,
-    bindFileInputInterceptor,
     bumpArchiveCacheEpoch,
     escapeHtml,
     getSTContext,
@@ -18,16 +17,17 @@ import {
     safeImport,
     sanitizeFileName,
 } from '../core/context.js';
-import { parseCharacterFile } from '../core/png-parser.js';
+import { normalizeCharacterCardObject, parseCharacterFile } from '../core/png-parser.js';
 import { getSettings } from '../core/settings.js';
 import { normalizeSkeletonName } from '../core/similarity.js';
-import { createCheckboxRow, openModal, renderMultiDeleteView } from '../core/ui-modal.js';
+import { createCheckboxRow, createCheckItem, openModal, renderMultiDeleteView } from '../core/ui-modal.js';
 import {
     buildWorldbookBindingIndex,
     deleteWorldbookByName,
     ensureAllCharactersLoaded,
     fetchAllWorldbookNames,
     fetchSingleWorldbookData,
+    findUniqueOldWorldbookEntries,
     mergeWorldbookData,
     saveWorldbookData,
 } from './worldbook-manager.js';
@@ -35,9 +35,6 @@ import {
 const WORLD_INFO_MODULE = '../../../../../world-info.js';
 const SCRIPT_MODULE = '../../../../../../script.js';
 
-// 预缓存即将通过酒馆原生按钮删除的角色完整数据（防止懒加载角色删后拿不到绑定世界书）
-const preDeleteCharacterCache = new Map();
-let hooksInitialized = false;
 let batchDeletingInProgress = false;
 
 const getCharWorldName = (c) => c?.data?.extensions?.world || c?.extensions?.world || c?.world || '';
@@ -102,14 +99,14 @@ export async function promptDeleteLinkedWorldbooks(candidateBooks, titlePrefix =
 
         const picked = new Set(candidateBooks.filter(b => b.isExclusive).map(b => b.name));
         const { body, footer, close } = openModal({
-            title: `🌍 ${escapeHtml(titlePrefix)}`,
+            title: `<i class="fa-solid fa-book-atlas"></i><span>${escapeHtml(titlePrefix)}</span>`,
             size: 'compact',
             onClose: () => finish(0),
         });
 
         const tip = document.createElement('div');
         tip.className = 'sts-alert';
-        tip.innerHTML = '检测到刚删除的角色绑定了以下独立世界书，是否一并清理？（<strong>独占世界书</strong>已自动勾选，与其他角色共用的世界书默认不勾选防误删）';
+        tip.innerHTML = '已删角色绑定了以下世界书。<strong>独占</strong>的已默认勾选，共用的默认不勾选。';
         body.appendChild(tip);
 
         const listEl = document.createElement('div');
@@ -144,7 +141,7 @@ export async function promptDeleteLinkedWorldbooks(candidateBooks, titlePrefix =
                     <span>${escapeHtml(b.name)}</span>
                     ${b.isExclusive
                         ? `<span class="sts-badge sts-badge-good">角色独占 · 推荐清理</span>`
-                        : `<span class="sts-badge sts-badge-danger">⚠️ ${escapeHtml(b.sharedWarning)}</span>`}
+                        : `<span class="sts-badge sts-badge-danger">${escapeHtml(b.sharedWarning)}</span>`}
                 </div>
                 <div class="sts-list-sub">原关联：${escapeHtml(b.ownerNames.join('、'))}</div>
             `;
@@ -208,6 +205,7 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose } =
     footerEl.replaceChildren();
 
     const characters = await ensureAllCharactersLoaded();
+    if (!bodyEl.isConnected) return;
     const ctx = getSTContext();
     const activeAvatar = ctx?.characters?.[ctx?.characterId]?.avatar || '';
 
@@ -216,8 +214,8 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose } =
         const fav = isCharFav(c);
         const badges = [];
         if (c.avatar === activeAvatar) badges.push({ text: '当前打开', type: 'em' });
-        if (fav) badges.push({ text: '⭐ 收藏', type: 'warn' });
-        if (worldName) badges.push({ text: `📘 ${worldName}`, type: 'good' });
+        if (fav) badges.push({ text: '收藏', type: 'warn' });
+        if (worldName) badges.push({ text: worldName, type: 'good' });
 
         return {
             id: c.avatar,
@@ -230,11 +228,48 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose } =
     });
     const withWorldCount = items.filter(i => i.filterGroup === 'with_world').length;
 
+    // 仅当馆内存在同名/同系列重复角色卡时才显示「合并同名卡」入口
+    const bySkel = new Map();
+    for (const c of characters) {
+        if (!c?.avatar || !c.name) continue;
+        const sk = normalizeSkeletonName(c.name);
+        if (!sk || sk.length < 2) continue;
+        if (!bySkel.has(sk)) bySkel.set(sk, []);
+        bySkel.get(sk).push(c);
+    }
+    const dupCharGroups = [...bySkel.values()].filter(arr => arr.length >= 2);
+
+    let extraHeaderActions = null;
+    if (dupCharGroups.length > 0) {
+        extraHeaderActions = document.createElement('div');
+        extraHeaderActions.className = 'sts-row';
+        extraHeaderActions.style.cssText = 'justify-content:space-between;margin-bottom:8px;';
+        const info = document.createElement('span');
+        info.className = 'sts-hint';
+        info.textContent = `检测到 ${dupCharGroups.length} 组同名/同系列角色卡`;
+        const mergeBtn = document.createElement('button');
+        mergeBtn.type = 'button';
+        mergeBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
+        mergeBtn.innerHTML = `<i class="fa-solid fa-layer-group"></i><span>合并同名卡 (${dupCharGroups.length})</span>`;
+        mergeBtn.onclick = safeAsync(async () => {
+            mergeBtn.disabled = true;
+            try {
+                await openExistingDuplicateCharMergeDialog(dupCharGroups, async () => {
+                    await renderCharacterCleanupView(bodyEl, footerEl, { onClose });
+                });
+            } finally {
+                mergeBtn.disabled = false;
+            }
+        }, '同名角色合并失败');
+        extraHeaderActions.append(info, mergeBtn);
+    }
+
     renderMultiDeleteView(bodyEl, footerEl, {
-        subtitle: '当前聊天角色与 ⭐收藏角色默认锁定；删除后自动检查并提示清理独占绑定世界书。',
+        subtitle: '当前角色与收藏角色已锁定；删除后会提示清理其独占世界书。',
+        extraHeaderActions,
         filters: [
             { value: 'all', label: `全部 (${items.length})` },
-            { value: 'with_world', label: `📘 绑有世界书 (${withWorldCount})` },
+            { value: 'with_world', label: `绑有世界书 (${withWorldCount})` },
             { value: 'no_world', label: `无世界书 (${items.length - withWorldCount})` },
         ],
         items,
@@ -261,7 +296,6 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose } =
             try {
                 for (const avatar of selectedAvatars) {
                     try {
-                        preDeleteCharacterCache.delete(avatar);
                         let ok = false;
                         if (nativeDelete) {
                             // 优先走酒馆原生 deleteCharacter：会自动安全关闭当前聊天、清理 tag_map / accountStorage 并广播事件
@@ -314,7 +348,7 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose } =
 }
 
 export async function openCharacterCleanupModal() {
-    const { body, footer, close } = openModal({ title: '🎭 角色卡批量管理', size: 'wide' });
+    const { body, footer, close } = openModal({ id: 'sts-modal-characters', title: '<i class="fa-solid fa-user-group"></i><span>角色卡批量管理</span>', size: 'wide' });
     await renderCharacterCleanupView(body, footer, { onClose: close });
 }
 
@@ -330,6 +364,19 @@ function mergeEmbeddedScripts(newList, oldList, mode = 'replace_inherit_switch',
 
     const idOf = (item) => String(item?.[idField] ?? '').trim();
     const nameOf = (item) => String(item?.[nameField] || item?.name || '').trim();
+
+    if (mode === 'old_plus_new') {
+        const oldIds = new Set(cleanOld.map(idOf).filter(Boolean));
+        const oldNames = new Set(cleanOld.map(nameOf).filter(Boolean));
+        for (const nItem of cleanNew) {
+            if (!nItem || typeof nItem !== 'object') continue;
+            const nid = idOf(nItem);
+            const nname = nameOf(nItem);
+            if ((nid && oldIds.has(nid)) || (nname && oldNames.has(nname))) continue;
+            cleanOld.push(nItem);
+        }
+        return cleanOld;
+    }
 
     // 建立旧项映射以继承开关状态并挑选旧卡独有项
     const oldById = new Map();
@@ -496,11 +543,14 @@ async function pickFreeWorldbookName(baseName) {
 async function executeLosslessCharacterOverwrite({
     targetChar,
     parsedUpload,
+    direction = 'new_base', // 'new_base' | 'old_base'
+    keepOldCoreFields = new Set(),
     replaceAvatarImage,
     greetingMode, // 'new' | 'keep_old_main' | 'merge_unique'
-    worldMode,    // 'overwrite_merge' | 'save_new' | 'skip'
-    regexMode,    // 'replace_inherit_switch' | 'merge_all' | 'keep_old'
-    helperMode,   // 'replace_inherit_switch' | 'merge_all' | 'keep_old'
+    worldMode,    // 'overwrite_merge' | 'append_new_entries' | 'save_new' | 'skip'
+    sourceWorldName = '',
+    regexMode,    // 'replace_inherit_switch' | 'merge_all' | 'old_plus_new' | 'keep_old'
+    helperMode,   // 'replace_inherit_switch' | 'merge_all' | 'old_plus_new' | 'keep_old'
 }) {
     const newCard = parsedUpload.card;
     const oldFull = await apiPost('/api/characters/get', { avatar_url: targetChar.avatar });
@@ -508,47 +558,74 @@ async function executeLosslessCharacterOverwrite({
     const oldData = oldFull.data && typeof oldFull.data === 'object' ? oldFull.data : oldFull;
     const oldExt = oldData.extensions && typeof oldData.extensions === 'object' ? oldData.extensions : {};
     const newExt = structuredClone(newCard.extensions || {});
+    const isOldBase = direction === 'old_base';
 
     // 1. 开场白与备选开场白合并
-    let finalFirstMes = newCard.first_mes;
-    const finalAltGreetings = [...(newCard.alternate_greetings || [])];
-    if (greetingMode === 'keep_old_main' && oldData.first_mes) {
+    let finalFirstMes = isOldBase ? (oldData.first_mes ?? '') : newCard.first_mes;
+    const finalAltGreetings = isOldBase
+        ? [...(Array.isArray(oldData.alternate_greetings) ? oldData.alternate_greetings : [])]
+        : [...(newCard.alternate_greetings || [])];
+
+    if (!isOldBase && greetingMode === 'keep_old_main' && oldData.first_mes) {
         finalFirstMes = oldData.first_mes;
-    } else if (greetingMode === 'merge_unique') {
+    }
+    if (greetingMode === 'merge_unique') {
         const existingSet = new Set([finalFirstMes, ...finalAltGreetings].map(s => String(s || '').trim()).filter(Boolean));
-        const oldCandidates = [oldData.first_mes, ...(Array.isArray(oldData.alternate_greetings) ? oldData.alternate_greetings : [])];
-        for (const og of oldCandidates) {
-            const t = String(og || '').trim();
+        const extraCandidates = isOldBase
+            ? [newCard.first_mes, ...(Array.isArray(newCard.alternate_greetings) ? newCard.alternate_greetings : [])]
+            : [oldData.first_mes, ...(Array.isArray(oldData.alternate_greetings) ? oldData.alternate_greetings : [])];
+        for (const g of extraCandidates) {
+            const t = String(g || '').trim();
             if (t && !existingSet.has(t)) {
-                finalAltGreetings.push(String(og));
+                finalAltGreetings.push(String(g));
                 existingSet.add(t);
             }
         }
     }
 
-    // 2. 世界书覆盖/合并（彻底杜绝生成 角色名(1)(2) 重复书）
+    // 2. 世界书覆盖/增量并入
     let boundWorldName = oldExt.world || '';
-    if (newCard.character_book && worldMode !== 'skip') {
-        const baseName = sanitizeFileName(newCard.character_book.name || newCard.name, '_');
-        const targetBookName = worldMode === 'overwrite_merge'
-            ? (boundWorldName || baseName)
-            : await pickFreeWorldbookName(baseName);
-
-        let bookPayload = await convertEmbeddedCharacterBook(newCard.character_book);
-        if (worldMode === 'overwrite_merge') {
-            try {
-                const oldBookData = await fetchSingleWorldbookData(targetBookName);
-                if (oldBookData?.entries) {
-                    bookPayload = mergeWorldbookData(bookPayload, oldBookData, { inheritSwitchState: true });
-                }
-            } catch {}
+    if (worldMode !== 'skip' && (newCard.character_book || sourceWorldName)) {
+        let incomingBook = null;
+        if (newCard.character_book) {
+            incomingBook = await convertEmbeddedCharacterBook(newCard.character_book);
+        } else if (sourceWorldName && sourceWorldName !== boundWorldName) {
+            try { incomingBook = await fetchSingleWorldbookData(sourceWorldName); } catch {}
         }
-        await saveWorldbookData(targetBookName, bookPayload);
-        boundWorldName = targetBookName;
+
+        if (incomingBook?.entries) {
+            const baseName = sanitizeFileName(newCard.character_book?.name || sourceWorldName || newCard.name, '_');
+            const targetBookName = (worldMode === 'overwrite_merge' || worldMode === 'append_new_entries')
+                ? (boundWorldName || baseName)
+                : await pickFreeWorldbookName(baseName);
+
+            let bookPayload = incomingBook;
+            if (worldMode === 'overwrite_merge' || worldMode === 'append_new_entries') {
+                try {
+                    const oldBookData = await fetchSingleWorldbookData(targetBookName);
+                    if (oldBookData?.entries) {
+                        if (worldMode === 'append_new_entries') {
+                            const uniqueNews = findUniqueOldWorldbookEntries(oldBookData, incomingBook);
+                            const newUidSet = new Set(uniqueNews.map(e => String(e?.uid ?? e?.comment ?? '')));
+                            bookPayload = mergeWorldbookData(incomingBook, oldBookData, {
+                                direction: 'old_base',
+                                carryNewEntryUids: newUidSet,
+                            });
+                        } else {
+                            bookPayload = mergeWorldbookData(incomingBook, oldBookData, { inheritSwitchState: true });
+                        }
+                    }
+                } catch {}
+            }
+            await saveWorldbookData(targetBookName, bookPayload);
+            boundWorldName = targetBookName;
+        }
     }
 
-    // 3. 扩展字段：以旧卡扩展为底（保留其他插件写入的数据），新卡扩展覆盖其上
-    const finalExt = { ...structuredClone(oldExt), ...newExt };
+    // 3. 扩展字段
+    const finalExt = isOldBase
+        ? { ...structuredClone(newExt), ...structuredClone(oldExt) }
+        : { ...structuredClone(oldExt), ...newExt };
     if (newExt.regex_scripts || oldExt.regex_scripts) {
         finalExt.regex_scripts = mergeEmbeddedScripts(newExt.regex_scripts, oldExt.regex_scripts, regexMode, 'id', 'scriptName');
     }
@@ -558,50 +635,58 @@ async function executeLosslessCharacterOverwrite({
         }
     }
     finalExt.world = boundWorldName;
-    // 收藏标记属于本地用户状态，始终保留旧卡（分享卡里自带的 fav 不应覆盖用户收藏）
     finalExt.fav = isCharFav(oldFull);
     if (finalExt.talkativeness === undefined) finalExt.talkativeness = oldFull.talkativeness ?? 0.5;
     const depthPrompt = finalExt.depth_prompt && typeof finalExt.depth_prompt === 'object' ? finalExt.depth_prompt : {};
 
-    // 4. 以旧卡完整 JSON 为底（保留 create_date / chat 等外键），替换为新卡设定
+    const pickField = (key) => {
+        if (isOldBase || keepOldCoreFields?.has(key)) {
+            return oldData[key] ?? newCard[key] ?? '';
+        }
+        return newCard[key] ?? '';
+    };
+
+    const finalCore = {
+        name: isOldBase ? (oldData.name || newCard.name) : newCard.name,
+        description: pickField('description'),
+        personality: pickField('personality'),
+        scenario: pickField('scenario'),
+        first_mes: finalFirstMes,
+        mes_example: pickField('mes_example'),
+        creator_notes: isOldBase ? (oldData.creator_notes ?? '') : newCard.creator_notes,
+        system_prompt: pickField('system_prompt'),
+        post_history_instructions: pickField('post_history_instructions'),
+        alternate_greetings: finalAltGreetings,
+        tags: isOldBase ? (oldData.tags || newCard.tags || []) : (newCard.tags || []),
+        creator: isOldBase ? (oldData.creator ?? newCard.creator ?? '') : newCard.creator,
+        character_version: isOldBase ? (oldData.character_version ?? newCard.character_version ?? '') : newCard.character_version,
+        extensions: finalExt,
+    };
+
     const jsonData = structuredClone(oldFull);
     delete jsonData.json_data;
     delete jsonData.shallow;
     jsonData.data = {
         ...(oldFull.data && typeof oldFull.data === 'object' ? structuredClone(oldFull.data) : {}),
-        name: newCard.name,
-        description: newCard.description,
-        personality: newCard.personality,
-        scenario: newCard.scenario,
-        first_mes: finalFirstMes,
-        mes_example: newCard.mes_example,
-        creator_notes: newCard.creator_notes,
-        system_prompt: newCard.system_prompt,
-        post_history_instructions: newCard.post_history_instructions,
-        alternate_greetings: finalAltGreetings,
-        tags: newCard.tags,
-        creator: newCard.creator,
-        character_version: newCard.character_version,
-        extensions: finalExt,
+        ...finalCore,
     };
-    // 导出角色卡时酒馆后端会按外置世界书文件动态内嵌 character_book，不再在卡内冗余保留旧卡内置书副本
-    if (!boundWorldName || worldMode !== 'skip') delete jsonData.data.character_book;
+    if (worldMode !== 'skip') delete jsonData.data.character_book;
 
     const buildForm = (withAvatar) => {
         const fd = new FormData();
         fd.append('avatar_url', targetChar.avatar);
-        fd.append('ch_name', newCard.name);
-        fd.append('description', newCard.description);
-        fd.append('personality', newCard.personality);
-        fd.append('scenario', newCard.scenario);
-        fd.append('first_mes', finalFirstMes);
-        fd.append('mes_example', newCard.mes_example);
-        fd.append('creator_notes', newCard.creator_notes);
-        fd.append('system_prompt', newCard.system_prompt);
-        fd.append('post_history_instructions', newCard.post_history_instructions);
-        fd.append('creator', newCard.creator);
-        fd.append('character_version', newCard.character_version);
-        fd.append('tags', (newCard.tags || []).join(','));
+        fd.append('ch_name', finalCore.name);
+        fd.append('description', finalCore.description);
+        fd.append('personality', finalCore.personality);
+        fd.append('scenario', finalCore.scenario);
+        fd.append('first_mes', finalCore.first_mes);
+        fd.append('mes_example', finalCore.mes_example);
+        fd.append('creator_notes', finalCore.creator_notes);
+        fd.append('system_prompt', finalCore.system_prompt);
+        fd.append('post_history_instructions', finalCore.post_history_instructions);
+        fd.append('creator', finalCore.creator);
+        fd.append('character_version', finalCore.character_version);
+        fd.append('tags', (finalCore.tags || []).join(','));
         for (const g of finalAltGreetings) fd.append('alternate_greetings', g);
         fd.append('talkativeness', String(finalExt.talkativeness));
         fd.append('fav', String(finalExt.fav));
@@ -611,15 +696,13 @@ async function executeLosslessCharacterOverwrite({
         fd.append('depth_prompt_role', String(depthPrompt.role ?? 'system'));
         fd.append('extensions', JSON.stringify(finalExt));
         fd.append('json_data', JSON.stringify(jsonData));
-        // 必须回传原 chat 文件名，否则后端会把角色当前聊天指针重置为一个全新会话
         if (oldFull.chat) fd.append('chat', oldFull.chat);
         if (oldFull.create_date) fd.append('create_date', oldFull.create_date);
         if (withAvatar) fd.append('avatar', parsedUpload.file);
         return fd;
     };
 
-    // 5. 一次性写入（勾选替换头像且上传的是 PNG 时同时更换卡面图；100% 不动任何历史聊天 .jsonl！）
-    const wantAvatar = Boolean(replaceAvatarImage && parsedUpload.isPng && parsedUpload.file);
+    const wantAvatar = Boolean(!isOldBase && replaceAvatarImage && parsedUpload.isPng && parsedUpload.file);
     try {
         await apiPost('/api/characters/edit', buildForm(wantAvatar), { isFormData: true });
     } catch (err) {
@@ -649,7 +732,7 @@ async function executeLosslessCharacterOverwrite({
 }
 
 /**
- * 弹出「发现同名/近似名角色卡：快手覆盖与附属资产迁移」交互弹窗
+ * 弹出「发现同名/同系列角色卡：新旧双向选择覆盖（100% 保留聊天记录）」弹窗
  */
 function openCharacterOverwriteModal({ parsedUpload, matchedCharacters }) {
     return new Promise((resolve) => {
@@ -662,17 +745,28 @@ function openCharacterOverwriteModal({ parsedUpload, matchedCharacters }) {
 
         const card = parsedUpload.card;
         let selectedAvatar = matchedCharacters[0].char.avatar; // '__none__' 表示都不覆盖
+        let direction = 'new_base'; // 'new_base' | 'old_base'
 
         const { body, footer, close } = openModal({
-            title: `🎭 发现同名/同系列角色卡：${escapeHtml(card.name)}`,
+            id: 'sts-modal-char-merge',
+            title: `<i class="fa-solid fa-layer-group"></i><span>同源角色卡合并：${escapeHtml(card.name)}</span>`,
             size: 'wide',
             onClose: () => finish({ action: 'import_new' }),
         });
 
         const alertEl = document.createElement('div');
         alertEl.className = 'sts-alert sts-alert-warn';
-        alertEl.innerHTML = '检测到馆内已有同名（或同系列）角色！选择覆盖将<strong>直接更新角色描述与设定，但 100% 保留该角色已有的全部聊天记录</strong>。你也可以选择都不覆盖直接新建。';
+        alertEl.innerHTML = '发现同源角色卡，合并会 <strong>完整保留聊天记录</strong>。';
         body.appendChild(alertEl);
+
+        const targetCard = document.createElement('div');
+        targetCard.className = 'sts-card';
+        targetCard.innerHTML = `<div class="sts-section-title">目标角色</div>`;
+        const targetList = document.createElement('div');
+        targetList.className = 'sts-list';
+
+        const dirTabs = document.createElement('div');
+        dirTabs.className = 'sts-tabs';
 
         const optionsCard = document.createElement('div');
         optionsCard.className = 'sts-card';
@@ -681,28 +775,10 @@ function openCharacterOverwriteModal({ parsedUpload, matchedCharacters }) {
         execBtn.type = 'button';
         execBtn.className = 'sts-btn sts-btn-primary';
 
-        const applyTargetState = () => {
-            const none = selectedAvatar === '__none__';
-            optionsCard.style.opacity = none ? '0.45' : '1';
-            for (const el of optionsCard.querySelectorAll('select, input')) {
-                el.disabled = none || el.dataset.stsLocked === '1';
-            }
-            execBtn.textContent = none ? '➕ 都不覆盖，作为新角色导入' : '✨ 覆盖选中角色（保留全部聊天）';
-        };
-
-        // 1. 选择覆盖哪一个同名角色（支持多个重名角色精确挑选）
-        const targetCard = document.createElement('div');
-        targetCard.className = 'sts-card';
-        targetCard.innerHTML = `<div class="sts-section-title">请选择要覆盖的目标角色（存在多个重名时可任选其一，或选都不覆盖）</div>`;
-
-        const targetList = document.createElement('div');
-        targetList.className = 'sts-list';
-
         const addTargetRow = (value, mainHtml) => {
             const row = document.createElement('label');
             row.className = 'sts-list-item';
             row.style.cursor = 'pointer';
-
             const radio = document.createElement('input');
             radio.type = 'radio';
             radio.name = 'sts-char-overwrite-target';
@@ -710,9 +786,8 @@ function openCharacterOverwriteModal({ parsedUpload, matchedCharacters }) {
             radio.checked = selectedAvatar === value;
             radio.onchange = () => {
                 selectedAvatar = value;
-                applyTargetState();
+                renderOptions();
             };
-
             const main = document.createElement('div');
             main.className = 'sts-list-main';
             main.innerHTML = mainHtml;
@@ -726,78 +801,167 @@ function openCharacterOverwriteModal({ parsedUpload, matchedCharacters }) {
             addTargetRow(c.avatar, `
                 <div class="sts-list-title">
                     <span>${escapeHtml(c.name)}</span>
-                    ${item.exact ? '' : '<span class="sts-badge sts-badge-warn">近似名</span>'}
-                    <span class="sts-badge sts-badge-good">💬 ${item.chatCount} 份聊天存档</span>
-                    ${worldName ? `<span class="sts-badge">📘 ${escapeHtml(worldName)}</span>` : ''}
+                    ${item.exact ? '' : '<span class="sts-badge sts-badge-warn">同系列</span>'}
+                    <span class="sts-badge sts-badge-good">${item.chatCount} 份聊天</span>
+                    ${worldName ? `<span class="sts-badge">${escapeHtml(worldName)}</span>` : ''}
                 </div>
-                <div class="sts-list-sub">文件标识：${escapeHtml(c.avatar)}</div>
+                <div class="sts-list-sub">${escapeHtml(c.avatar)}</div>
             `);
         }
-        // 都不覆盖选项
-        addTargetRow('__none__', `<div class="sts-list-title">➕ 都不覆盖（按酒馆原版新建一张独立角色卡）</div>`);
-
+        addTargetRow('__none__', `<div class="sts-list-title">都不合并（新建独立角色卡）</div>`);
         targetCard.appendChild(targetList);
-        body.appendChild(targetCard);
+        body.append(targetCard, dirTabs, optionsCard);
 
-        // 2. 附属资产迁移与覆盖细项
-        optionsCard.innerHTML = `<div class="sts-section-title">附属资产覆盖与迁移选项（世界书 / 开场白 / 正则 / 卡内脚本）</div>`;
+        for (const [val, label] of [
+            ['new_base', '以新卡为主'],
+            ['old_base', '以旧卡为主'],
+        ]) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = `sts-tab ${direction === val ? 'active' : ''}`;
+            b.textContent = label;
+            b.onclick = () => {
+                direction = val;
+                for (const c of dirTabs.children) c.classList.remove('active');
+                b.classList.add('active');
+                renderOptions();
+            };
+            dirTabs.appendChild(b);
+        }
 
-        const { lbl: imgLbl, cb: imgCb } = createCheckboxRow('同时更新角色卡面头像图片（仅 PNG 卡有效）', parsedUpload.isPng);
-        if (!parsedUpload.isPng) imgCb.dataset.stsLocked = '1';
-        optionsCard.appendChild(imgLbl);
+        let currentCollectDecision = null;
 
-        const makeSelectRow = (label, options) => {
-            const r = document.createElement('div');
-            r.className = 'sts-row';
-            const sp = document.createElement('span');
-            sp.style.minWidth = '155px';
-            sp.style.fontSize = '13px';
-            sp.textContent = label;
-            const sel = document.createElement('select');
-            sel.className = 'sts-select';
-            sel.style.flex = '1';
-            for (const [v, t] of options) {
-                const o = document.createElement('option');
-                o.value = v;
-                o.textContent = t;
-                sel.appendChild(o);
+        function renderOptions() {
+            optionsCard.replaceChildren();
+            const none = selectedAvatar === '__none__';
+            dirTabs.style.display = none ? 'none' : '';
+            optionsCard.style.display = none ? 'none' : '';
+            if (none) {
+                execBtn.textContent = '新建独立角色';
+                currentCollectDecision = () => ({ action: 'import_new' });
+                return;
             }
-            r.append(sp, sel);
-            optionsCard.appendChild(r);
-            return sel;
-        };
 
-        const greetingSel = makeSelectRow('开场白处理：', [
-            ['merge_unique', '使用新卡开场白，并自动保留旧卡独有的自定义开场白'],
-            ['new', '完全替换为新卡开场白'],
-            ['keep_old_main', '保留旧卡主开场白不变'],
-        ]);
+            const target = matchedCharacters.find(m => m.char.avatar === selectedAvatar)?.char;
+            const oldData = target?.data && typeof target.data === 'object' ? target.data : (target || {});
+            const hasEmbeddedBook = Boolean(card.character_book);
 
-        const hasEmbeddedBook = Boolean(card.character_book);
-        const worldSel = makeSelectRow(`内置世界书 (${hasEmbeddedBook ? '新卡自带' : '新卡未附带'})：`, [
-            ['overwrite_merge', '覆盖更新旧绑定世界书并继承原条目开关（不产生重复新书）'],
-            ['save_new', '另存为独立新世界书并改绑'],
-            ['skip', '不导入新卡世界书，维持旧绑定不变'],
-        ]);
-        if (!hasEmbeddedBook) worldSel.dataset.stsLocked = '1';
+            if (direction === 'new_base') {
+                execBtn.textContent = '更新为新卡';
+                const checkGrid = document.createElement('div');
+                checkGrid.className = 'sts-check-grid';
+                optionsCard.appendChild(checkGrid);
 
-        const regexSel = makeSelectRow('卡内局部正则：', [
-            ['replace_inherit_switch', '更新为新卡正则，并继承旧正则开关状态'],
-            ['merge_all', '合并新旧正则（保留你在旧卡自建的局部正则）'],
-            ['keep_old', '保留旧卡局部正则不变'],
-        ]);
+                const { lbl: imgLbl, cb: imgCb } = createCheckItem('更换新头像图', parsedUpload.isPng);
+                if (!parsedUpload.isPng) imgCb.disabled = true;
+                checkGrid.appendChild(imgLbl);
 
-        const helperSel = makeSelectRow('卡内助手脚本/插件：', [
-            ['replace_inherit_switch', '更新为新卡脚本，并继承旧脚本开关状态'],
-            ['merge_all', '合并新旧脚本（保留旧卡自增脚本）'],
-            ['keep_old', '保留旧卡脚本不变'],
-        ]);
+                const keepOldCoreFields = new Set();
+                const diffFields = [
+                    ['description', '保留旧卡人设描述'],
+                    ['personality', '保留旧卡性格与场景'],
+                    ['system_prompt', '保留旧卡系统提示词'],
+                ].filter(([k]) => String(oldData[k] || '').trim() && String(oldData[k] || '').trim() !== String(card[k] || '').trim());
 
-        body.appendChild(optionsCard);
+                for (const [k, label] of diffFields) {
+                    const row = createCheckItem(label, false);
+                    row.cb.onchange = () => {
+                        if (row.cb.checked) {
+                            keepOldCoreFields.add(k);
+                            if (k === 'personality') keepOldCoreFields.add('scenario');
+                        } else {
+                            keepOldCoreFields.delete(k);
+                            if (k === 'personality') keepOldCoreFields.delete('scenario');
+                        }
+                    };
+                    checkGrid.appendChild(row.lbl);
+                }
+
+                const formGrid = document.createElement('div');
+                formGrid.className = 'sts-form-grid';
+                formGrid.style.marginTop = '8px';
+                optionsCard.appendChild(formGrid);
+
+                const makeSelectRow = (label, options) => {
+                    const r = document.createElement('label');
+                    r.className = 'sts-field';
+                    const sp = document.createElement('span');
+                    sp.className = 'sts-field-label';
+                    sp.textContent = label;
+                    const sel = document.createElement('select');
+                    sel.className = 'sts-select';
+                    for (const [v, t] of options) {
+                        const o = document.createElement('option');
+                        o.value = v;
+                        o.textContent = t;
+                        sel.appendChild(o);
+                    }
+                    r.append(sp, sel);
+                    formGrid.appendChild(r);
+                    return sel;
+                };
+
+                const greetingSel = makeSelectRow('开场白', [
+                    ['merge_unique', '用新卡，保留旧独有项'],
+                    ['new', '完全替换为新卡'],
+                    ['keep_old_main', '保留旧主开场白'],
+                ]);
+                const worldSel = makeSelectRow(`世界书（${hasEmbeddedBook ? '卡内自带' : '卡内无'}）`, [
+                    ['overwrite_merge', '覆盖旧书并继承开关'],
+                    ['save_new', '另存新书并改绑'],
+                    ['skip', '不导入世界书'],
+                ]);
+                if (!hasEmbeddedBook) worldSel.disabled = true;
+
+                const regexSel = makeSelectRow('局部正则', [
+                    ['replace_inherit_switch', '用新正则并继承开关'],
+                    ['merge_all', '合并新旧正则'],
+                    ['keep_old', '保留旧卡正则'],
+                ]);
+                const helperSel = makeSelectRow('卡内脚本', [
+                    ['replace_inherit_switch', '用新脚本并继承开关'],
+                    ['merge_all', '合并新旧脚本'],
+                    ['keep_old', '保留旧卡脚本'],
+                ]);
+
+                currentCollectDecision = () => ({
+                    action: 'overwrite',
+                    direction: 'new_base',
+                    targetChar: target,
+                    keepOldCoreFields,
+                    replaceAvatarImage: imgCb.checked,
+                    greetingMode: greetingSel.value,
+                    worldMode: hasEmbeddedBook ? worldSel.value : 'skip',
+                    regexMode: regexSel.value,
+                    helperMode: helperSel.value,
+                });
+            } else {
+                execBtn.textContent = '保留旧卡并加新项';
+                const addGreetRow = createCheckItem('并入新卡新增开场白', true);
+                const addWorldRow = createCheckItem(`并入新卡新增世界书条目${hasEmbeddedBook ? '' : '（无内置书）'}`, hasEmbeddedBook);
+                if (!hasEmbeddedBook) addWorldRow.cb.disabled = true;
+                const addScriptsRow = createCheckItem('并入新卡新增正则与脚本', true);
+                const checkGrid = document.createElement('div');
+                checkGrid.className = 'sts-check-grid';
+                checkGrid.append(addGreetRow.lbl, addWorldRow.lbl, addScriptsRow.lbl);
+                optionsCard.appendChild(checkGrid);
+
+                currentCollectDecision = () => ({
+                    action: 'overwrite',
+                    direction: 'old_base',
+                    targetChar: target,
+                    keepOldCoreFields: new Set(),
+                    replaceAvatarImage: false,
+                    greetingMode: addGreetRow.cb.checked ? 'merge_unique' : 'keep_old_main',
+                    worldMode: (hasEmbeddedBook && addWorldRow.cb.checked) ? 'append_new_entries' : 'skip',
+                    regexMode: addScriptsRow.cb.checked ? 'old_plus_new' : 'keep_old',
+                    helperMode: addScriptsRow.cb.checked ? 'old_plus_new' : 'keep_old',
+                });
+            }
+        }
 
         const actions = document.createElement('div');
         actions.className = 'sts-footer-actions';
-
         const cancelBtn = document.createElement('button');
         cancelBtn.type = 'button';
         cancelBtn.className = 'sts-btn';
@@ -805,27 +969,188 @@ function openCharacterOverwriteModal({ parsedUpload, matchedCharacters }) {
         cancelBtn.onclick = () => { finish({ action: 'cancel' }); close(); };
 
         execBtn.onclick = () => {
-            const target = matchedCharacters.find(m => m.char.avatar === selectedAvatar)?.char;
-            if (!target) {
-                finish({ action: 'import_new' });
-            } else {
-                finish({
-                    action: 'overwrite',
-                    targetChar: target,
-                    replaceAvatarImage: imgCb.checked,
-                    greetingMode: greetingSel.value,
-                    worldMode: worldSel.value,
-                    regexMode: regexSel.value,
-                    helperMode: helperSel.value,
-                });
-            }
+            finish(currentCollectDecision ? currentCollectDecision() : { action: 'import_new' });
             close();
         };
 
-        applyTargetState();
+        renderOptions();
         actions.append(cancelBtn, execBtn);
         footer.appendChild(actions);
     });
+}
+
+/**
+ * 馆内已共存的同名/同系列重复角色卡双向合并弹窗（自动以拥有聊天存档的一方作为保留载体，清理多余空卡）
+ */
+async function openExistingDuplicateCharMergeDialog(dupGroups, onDone) {
+    // 统计每张候选卡的聊天存档数
+    const pairs = [];
+    for (const grp of dupGroups) {
+        const withCounts = await Promise.all(grp.map(async (char) => {
+            let chatCount = 0;
+            try {
+                const chats = await apiPost('/api/characters/chats', { avatar_url: char.avatar, simple: true });
+                if (Array.isArray(chats)) chatCount = chats.length;
+                else if (chats && typeof chats === 'object' && !chats.error) chatCount = Object.keys(chats).length;
+            } catch {}
+            return { char, chatCount };
+        }));
+        // 聊天存档多的一方默认作为旧卡载体（保全部聊天），聊天少/新导入的作为新设定源
+        withCounts.sort((a, b) => b.chatCount - a.chatCount);
+        for (let i = 1; i < withCounts.length; i++) {
+            pairs.push({ carrier: withCounts[0], incoming: withCounts[i] });
+        }
+    }
+    if (!pairs.length) return;
+
+    let pairIdx = 0;
+    let direction = 'new_base';
+    let deleteRedundant = true;
+
+    const { body, footer, close } = openModal({
+        id: 'sts-modal-dup-char-merge',
+        title: '<i class="fa-solid fa-layer-group"></i><span>合并馆内同名角色卡</span>',
+        size: 'wide',
+    });
+
+    const render = () => {
+        body.replaceChildren();
+        footer.replaceChildren();
+        const cur = pairs[pairIdx] || pairs[0];
+
+        const topCard = document.createElement('div');
+        topCard.className = 'sts-card';
+        if (pairs.length > 1) {
+            const sel = document.createElement('select');
+            sel.className = 'sts-select';
+            sel.style.cssText = 'width:100%;margin-bottom:6px;';
+            pairs.forEach((p, idx) => {
+                const o = document.createElement('option');
+                o.value = String(idx);
+                o.textContent = `${p.carrier.char.name} (${p.carrier.chatCount}档) ⇄ ${p.incoming.char.name} (${p.incoming.chatCount}档)`;
+                if (idx === pairIdx) o.selected = true;
+                sel.appendChild(o);
+            });
+            sel.onchange = () => { pairIdx = Number(sel.value) || 0; render(); };
+            topCard.appendChild(sel);
+        }
+        appendInnerInfo(topCard, cur);
+        body.appendChild(topCard);
+
+        const dirTabs = document.createElement('div');
+        dirTabs.className = 'sts-tabs';
+        for (const [val, label] of [
+            ['new_base', '以新卡为主'],
+            ['old_base', '以旧卡为主（仅加新项）'],
+        ]) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = `sts-tab ${direction === val ? 'active' : ''}`;
+            b.textContent = label;
+            b.onclick = () => { direction = val; render(); };
+            dirTabs.appendChild(b);
+        }
+        body.appendChild(dirTabs);
+
+        const optCard = document.createElement('div');
+        optCard.className = 'sts-card';
+        const canSafeDelete = cur.incoming.chatCount === 0;
+        const delRow = createCheckboxRow(
+            canSafeDelete
+                ? `合并后删除空卡（${cur.incoming.char.avatar}）`
+                : `合并后删除另一张卡（含 ${cur.incoming.chatCount} 份聊天）`,
+            canSafeDelete && deleteRedundant,
+        );
+        delRow.cb.onchange = () => { deleteRedundant = delRow.cb.checked; };
+        optCard.appendChild(delRow.lbl);
+        body.appendChild(optCard);
+
+        const actions = document.createElement('div');
+        actions.className = 'sts-footer-actions';
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'sts-btn';
+        cancelBtn.textContent = '取消';
+        cancelBtn.onclick = close;
+
+        const okBtn = document.createElement('button');
+        okBtn.type = 'button';
+        okBtn.className = 'sts-btn sts-btn-primary';
+        okBtn.textContent = '执行合并';
+        okBtn.onclick = safeAsync(async () => {
+            okBtn.disabled = true;
+            try {
+                const fullIncoming = await apiPost('/api/characters/get', { avatar_url: cur.incoming.char.avatar });
+                const incCard = normalizeCharacterCardObject(fullIncoming);
+                const incWorld = getCharWorldName(fullIncoming);
+
+                await executeLosslessCharacterOverwrite({
+                    targetChar: cur.carrier.char,
+                    parsedUpload: { card: incCard, isPng: false, file: null },
+                    direction,
+                    keepOldCoreFields: new Set(),
+                    replaceAvatarImage: false,
+                    greetingMode: 'merge_unique',
+                    worldMode: incWorld ? (direction === 'old_base' ? 'append_new_entries' : 'overwrite_merge') : 'skip',
+                    sourceWorldName: incWorld,
+                    regexMode: direction === 'old_base' ? 'old_plus_new' : 'merge_all',
+                    helperMode: direction === 'old_base' ? 'old_plus_new' : 'merge_all',
+                });
+
+                if (delRow.cb.checked) {
+                    const redundantAvatar = cur.incoming.char.avatar;
+                    const scriptMod = await safeImport(SCRIPT_MODULE);
+                    batchDeletingInProgress = true;
+                    try {
+                        if (typeof scriptMod?.deleteCharacter === 'function') {
+                            await scriptMod.deleteCharacter(redundantAvatar, { deleteChats: true });
+                        } else {
+                            await apiPost('/api/characters/delete', { avatar_url: redundantAvatar, delete_chats: true });
+                            const liveCtx = getSTContext();
+                            if (liveCtx?.tagMap) delete liveCtx.tagMap[redundantAvatar];
+                            await liveCtx?.getCharacters?.();
+                        }
+                    } finally {
+                        batchDeletingInProgress = false;
+                    }
+                    const wiMod = await safeImport(WORLD_INFO_MODULE);
+                    const charLore = Array.isArray(wiMod?.world_info?.charLore) ? wiMod.world_info.charLore : null;
+                    if (charLore) {
+                        const bare = redundantAvatar.replace(/\.png$/i, '');
+                        let loreCleaned = false;
+                        for (let i = charLore.length - 1; i >= 0; i--) {
+                            if (charLore[i]?.name === redundantAvatar || charLore[i]?.name === bare) {
+                                charLore.splice(i, 1);
+                                loreCleaned = true;
+                            }
+                        }
+                        if (loreCleaned) getSTContext()?.saveSettingsDebounced?.();
+                    }
+                }
+                bumpArchiveCacheEpoch();
+                notify('success', `已完成「${cur.carrier.char.name}」合并${delRow.cb.checked ? '并清理重复角色卡' : ''}`);
+                close();
+                await onDone?.();
+            } finally {
+                okBtn.disabled = false;
+            }
+        }, '执行角色合并失败');
+
+        actions.append(cancelBtn, okBtn);
+        footer.appendChild(actions);
+    };
+
+    function appendInnerInfo(cardEl, cur) {
+        const div = document.createElement('div');
+        div.style.fontSize = '13px';
+        div.innerHTML = `
+            <div><strong>保留存档载体</strong>：${escapeHtml(cur.carrier.char.name)}（<code>${escapeHtml(cur.carrier.char.avatar)}</code> · ${cur.carrier.chatCount} 份聊天）</div>
+            <div style="margin-top:3px;"><strong>另一张同源卡</strong>：${escapeHtml(cur.incoming.char.name)}（<code>${escapeHtml(cur.incoming.char.avatar)}</code> · ${cur.incoming.chatCount} 份聊天）</div>
+        `;
+        cardEl.appendChild(div);
+    }
+
+    render();
 }
 
 /**
@@ -853,7 +1178,7 @@ function findMatchingCharacters(cardName) {
 /**
  * 被拦截后的异步导入流程：无重名或解析失败时原样交还给酒馆原生导入
  */
-async function processCharacterImport(input, file) {
+export async function processCharacterImport(input, file) {
     let passThrough = true;
     try {
         let parsedUpload;
@@ -866,15 +1191,29 @@ async function processCharacterImport(input, file) {
         const matches = findMatchingCharacters(parsedUpload.card.name);
         if (!matches.length) return; // 无重名角色，零打扰直接走原生导入
 
-        // 查询匹配到的同名角色各自拥有多少份聊天记录（simple 模式仅列文件名，避免读取全部聊天内容）
+        // 查询匹配到的同名角色各自拥有多少份聊天记录，并补全懒加载卡完整字段以便展示绑定世界书与人设差异选项
         const matchedCharacters = await Promise.all(matches.map(async ({ char, exact }) => {
             let chatCount = 0;
-            try {
-                const chats = await apiPost('/api/characters/chats', { avatar_url: char.avatar, simple: true });
-                if (Array.isArray(chats)) chatCount = chats.length;
-                else if (chats && typeof chats === 'object' && !chats.error) chatCount = Object.keys(chats).length;
-            } catch {}
-            return { char, exact, chatCount };
+            let resolvedChar = char;
+            await Promise.all([
+                (async () => {
+                    try {
+                        const chats = await apiPost('/api/characters/chats', { avatar_url: char.avatar, simple: true });
+                        if (Array.isArray(chats)) chatCount = chats.length;
+                        else if (chats && typeof chats === 'object' && !chats.error) chatCount = Object.keys(chats).length;
+                    } catch {}
+                })(),
+                (async () => {
+                    if (char.shallow !== true) return;
+                    try {
+                        const full = await apiPost('/api/characters/get', { avatar_url: char.avatar });
+                        if (full && typeof full === 'object' && (!full.avatar || full.avatar === char.avatar)) {
+                            resolvedChar = full;
+                        }
+                    } catch {}
+                })(),
+            ]);
+            return { char: resolvedChar, exact, chatCount };
         }));
 
         const decision = await openCharacterOverwriteModal({ parsedUpload, matchedCharacters });
@@ -891,13 +1230,15 @@ async function processCharacterImport(input, file) {
             await executeLosslessCharacterOverwrite({
                 targetChar: decision.targetChar,
                 parsedUpload,
+                direction: decision.direction || 'new_base',
+                keepOldCoreFields: decision.keepOldCoreFields,
                 replaceAvatarImage: decision.replaceAvatarImage,
                 greetingMode: decision.greetingMode,
                 worldMode: decision.worldMode,
                 regexMode: decision.regexMode,
                 helperMode: decision.helperMode,
             });
-            notify('success', `已无损更新角色「${parsedUpload.card.name}」，原有聊天记录已完整保留！`);
+            notify('success', `已更新角色「${parsedUpload.card.name}」，聊天记录已保留`);
         } finally {
             input.value = ''; // 无论成败都清空，确保再次选择同一文件仍能触发 change
         }
@@ -907,66 +1248,55 @@ async function processCharacterImport(input, file) {
 }
 
 /**
- * 初始化角色卡导入快手拦截器 & 原生删除角色连带世界书监听
+ * 响应酒馆原生 CHARACTER_DELETED 事件，按需提示清理绑定世界书（同时覆盖主世界书与 charLore 附加世界书）
  */
-export function initCharacterManagerHooks() {
-    if (typeof document === 'undefined' || hooksInitialized) return;
-    hooksInitialized = true;
+export async function handleNativeCharacterDeleted(charObj) {
+    if (batchDeletingInProgress || !getSettings().promptWorldOnCharDelete) return;
+    const avatar = charObj?.avatar || '';
+    const candidateNames = new Set();
+    const mainWorld = getCharWorldName(charObj);
+    if (mainWorld && mainWorld !== 'Default') candidateNames.add(mainWorld);
 
-    // 1. 拦截角色卡文件导入 (#character_import_file)
-    bindFileInputInterceptor({
-        inputIds: ['character_import_file'],
-        extRegex: /\.(png|json)$/i,
-        isEnabled: () => Boolean(getSettings().interceptCharImport),
-        onFile: processCharacterImport,
-        errorLabel: '角色卡导入覆盖处理异常',
-        events: ['change'],
-    });
-
-    // 2. 在点击原生删除角色按钮前预抓取当前角色完整数据（防 shallow 懒加载丢失绑定世界书名）
-    document.addEventListener('click', (e) => {
-        const btn = e.target?.closest?.('#delete_button, #character_del_button');
-        if (!btn) return;
-        const ctx = getSTContext();
-        const curChar = ctx?.characters?.[ctx?.characterId];
-        if (curChar?.avatar) {
-            apiPost('/api/characters/get', { avatar_url: curChar.avatar })
-                .then((full) => {
-                    if (!full?.avatar) return;
-                    // 原生删除一次只删一张，仅保留最新一份，防止反复点删除又取消导致缓存无限增长
-                    preDeleteCharacterCache.clear();
-                    preDeleteCharacterCache.set(full.avatar, full);
-                })
-                .catch(() => {});
-        }
-    }, true);
-
-    // 3. 监听酒馆原生 CHARACTER_DELETED 事件，弹出绑定世界书清理询问
-    const ctx = getSTContext();
-    const evType = ctx?.event_types?.CHARACTER_DELETED || ctx?.eventTypes?.CHARACTER_DELETED;
-    if (ctx?.eventSource && evType) {
-        ctx.eventSource.on(evType, safeAsync(async (eventData) => {
-            if (batchDeletingInProgress) return; // 批量删除由面板末尾统一汇总询问一次
-            let charObj = eventData?.character || eventData;
-            const avatar = charObj?.avatar;
-            if (avatar && preDeleteCharacterCache.has(avatar)) {
-                charObj = preDeleteCharacterCache.get(avatar);
+    const wiMod = await safeImport(WORLD_INFO_MODULE);
+    const charLore = Array.isArray(wiMod?.world_info?.charLore) ? wiMod.world_info.charLore : null;
+    if (avatar && charLore) {
+        const bare = String(avatar).replace(/\.png$/i, '');
+        let loreCleaned = false;
+        for (let i = charLore.length - 1; i >= 0; i--) {
+            const entry = charLore[i];
+            if (entry?.name === avatar || entry?.name === bare) {
+                for (const eb of (Array.isArray(entry.extraBooks) ? entry.extraBooks : [])) {
+                    if (eb && eb !== 'Default') candidateNames.add(String(eb));
+                }
+                charLore.splice(i, 1);
+                loreCleaned = true;
             }
-            preDeleteCharacterCache.clear();
-            if (!getSettings().promptWorldOnCharDelete) return;
+        }
+        if (loreCleaned) {
+            try { getSTContext()?.saveSettingsDebounced?.(); } catch {}
+        }
+    }
 
-            const worldName = getCharWorldName(charObj);
-            if (!worldName || worldName === 'Default') return;
+    if (!candidateNames.size) return;
 
-            const bindingIndex = await buildWorldbookBindingIndex({ preloadShallow: true });
-            const info = bindingIndex.get(worldName) || bindingIndex.get(String(worldName).replace(/\.json$/i, ''));
-            if (!info) return; // 该世界书不存在或已被删除
+    const bindingIndex = await buildWorldbookBindingIndex({ preloadShallow: true });
+    const deletingSet = new Set(avatar ? [avatar] : []);
+    const ownerLabel = charObj?.name || avatar || '已删角色';
+    const candidateBooks = [];
+    const seenCanonical = new Set();
 
-            await promptDeleteLinkedWorldbooks([{
-                name: info.name,
-                ...describeBookSharing(info, new Set(avatar ? [avatar] : [])),
-                ownerNames: [charObj?.name || avatar || '已删角色'],
-            }], `角色「${charObj?.name || ''}」已删除，是否清理其绑定世界书？`);
-        }, '删卡检查绑定世界书异常'));
+    for (const rawName of candidateNames) {
+        const info = bindingIndex.get(rawName) || bindingIndex.get(String(rawName).replace(/\.json$/i, ''));
+        if (!info || info.name === 'Default' || seenCanonical.has(info.name)) continue;
+        seenCanonical.add(info.name);
+        candidateBooks.push({
+            name: info.name,
+            ...describeBookSharing(info, deletingSet),
+            ownerNames: [ownerLabel],
+        });
+    }
+
+    if (candidateBooks.length > 0) {
+        await promptDeleteLinkedWorldbooks(candidateBooks, `角色「${charObj?.name || ''}」已删除，是否清理其绑定世界书？`);
     }
 }
