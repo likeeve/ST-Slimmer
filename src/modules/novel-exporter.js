@@ -10,6 +10,7 @@
 import {
     downloadTextFile,
     escapeHtml,
+    escapeRegExp,
     getActiveChatTarget,
     getSTContext,
     notify,
@@ -26,53 +27,61 @@ import {
     BUILTIN_STORY_TAGS,
     RANGE_TRIM_HELP_HTML,
     fetchSavedChatData,
+    hasVisibleStoryText,
     renderDualBoxRangeRulesList,
     trimSingleMessageText,
 } from './chat-slimmer.js';
 
 const FALLBACK_BUILTIN_TAG_RE = new RegExp(
-    `<(${[...BUILTIN_STORY_TAGS.keys()].sort((a, b) => b.length - a.length).map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?=[\\s>])(?![^>]*\\/>)[^>]*>[\\s\\S]*?<\\/\\1>`,
+    `<(${[...BUILTIN_STORY_TAGS.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp).join('|')})(?=[\\s>])(?![^>]*\\/>)[^>]*>[\\s\\S]*?<\\/\\1>`,
     'gi',
 );
 
 function applyFallbackTrimRules(text, ruleOpts) {
-    let out = text;
-    const tagRules = Array.isArray(ruleOpts?.tagRules) ? ruleOpts.tagRules : [];
-    const overriddenBuiltIns = new Map(); // lowerTag -> mode
+    const candidate = withProtectedCodeFences(text, (work) => {
+        let out = work;
+        const tagRules = Array.isArray(ruleOpts?.tagRules) ? ruleOpts.tagRules : [];
+        const overriddenBuiltIns = new Map(); // lowerTag -> mode
 
-    for (const r of tagRules) {
-        if (!r || r.enabled === false) continue;
-        const s = String(r.start || '').trim();
-        const e = String(r.end || '').trim();
-        const mStart = /^<([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)>$/u.exec(s);
-        const mEnd = /^<\/([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)>$/u.exec(e);
-        if (mStart && mEnd && mStart[1].toLowerCase() === mEnd[1].toLowerCase()) {
-            const lower = mStart[1].toLowerCase();
-            const mode = r.mode || 'remove';
-            if (BUILTIN_STORY_TAGS.has(lower)) overriddenBuiltIns.set(lower, mode);
-            const esc = lower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            if (mode === 'remove') {
-                out = out.replace(new RegExp(`<(${esc})(?=[\\s>])(?![^>]*\\/>)[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi'), '');
-            } else if (mode === 'unwrap') {
-                out = out.replace(new RegExp(`<(${esc})(?=[\\s>])(?![^>]*\\/>)[^>]*>([\\s\\S]*?)<\\/\\1>`, 'gi'), (_, _tag, inner) => inner);
+        for (const r of tagRules) {
+            if (!r || r.enabled === false) continue;
+            const s = String(r.start || '').trim();
+            const e = String(r.end || '').trim();
+            const mStart = /^<([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)>$/u.exec(s);
+            const mEnd = /^<\/([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)>$/u.exec(e);
+            if (mStart && mEnd && mStart[1].toLowerCase() === mEnd[1].toLowerCase()) {
+                const lower = mStart[1].toLowerCase();
+                const mode = r.mode || 'remove';
+                if (BUILTIN_STORY_TAGS.has(lower)) overriddenBuiltIns.set(lower, mode);
+                const esc = escapeRegExp(lower);
+                if (mode === 'remove') {
+                    out = out.replace(new RegExp(`<(${esc})(?=[\\s>])(?![^>]*\\/>)[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi'), '');
+                } else if (mode === 'unwrap') {
+                    out = out.replace(new RegExp(`<(${esc})(?=[\\s>])(?![^>]*\\/>)[^>]*>([\\s\\S]*?)<\\/\\1>`, 'gi'), (_, _tag, inner) => inner);
+                }
             }
         }
-    }
 
-    if (ruleOpts?.useBuiltInTags !== false) {
-        const removable = [...BUILTIN_STORY_TAGS.keys()]
-            .filter(t => (overriddenBuiltIns.get(t) || 'remove') === 'remove')
-            .sort((a, b) => b.length - a.length)
-            .map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-        if (removable.length === BUILTIN_STORY_TAGS.size) {
-            FALLBACK_BUILTIN_TAG_RE.lastIndex = 0;
-            out = out.replace(FALLBACK_BUILTIN_TAG_RE, '');
-        } else if (removable.length > 0) {
-            const dynRe = new RegExp(`<(${removable.join('|')})(?=[\\s>])(?![^>]*\\/>)[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi');
-            out = out.replace(dynRe, '');
+        if (ruleOpts?.useBuiltInTags !== false) {
+            const removable = [...BUILTIN_STORY_TAGS.keys()]
+                .filter(t => (overriddenBuiltIns.get(t) || 'remove') === 'remove')
+                .sort((a, b) => b.length - a.length)
+                .map(escapeRegExp);
+            if (removable.length === BUILTIN_STORY_TAGS.size) {
+                FALLBACK_BUILTIN_TAG_RE.lastIndex = 0;
+                out = out.replace(FALLBACK_BUILTIN_TAG_RE, '');
+            } else if (removable.length > 0) {
+                const dynRe = new RegExp(`<(${removable.join('|')})(?=[\\s>])(?![^>]*\\/>)[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi');
+                out = out.replace(dynRe, '');
+            }
         }
+        return out;
+    });
+
+    if (candidate !== text && !hasVisibleStoryText(candidate) && hasVisibleStoryText(text)) {
+        return text;
     }
-    return out;
+    return candidate;
 }
 
 export const TXT_UNWRAP_HELP_HTML = `
@@ -126,9 +135,10 @@ export function stripMarkupForNovel(text, { stripCodeFences = true, stripHtmlTag
     }
 
     if (stripCodeFences) {
-        // 1. 多行标准围栏代码块
-        out = out.replace(/^[ \t]{0,3}(?:`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*$/gm, '');
-        // 2. 单行三反引号包裹状态框（如 ```状态```）
+        // 1. 多行标准围栏代码块（严格反向引用同种围栏符，避免代码块内部的 ~~~ 分割线将外层 ``` 提前闭合而误吞后续正文）
+        out = out.replace(/^[ \t]{0,3}(`{3,})[^`\r\n]*\r?\n[\s\S]*?^[ \t]{0,3}\1[ \t]*$/gm, '');
+        out = out.replace(/^[ \t]{0,3}(~{3,})[^\r\n]*\r?\n[\s\S]*?^[ \t]{0,3}\1[ \t]*$/gm, '');
+        // 2. 单行或非行首三反引号/三波浪线包裹状态框（如 ```状态```）
         out = out.replace(/(`{3,}|~{3,})[\s\S]*?\1/g, '');
     }
 
@@ -145,8 +155,7 @@ export function stripMarkupForNovel(text, { stripCodeFences = true, stripHtmlTag
     return out;
 }
 
-const BOUNDARY_PUNCT_SET = new Set([...'`*~_-=|#+^!@$%&?:;.,/\\<>']);
-const escapeRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const BOUNDARY_PUNCT_SET = new Set([...'`*~_-=|#+^!@$%&?:;.,/\\<>[]']);
 
 /**
  * 为符号/标签生成严格同长度边界正则片段：
@@ -155,11 +164,11 @@ const escapeRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export function buildExactTokenPattern(rawToken) {
     const tok = String(rawToken || '');
     if (!tok) return '';
-    const esc = escapeRe(tok);
+    const esc = escapeRegExp(tok);
     const first = tok[0];
     const last = tok[tok.length - 1];
-    const pre = BOUNDARY_PUNCT_SET.has(first) ? `(?<!${escapeRe(first)})` : '';
-    const post = BOUNDARY_PUNCT_SET.has(last) ? `(?!${escapeRe(last)})` : '';
+    const pre = BOUNDARY_PUNCT_SET.has(first) ? `(?<!${escapeRegExp(first)})` : '';
+    const post = BOUNDARY_PUNCT_SET.has(last) ? `(?!${escapeRegExp(last)})` : '';
     return `${pre}${esc}${post}`;
 }
 
@@ -328,17 +337,20 @@ export function convertMessagesToNovelTxtWithReport(messages, exportConfig = DEF
     );
 
     const blocks = [];
+    const previewBlocks = [];
     const emptyBlockedFloors = [];
     const emptyBlockedByRule = new Map();
     let exportedCount = 0;
+    const maxExported = Number(meta.maxExportedFloors) > 0 ? Number(meta.maxExportedFloors) : 0;
+    const previewCap = Number(meta.previewFloorCap) > 0 ? Number(meta.previewFloorCap) : 0;
 
     if (meta.bookTitle) {
         blocks.push(meta.bookTitle);
-        blocks.push('');
     }
 
     const total = Array.isArray(messages) ? messages.length : 0;
     for (let i = 0; i < total; i++) {
+        if (maxExported > 0 && exportedCount >= maxExported) break;
         if (i === 0 && cfg.skipFirstFloor) continue;
         const msg = messages[i];
         if (!msg || typeof msg !== 'object') continue;
@@ -398,28 +410,38 @@ export function convertMessagesToNovelTxtWithReport(messages, exportConfig = DEF
         if (!text.trim()) continue;
 
         // 6. 自动章节标题插入
+        let chapTitle = '';
         if (cfg.chapterEveryN > 0 && exportedCount % cfg.chapterEveryN === 0) {
             const chapNum = Math.floor(exportedCount / cfg.chapterEveryN) + 1;
-            blocks.push(`第 ${chapNum} 章`);
+            chapTitle = `第 ${chapNum} 章`;
+            blocks.push(chapTitle);
         }
 
         exportedCount++;
 
         // 7. 说话人前缀格式
         const speakerName = msg.name || (isUser ? (meta.userName || '你') : (meta.charName || '角色'));
+        let formattedBlock = text;
         if (cfg.speakerMode === 'name') {
-            blocks.push(`${speakerName}：\n${text}`);
+            formattedBlock = `${speakerName}：\n${text}`;
         } else if (cfg.speakerMode === 'bracket') {
-            blocks.push(`【${speakerName}】\n${text}`);
-        } else {
-            blocks.push(text);
+            formattedBlock = `【${speakerName}】\n${text}`;
+        }
+        blocks.push(formattedBlock);
+        if (previewCap > 0 && exportedCount <= previewCap) {
+            if (chapTitle) previewBlocks.push(chapTitle);
+            previewBlocks.push(formattedBlock);
         }
     }
 
-    const gap = '\n'.repeat(Math.max(1, (Number(cfg.floorGapLines) || 1) + 1));
-    const finalTxt = blocks.join(gap).replace(/^\n+/, '').trimEnd() + '\n';
+    const rawGap = Number(cfg.floorGapLines);
+    const gapLines = Number.isFinite(rawGap) ? Math.max(0, rawGap) : 1;
+    const gap = '\n'.repeat(gapLines + 1);
+    const finalTxt = blocks.length ? (blocks.join(gap).replace(/^\n+/, '').trimEnd() + '\n') : '';
+    const previewTxt = previewBlocks.length ? (previewBlocks.join(gap).replace(/^\n+/, '').trimEnd() + '\n') : '';
     return {
         text: finalTxt,
+        previewText: previewCap > 0 ? previewTxt : finalTxt,
         emptyBlockedFloors,
         emptyBlockedByRule,
     };
@@ -435,7 +457,7 @@ export function convertMessagesToNovelTxt(messages, exportConfig = DEFAULT_TXT_E
 /**
  * 原地渲染纯净小说 TXT 导出设置与实时预览视图
  */
-export async function renderNovelExportView(body, footer, { externalTarget = null, onBack = null, onClose = null } = {}) {
+export async function renderNovelExportView(body, footer, { externalTarget = null, onBack = null } = {}) {
     body.innerHTML = `<div class="sts-view-stage sts-empty">正在读取会话正文…</div>`;
     footer.replaceChildren();
 
@@ -489,19 +511,11 @@ export async function renderNovelExportView(body, footer, { externalTarget = nul
     const stage = document.createElement('div');
     stage.className = 'sts-view-stage';
 
-    if (typeof onBack === 'function') {
-        const backBar = document.createElement('div');
-        backBar.className = 'sts-toolbar';
-        const backBtn = document.createElement('button');
-        backBtn.type = 'button';
-        backBtn.className = 'sts-btn sts-btn-sm';
-        backBtn.textContent = '‹ 返回存档排行';
-        backBtn.onclick = onBack;
-        const targetInfo = document.createElement('span');
-        targetInfo.style.cssText = 'font-size:13px;font-weight:600;';
-        targetInfo.textContent = `导出目标：${charName} · ${chatId} (${messages.length} 楼)`;
-        backBar.append(backBtn, targetInfo);
-        stage.appendChild(backBar);
+    if (externalTarget) {
+        const targetBanner = document.createElement('div');
+        targetBanner.className = 'sts-wizard-summary';
+        targetBanner.innerHTML = `<i class="fa-solid fa-book-open"></i><span>导出目标：${escapeHtml(charName)} · ${escapeHtml(chatId)} (${messages.length} 楼)</span>`;
+        stage.appendChild(targetBanner);
     }
 
     let textDebounceTimer = null;
@@ -633,7 +647,7 @@ export async function renderNovelExportView(body, footer, { externalTarget = nul
     const rangeListCtrl = renderDualBoxRangeRulesList(rangeListEl, {
         rules: cfg.rangeRules,
         allowModeSelect: false,
-        emptyHintText: '暂无裁剪区间，点 ? 查看用法。',
+        emptyHintText: '',
         onTextDebounced: saveCfgDebounced,
         onImmediateChange: saveCfg,
     });
@@ -666,14 +680,7 @@ export async function renderNovelExportView(body, footer, { externalTarget = nul
     const unwrapListEl = document.createElement('div');
     function renderUnwrapList() {
         unwrapListEl.replaceChildren();
-        if (!cfg.unwrapRules.length) {
-            const hint = document.createElement('div');
-            hint.className = 'sts-hint';
-            hint.style.marginTop = '4px';
-            hint.textContent = '暂无去标签项，点 ? 查看用法。';
-            unwrapListEl.appendChild(hint);
-            return;
-        }
+        if (!cfg.unwrapRules.length) return;
         cfg.unwrapRules.forEach((rule, idx) => {
             const row = document.createElement('div');
             row.className = 'sts-row';
@@ -776,9 +783,19 @@ export async function renderNovelExportView(body, footer, { externalTarget = nul
     body.appendChild(stage);
 
     function refreshPreview() {
-        // 对前 300 楼做轻量防空检测，立即标红提示有风险的区间规则，同时展示前 10 楼实时排版文本
-        const checkSlice = messages.slice(0, Math.min(300, messages.length));
-        const checkReport = convertMessagesToNovelTxtWithReport(checkSlice, cfg, trimCfg, { charName, userName });
+        const hasActiveRangeRules = Array.isArray(cfg.rangeRules) && cfg.rangeRules.some(
+            r => r && r.enabled !== false && (String(r.start || '').trim() || String(r.end || '').trim()),
+        );
+        // 仅当启用了自定义区间裁剪规则时扫描前 300 楼检测防空拦截（同趟收集前 10 个有效导出块），平时仅按需格式化前 10 个有效楼层！
+        const checkSlice = hasActiveRangeRules
+            ? messages.slice(0, Math.min(300, messages.length))
+            : messages;
+        const checkReport = convertMessagesToNovelTxtWithReport(checkSlice, cfg, trimCfg, {
+            charName,
+            userName,
+            maxExportedFloors: hasActiveRangeRules ? 0 : 10,
+            previewFloorCap: 10,
+        });
         rangeListCtrl.setEmptyBlockedRules(checkReport.emptyBlockedByRule);
 
         if (checkReport.emptyBlockedFloors.length > 0) {
@@ -790,11 +807,8 @@ export async function renderNovelExportView(body, footer, { externalTarget = nul
             emptyGuardAlert.textContent = '';
         }
 
-        const sampleSlice = messages.slice(0, Math.min(10, messages.length));
-        const sampleTxt = checkSlice.length <= 10
-            ? checkReport.text
-            : convertMessagesToNovelTxt(sampleSlice, cfg, trimCfg, { charName, userName });
-        previewPre.textContent = sampleTxt.trim() ? sampleTxt.trimEnd() : '（前 10 楼无可显示文本）';
+        const sampleTxt = checkReport.previewText || '';
+        previewPre.textContent = sampleTxt.trim() ? sampleTxt.trimEnd() : '（无可显示文本）';
     }
 
     const statusEl = document.createElement('span');
@@ -804,36 +818,45 @@ export async function renderNovelExportView(body, footer, { externalTarget = nul
     const actions = document.createElement('div');
     actions.className = 'sts-footer-actions';
 
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'sts-btn';
-    closeBtn.textContent = onBack ? '返回' : '关闭';
-    closeBtn.onclick = () => (onBack ? onBack() : onClose?.());
+    if (typeof onBack === 'function') {
+        const backBtn = document.createElement('button');
+        backBtn.type = 'button';
+        backBtn.className = 'sts-btn';
+        backBtn.textContent = '← 返回';
+        backBtn.onclick = () => onBack();
+        actions.appendChild(backBtn);
+    }
 
     const exportBtn = document.createElement('button');
     exportBtn.type = 'button';
     exportBtn.className = 'sts-btn sts-btn-primary';
     exportBtn.innerHTML = '<i class="fa-solid fa-file-arrow-down"></i><span>导出 TXT</span>';
     exportBtn.onclick = () => {
-        if (textDebounceTimer) {
-            clearTimeout(textDebounceTimer);
-            persistOnly();
-        }
-        const fullRes = convertMessagesToNovelTxtWithReport(messages, cfg, trimCfg, {
-            bookTitle: `《${charName}》`,
-            charName,
-            userName,
-        });
-        const safeName = sanitizeFileName(`${charName}-${chatId}`.slice(0, 90), 'chat');
-        downloadTextFile(fullRes.text, `${safeName}-纯净小说版.txt`);
-        if (fullRes.emptyBlockedFloors.length > 0) {
-            notify('warning', `已导出 TXT（${fullRes.emptyBlockedFloors.length} 楼裁剪后为空，已保留原文）`);
-        } else {
-            notify('success', `已导出 TXT（共 ${fullRes.text.length} 字）`);
+        try {
+            if (textDebounceTimer) {
+                clearTimeout(textDebounceTimer);
+                textDebounceTimer = null;
+                persistOnly();
+            }
+            const fullRes = convertMessagesToNovelTxtWithReport(messages, cfg, trimCfg, {
+                bookTitle: `《${charName}》`,
+                charName,
+                userName,
+            });
+            const safeName = sanitizeFileName(`${charName}-${chatId}`.slice(0, 90), 'chat');
+            downloadTextFile(fullRes.text, `${safeName}-纯净小说版.txt`);
+            if (fullRes.emptyBlockedFloors.length > 0) {
+                notify('warning', `已导出 TXT（${fullRes.emptyBlockedFloors.length} 楼裁剪后为空，已保留原文）`);
+            } else {
+                notify('success', `已导出 TXT（共 ${fullRes.text.length} 字）`);
+            }
+        } catch (err) {
+            console.error('[ST-Slimmer] 导出小说 TXT 失败:', err);
+            notify('error', `导出 TXT 失败：${err?.message || err}`);
         }
     };
 
-    actions.append(closeBtn, exportBtn);
+    actions.appendChild(exportBtn);
     footer.append(statusEl, actions);
 
     refreshPreview();
@@ -847,12 +870,20 @@ export async function renderNovelExportView(body, footer, { externalTarget = nul
 }
 
 export async function openNovelExportModal(externalTarget = null) {
+    let closed = false;
     let cleanup = null;
     const { body, footer, close } = openModal({
         id: 'sts-modal-novel-txt',
         title: '<i class="fa-solid fa-book-open"></i><span>导出小说 TXT</span>',
         size: 'wide',
-        onClose: () => { try { cleanup?.(); } catch {} },
+        onClose: () => {
+            closed = true;
+            try { cleanup?.(); } catch {}
+        },
     });
-    cleanup = await renderNovelExportView(body, footer, { externalTarget, onClose: close });
+    cleanup = await renderNovelExportView(body, footer, { externalTarget });
+    if (closed) {
+        try { cleanup?.(); } catch {}
+    }
+    return { close };
 }

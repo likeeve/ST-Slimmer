@@ -30,7 +30,7 @@ import {
 // - 扩展页总控按钮 & 未进聊天时的快捷按钮 → 打开完整总控台 (openSlimmerDashboard，带全模块平滑切换)
 // - 其他跟手图标与聊天内快捷按钮 → 只弹出对应单一功能的纯粹精简小窗！
 const actionHandlers = {
-    openDashboard: async (tab = 'chats') => {
+    openDashboard: async (tab = 'overview') => {
         const { openSlimmerDashboard } = await import('./src/modules/dashboard.js');
         return openSlimmerDashboard(tab);
     },
@@ -238,7 +238,7 @@ function mountExtensionSettingsDrawer() {
 
     hostContainer.appendChild(wrapper);
 
-    wrapper.querySelector('#sts-open-dashboard-btn').onclick = safeAsync(() => actionHandlers.openDashboard('chats'), '打开瘦身总控台异常');
+    wrapper.querySelector('#sts-open-dashboard-btn').onclick = safeAsync(() => actionHandlers.openDashboard(), '打开瘦身总控台异常');
     wrapper.querySelector('#sts-open-doctor-btn').onclick = safeAsync(() => actionHandlers.openPluginDoctor(), '打开插件体检异常');
 
     const updateBtn = wrapper.querySelector('#sts-check-update-btn');

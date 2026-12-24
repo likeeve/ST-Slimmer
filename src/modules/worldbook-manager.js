@@ -8,23 +8,38 @@
 
 import {
     apiPost,
+    byteLength,
     escapeHtml,
+    fnv1aHash,
+    getArchiveCacheEpoch,
     getSTContext,
-    nextFrame,
     notify,
     resumeNativeFileInput,
     safeAsync,
     safeImport,
+    sanitizeFileName,
 } from '../core/context.js';
 import { getSettings } from '../core/settings.js';
 import {
+    GENERIC_ASSET_SKELETONS,
+    evaluatePreparedWorldbookSimilarity,
     evaluateWorldbookSimilarity,
+    extractAssetSeriesKey,
+    extractSeriesDisplayName,
     getWorldbookEntriesList,
     getWorldbookEntrySignature,
     isSameResourceName,
-    normalizeSkeletonName,
+    prepareWorldbookFingerprint,
 } from '../core/similarity.js';
-import { createCheckItem, openModal, renderMultiDeleteView } from '../core/ui-modal.js';
+import {
+    createCheckItem,
+    createFrameYielder,
+    openModal,
+    renderManualScanStandby,
+    renderMergeGroupSelector,
+    renderMultiDeleteView,
+    runBoundedPool,
+} from '../core/ui-modal.js';
 
 const WORLD_INFO_MODULE = '../../../../../world-info.js';
 const POWER_USER_MODULE = '../../../../../power-user.js';
@@ -48,8 +63,42 @@ async function refreshWorldInfoList(wiMod) {
 }
 
 let unshallowInFlight = null;
+const unshallowAvatarPromises = new Map();
+let cachedWorldScan = null;
+let cachedWorldScanEpoch = -1;
+let cachedWorldBindingSig = '';
 
-async function loadShallowCharacters({ batchSize = 25, onProgress } = {}) {
+export function readDomWorldNames() {
+    if (typeof document === 'undefined') return [];
+    const names = [];
+    document.querySelectorAll('#world_editor_select option, #world_info option').forEach((opt) => {
+        if (!opt.value) return;
+        const val = opt.textContent?.trim();
+        if (val && val !== 'None' && val !== '— None —' && !names.includes(val)) names.push(val);
+    });
+    return names;
+}
+
+function computeLiveWorldBindingSig() {
+    const ctx = getSTContext();
+    const domNames = readDomWorldNames().join('\0');
+    const chatW = String(ctx?.chatMetadata?.world_info || '');
+    const pLore = String(ctx?.powerUserSettings?.persona_description_lorebook || '');
+    const curCharW = String(ctx?.characters?.[ctx?.characterId]?.data?.extensions?.world || '');
+    return `${domNames}@@${chatW}@@${pLore}@@${curCharW}`;
+}
+
+async function fetchCharacterFullOnce(avatar) {
+    if (unshallowAvatarPromises.has(avatar)) {
+        return unshallowAvatarPromises.get(avatar);
+    }
+    const p = apiPost('/api/characters/get', { avatar_url: avatar }, { timeoutMs: 18000 })
+        .finally(() => { unshallowAvatarPromises.delete(avatar); });
+    unshallowAvatarPromises.set(avatar, p);
+    return p;
+}
+
+async function loadShallowCharacters({ concurrency = 6, onProgress, shouldAbort } = {}) {
     const ctx = getSTContext();
     const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
     const shallowIndices = [];
@@ -58,41 +107,43 @@ async function loadShallowCharacters({ batchSize = 25, onProgress } = {}) {
             shallowIndices.push(i);
         }
     }
-    if (!shallowIndices.length) return characters;
-
-    const step = Math.max(1, Math.floor(Number(batchSize)) || 25);
-    let loaded = 0;
-    for (let i = 0; i < shallowIndices.length; i += step) {
-        const chunk = shallowIndices.slice(i, i + step);
-        await Promise.all(chunk.map(async (cIdx) => {
-            const avatar = characters[cIdx]?.avatar;
-            if (!avatar) return;
-            try {
-                const full = await apiPost('/api/characters/get', { avatar_url: avatar }, { timeoutMs: 20000 });
-                // 异步期间酒馆可能已重排/刷新角色列表：仅当该位置仍是同一张懒加载卡时才回填，防止错位覆盖
-                const cur = characters[cIdx];
-                if (full && typeof full === 'object'
-                    && cur?.avatar === avatar && cur.shallow === true
-                    && (!full.avatar || full.avatar === avatar)) {
-                    characters[cIdx] = full;
-                }
-            } catch {
-                // 静默容错单个异常角色
-            } finally {
-                loaded++;
-            }
-        }));
-        onProgress?.(loaded, shallowIndices.length);
-        await nextFrame();
+    if (!shallowIndices.length) {
+        onProgress?.(0, 0);
+        return characters;
     }
+
+    await runBoundedPool(shallowIndices, async (cIdx) => {
+        if (shouldAbort?.()) return;
+        const avatar = characters[cIdx]?.avatar;
+        if (!avatar) return;
+        if (characters[cIdx]?.shallow !== true) return;
+        try {
+            const full = await fetchCharacterFullOnce(avatar);
+            const cur = characters[cIdx];
+            if (full && typeof full === 'object'
+                && cur?.avatar === avatar && cur.shallow === true
+                && (!full.avatar || full.avatar === avatar)) {
+                characters[cIdx] = full;
+            }
+        } catch {
+            // 静默容错单个异常角色
+        }
+    }, {
+        concurrency: Math.max(1, Math.min(8, Number(concurrency) || 6)),
+        shouldAbort,
+        onProgress,
+    });
+
     return characters;
 }
 
 /**
  * 自动补全所有懒加载角色 (shallow === true) 的完整元数据，确保 extensions.world 不丢失
- * 并发调用时复用同一次补全任务，避免重复请求
  */
 export async function ensureAllCharactersLoaded(options = {}) {
+    if (options?.onProgress || options?.shouldAbort) {
+        return loadShallowCharacters(options);
+    }
     if (!unshallowInFlight) {
         unshallowInFlight = loadShallowCharacters(options).finally(() => { unshallowInFlight = null; });
     }
@@ -118,19 +169,21 @@ export async function fetchAllWorldbookNames() {
         } catch {}
     }
 
-    if (!names.size && typeof document !== 'undefined') {
-        document.querySelectorAll('#world_editor_select option, #world_info option').forEach((opt) => {
-            // value 为空的是「--- 选择 ---」之类的占位项
-            if (!opt.value) return;
-            const val = opt.textContent?.trim();
-            if (val && val !== 'None' && val !== '— None —') names.add(val);
-        });
+    if (!names.size) {
+        for (const val of readDomWorldNames()) names.add(val);
     }
 
     return [...names].filter(n => n && n !== 'undefined' && n !== 'null');
 }
 
-export async function fetchSingleWorldbookData(name) {
+export async function fetchSingleWorldbookData(name, { allowMemoryCache = false } = {}) {
+    if (allowMemoryCache) {
+        const wiMod = await getWorldInfoModule();
+        const cached = wiMod?.worldInfoCache?.get?.(name);
+        if (cached && typeof cached === 'object' && cached.entries) {
+            return cached;
+        }
+    }
     return apiPost('/api/worldinfo/get', { name });
 }
 
@@ -160,6 +213,7 @@ export async function deleteWorldbookByName(name) {
         && Array.isArray(wiMod.world_names) && wiMod.world_names.includes(name)) {
         const ok = await wiMod.deleteWorldInfo(name);
         if (ok === false) throw new Error(`酒馆未能删除世界书「${name}」`);
+        cachedWorldScan = null;
         return;
     }
 
@@ -173,14 +227,78 @@ export async function deleteWorldbookByName(name) {
             try { getSTContext()?.saveSettingsDebounced?.(); } catch {}
         }
     }
+    cachedWorldScan = null;
+}
+
+/**
+ * 批量删除多本世界书（合并列表刷新，避免 N+1 次 /api/settings/get 往返）
+ */
+export async function deleteWorldbooksBatch(names) {
+    const list = Array.isArray(names) ? names.filter(Boolean) : [];
+    if (!list.length) return { okCount: 0, failed: [] };
+    if (list.length === 1) {
+        try {
+            await deleteWorldbookByName(list[0]);
+            await refreshWorldInfoList();
+            return { okCount: 1, failed: [] };
+        } catch (err) {
+            console.warn(`[ST-Slimmer] 删除世界书 ${list[0]} 失败:`, err);
+            return { okCount: 0, failed: [list[0]] };
+        }
+    }
+
+    const wiMod = await getWorldInfoModule();
+    const ctx = getSTContext();
+    const selected = Array.isArray(wiMod?.selected_world_info) ? wiMod.selected_world_info : null;
+    const curChar = ctx?.characterId != null ? ctx?.characters?.[ctx.characterId] : null;
+    let settingsTouched = false;
+    let okCount = 0;
+    const failed = [];
+
+    for (const name of list) {
+        try {
+            await apiPost('/api/worldinfo/delete', { name });
+            try { wiMod?.worldInfoCache?.delete?.(name); } catch {}
+            if (Array.isArray(wiMod?.world_names)) {
+                const wIdx = wiMod.world_names.indexOf(name);
+                if (wIdx !== -1) wiMod.world_names.splice(wIdx, 1);
+            }
+            if (selected) {
+                const sIdx = selected.indexOf(name);
+                if (sIdx !== -1) {
+                    selected.splice(sIdx, 1);
+                    settingsTouched = true;
+                }
+            }
+            if (curChar && isSameResourceName(curChar?.data?.extensions?.world, name)) {
+                curChar.data.extensions.world = '';
+                if (curChar.extensions) curChar.extensions.world = '';
+                if (typeof document !== 'undefined') {
+                    const charWorldInput = document.getElementById('character_world');
+                    if (charWorldInput && 'value' in charWorldInput) charWorldInput.value = '';
+                }
+            }
+            okCount++;
+        } catch (err) {
+            console.warn(`[ST-Slimmer] 删除世界书 ${name} 失败:`, err);
+            failed.push(name);
+        }
+    }
+    if (settingsTouched) {
+        try { ctx?.saveSettingsDebounced?.(); } catch {}
+    }
+    cachedWorldScan = null;
+    await refreshWorldInfoList(wiMod);
+    return { okCount, failed };
 }
 
 /**
  * 构建四维世界书关联索引（角色主书、角色附书、全局启用、用户人设/当前聊天绑定）
  */
-export async function buildWorldbookBindingIndex({ preloadShallow = true } = {}) {
+export async function buildWorldbookBindingIndex({ preloadShallow = true, onProgress = null, shouldAbort = null } = {}) {
     if (preloadShallow) {
-        await ensureAllCharactersLoaded();
+        await ensureAllCharactersLoaded({ onProgress, shouldAbort });
+        if (shouldAbort?.()) return new Map();
     }
 
     const ctx = getSTContext();
@@ -189,17 +307,26 @@ export async function buildWorldbookBindingIndex({ preloadShallow = true } = {})
     const wiMod = await getWorldInfoModule();
     const puMod = await safeImport(POWER_USER_MODULE);
 
-    // 归一化匹配辅助（防止带 .json 后缀差异）
+    // 归一化匹配辅助（防止带 .json 后缀或大小写差异）
     const canonicalMap = new Map();
+    const canonicalLowerMap = new Map();
     for (const wn of allWorldNames) {
+        const bare = wn.replace(/\.json$/i, '');
         canonicalMap.set(wn, wn);
-        canonicalMap.set(wn.replace(/\.json$/i, ''), wn);
+        canonicalMap.set(bare, wn);
+        canonicalLowerMap.set(wn.toLowerCase(), wn);
+        canonicalLowerMap.set(bare.toLowerCase(), wn);
     }
     const resolveBookName = (raw) => {
         if (!raw || typeof raw !== 'string') return null;
         const t = raw.trim();
         if (!t) return null;
-        return canonicalMap.get(t) || canonicalMap.get(t.replace(/\.json$/i, '')) || null;
+        const bare = t.replace(/\.json$/i, '');
+        return canonicalMap.get(t)
+            || canonicalMap.get(bare)
+            || canonicalLowerMap.get(t.toLowerCase())
+            || canonicalLowerMap.get(bare.toLowerCase())
+            || null;
     };
 
     const index = new Map();
@@ -305,7 +432,7 @@ function findInEntryLookup(lookup, entry) {
 }
 
 /** 旧书条目在「迁移勾选」中使用的唯一键 */
-function getEntryCarryKey(entry) {
+export function getEntryCarryKey(entry) {
     if (entry?.uid !== undefined && entry?.uid !== null && entry?.uid !== '') {
         return `uid:${entry.uid}`;
     }
@@ -316,7 +443,7 @@ function getEntryCarryKey(entry) {
     return `sig:${sig.rawTitle}@@${sig.keys}@@${String(entry?.content || '').slice(0, 32)}`;
 }
 
-export function findModifiedMatchingWorldbookEntries(newBookData, oldBookData) {
+function findModifiedMatchingWorldbookEntries(newBookData, oldBookData) {
     const oldLookup = buildEntryLookup(getWorldbookEntriesList(oldBookData));
     const diffs = [];
     for (const ne of getWorldbookEntriesList(newBookData)) {
@@ -332,23 +459,20 @@ export function findModifiedMatchingWorldbookEntries(newBookData, oldBookData) {
 }
 
 function appendEntriesToWorldbook(targetBook, entriesToAppend) {
+    if (!targetBook.entries || typeof targetBook.entries !== 'object' || Array.isArray(targetBook.entries)) {
+        targetBook.entries = {};
+    }
     const curList = getWorldbookEntriesList(targetBook);
     let maxUid = curList.reduce((m, e) => Math.max(m, Number(e.uid) || 0), -1);
-    if (!Array.isArray(targetBook.entries)) {
-        for (const k of Object.keys(targetBook.entries)) {
-            const n = Number(k);
-            if (Number.isFinite(n)) maxUid = Math.max(maxUid, n);
-        }
+    for (const k of Object.keys(targetBook.entries)) {
+        const n = Number(k);
+        if (Number.isFinite(n)) maxUid = Math.max(maxUid, n);
     }
     for (const src of entriesToAppend) {
         maxUid++;
         const copy = structuredClone(src);
         copy.uid = maxUid;
-        if (Array.isArray(targetBook.entries)) {
-            targetBook.entries.push(copy);
-        } else {
-            targetBook.entries[String(maxUid)] = copy;
-        }
+        targetBook.entries[String(maxUid)] = copy;
     }
 }
 
@@ -396,7 +520,8 @@ export function mergeWorldbookData(newBookData, oldBookData, {
     }
 
     if (carryEntryUids && carryEntryUids.size > 0) {
-        const pickedOld = oldEntriesArr.filter(oe => carryEntryUids.has(getEntryCarryKey(oe)));
+        const uniqueOld = findUniqueOldWorldbookEntries(clonedNew, oldBookData);
+        const pickedOld = uniqueOld.filter(oe => carryEntryUids.has(getEntryCarryKey(oe)));
         appendEntriesToWorldbook(clonedNew, pickedOld);
     }
 
@@ -419,7 +544,7 @@ export function findUniqueOldWorldbookEntries(newBookData, oldBookData) {
  * 当旧世界书被替换/重命名为新世界书时，自动同步更新原来绑定旧书的角色卡指向新书
  * （主书 extensions.world 与附加书 charLore 均会改绑）
  */
-export async function relinkCharactersFromOldWorldToNew(oldWorldName, newWorldName) {
+async function relinkCharactersFromOldWorldToNew(oldWorldName, newWorldName) {
     if (!oldWorldName || !newWorldName || isSameResourceName(oldWorldName, newWorldName)) return 0;
     // 懒加载角色缺少 extensions.world，必须先补全，否则会漏改绑
     await ensureAllCharactersLoaded();
@@ -508,324 +633,473 @@ export async function relinkCharactersFromOldWorldToNew(oldWorldName, newWorldNa
     return updatedCount;
 }
 
+function summarizeWorldBindingDisplay(info) {
+    const isDefault = info.name === 'Default';
+    const hasAnyLink = info.isGlobal || info.isChatBound || info.personas.length > 0 || info.mainChars.length > 0 || info.extraChars.length > 0;
+
+    const badges = [];
+    if (isDefault) badges.push({ text: '默认', type: '' });
+    if (info.isGlobal) badges.push({ text: '全局', type: 'em' });
+    if (info.personas.length) badges.push({ text: `人设(${info.personas.length})`, type: 'em' });
+    if (info.isChatBound) badges.push({ text: '当前会话', type: 'good' });
+    if (info.mainChars.length) badges.push({ text: `主书(${info.mainChars.length})`, type: 'good' });
+    if (info.extraChars.length) badges.push({ text: `附书(${info.extraChars.length})`, type: 'warn' });
+    if (!hasAnyLink && !isDefault) badges.push({ text: '未绑定', type: '' });
+
+    const subParts = [];
+    if (info.isGlobal) subParts.push('全局启用');
+    if (info.isChatBound) subParts.push('当前会话绑定');
+    if (info.mainChars.length) subParts.push(`主书：${info.mainChars.map(c => c.name).join('、')}`);
+    if (info.extraChars.length) subParts.push(`附书：${info.extraChars.map(c => c.name).join('、')}`);
+    if (info.personas.length) subParts.push(`人设：${info.personas.join('、')}`);
+
+    return {
+        isDefault,
+        hasAnyLink,
+        badges,
+        sub: subParts.join(' ｜ ') || '未关联角色、人设或全局',
+    };
+}
+
 /**
- * 在容器内原地渲染世界书「孤立 vs 关联」分栏管理视图（支持总控台平滑切换）
+ * 在容器内原地渲染世界书「孤立 vs 关联」分栏管理视图（首次手动触发扫描 + 实时进度条 + 会话缓存）
  */
-export async function renderWorldbookCleanupView(bodyEl, footerEl, { onClose } = {}) {
-    const placeholder = document.createElement('div');
-    placeholder.className = 'sts-view-stage sts-empty';
-    placeholder.textContent = '正在扫描世界书关联状态…';
-    bodyEl.replaceChildren(placeholder);
+export async function renderWorldbookCleanupView(bodyEl, footerEl, { onClose, forceScan = false } = {}) {
     footerEl.replaceChildren();
+    let activeAbort = null;
 
-    let bindingIndex;
-    try {
-        bindingIndex = await buildWorldbookBindingIndex({ preloadShallow: true });
-    } catch (err) {
-        console.error('[ST-Slimmer] 扫描世界书关联失败:', err);
-        if (placeholder.isConnected) placeholder.textContent = `扫描世界书关联失败：${err?.message || err}`;
-        return;
-    }
-    // 扫描期间用户已切换到其他视图或关闭弹窗：放弃渲染，防止覆盖新内容
-    if (!placeholder.isConnected) return;
-
-    const items = [];
-    let orphanCount = 0;
-    let linkedCount = 0;
-
-    for (const [, info] of bindingIndex) {
-        const isDefault = info.name === 'Default';
-        const hasAnyLink = info.isGlobal || info.isChatBound || info.personas.length > 0 || info.mainChars.length > 0 || info.extraChars.length > 0;
-        if (hasAnyLink) linkedCount++;
-        else orphanCount++;
-
-        const badges = [];
-        if (isDefault) badges.push({ text: '默认', type: '' });
-        if (info.isGlobal) badges.push({ text: '全局', type: 'em' });
-        if (info.personas.length) badges.push({ text: `人设(${info.personas.length})`, type: 'em' });
-        if (info.isChatBound) badges.push({ text: '当前会话', type: 'good' });
-        if (info.mainChars.length) badges.push({ text: `主书(${info.mainChars.length})`, type: 'good' });
-        if (info.extraChars.length) badges.push({ text: `附书(${info.extraChars.length})`, type: 'warn' });
-        if (!hasAnyLink && !isDefault) badges.push({ text: '未绑定', type: '' });
-
-        const subParts = [];
-        if (info.isGlobal) subParts.push('全局启用');
-        if (info.isChatBound) subParts.push('当前会话绑定');
-        if (info.mainChars.length) subParts.push(`主书：${info.mainChars.map(c => c.name).join('、')}`);
-        if (info.extraChars.length) subParts.push(`附书：${info.extraChars.map(c => c.name).join('、')}`);
-        if (info.personas.length) subParts.push(`人设：${info.personas.join('、')}`);
-
-        items.push({
-            id: info.name,
-            name: info.name,
-            sub: subParts.join(' ｜ ') || '未关联角色、人设或全局',
-            badges,
-            inUse: hasAnyLink,
-            systemLocked: isDefault,
-            filterGroup: (info.isGlobal || info.personas.length) ? 'global' : (hasAnyLink ? 'linked' : 'orphan'),
-        });
-    }
-
-    items.sort((a, b) => Number(a.inUse) - Number(b.inUse) || a.name.localeCompare(b.name));
-    const countGroup = (g) => items.filter(i => i.filterGroup === g).length;
-
-    // 0ms 按去版本号骨架名识别馆内已共存的同源多版本世界书组（不发额外请求，点击合并时才拉取对应书内容）
-    const bySkeleton = new Map();
-    for (const it of items) {
-        if (it.systemLocked) continue;
-        const sk = normalizeSkeletonName(it.name);
-        if (!sk || sk.length < 2) continue;
-        if (!bySkeleton.has(sk)) bySkeleton.set(sk, []);
-        bySkeleton.get(sk).push(it.name);
-    }
-    const sameSeriesPairs = [];
-    for (const [, names] of bySkeleton) {
-        if (names.length < 2) continue;
-        const sorted = [...names].sort((a, b) => a.localeCompare(b));
-        for (let i = 0; i < sorted.length - 1; i++) {
-            sameSeriesPairs.push({ oldName: sorted[i], newName: sorted[sorted.length - 1] });
-        }
-    }
-
-    let extraHeaderActions = null;
-    if (sameSeriesPairs.length > 0) {
-        extraHeaderActions = document.createElement('div');
-        extraHeaderActions.className = 'sts-row';
-        extraHeaderActions.style.cssText = 'justify-content:space-between;margin-bottom:8px;';
-        const tipSpan = document.createElement('span');
-        tipSpan.className = 'sts-hint';
-        tipSpan.textContent = `检测到 ${sameSeriesPairs.length} 组同名/多版本世界书`;
-        const mergeBtn = document.createElement('button');
-        mergeBtn.type = 'button';
-        mergeBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
-        mergeBtn.innerHTML = `<i class="fa-solid fa-layer-group"></i><span>合并同源世界书 (${sameSeriesPairs.length})</span>`;
-        mergeBtn.onclick = safeAsync(async () => {
-            mergeBtn.disabled = true;
-            try {
-                const uniqueNames = [...new Set(sameSeriesPairs.flatMap(p => [p.newName, p.oldName]))];
-                const bookCache = new Map();
-                let cursor = 0;
-                const worker = async () => {
-                    while (cursor < uniqueNames.length) {
-                        const bName = uniqueNames[cursor++];
-                        bookCache.set(bName, await fetchSingleWorldbookData(bName));
-                    }
-                };
-                await Promise.all(Array.from({ length: Math.min(SCAN_CONCURRENCY, uniqueNames.length) }, worker));
-
-                const loadedPairs = sameSeriesPairs.map((p) => {
-                    const newData = bookCache.get(p.newName);
-                    const oldData = bookCache.get(p.oldName);
-                    const sim = evaluateWorldbookSimilarity(newData, p.newName, oldData, p.oldName);
-                    return { newName: p.newName, newBookData: newData, name: p.oldName, data: oldData, sim };
-                });
-                const decision = await openWorldbookSimilarityModal({
-                    newName: loadedPairs[0].newName,
-                    newBookData: loadedPairs[0].newBookData,
-                    candidates: loadedPairs,
-                    isImport: false,
-                });
-                if (decision.action === 'coexist') return;
-                await applyWorldbookMergeDecision(decision, { isImport: false });
-                await renderWorldbookCleanupView(bodyEl, footerEl, { onClose });
-            } finally {
-                mergeBtn.disabled = false;
-            }
-        }, '同源世界书合并失败');
-        extraHeaderActions.append(tipSpan, mergeBtn);
-    }
-
-    renderMultiDeleteView(bodyEl, footerEl, {
-        subtitle: `共 <strong>${items.length}</strong> 本：<strong>${orphanCount}</strong> 本未绑定，<strong>${linkedCount}</strong> 本使用中（已锁定）。`,
-        extraHeaderActions,
-        filters: [
-            { value: 'all', label: `全部 (${items.length})` },
-            { value: 'orphan', label: `未绑定 (${countGroup('orphan')})` },
-            { value: 'linked', label: `角色绑定 (${countGroup('linked')})` },
-            { value: 'global', label: `全局/人设 (${countGroup('global')})` },
-        ],
-        items,
-        onClose,
-        onReload: () => renderWorldbookCleanupView(bodyEl, footerEl, { onClose }),
-        onDelete: async (selectedNames) => {
-            let okCount = 0;
-            for (const name of selectedNames) {
-                try {
-                    await deleteWorldbookByName(name);
-                    okCount++;
-                } catch (err) {
-                    console.error(`[ST-Slimmer] 删除世界书 ${name} 失败:`, err);
+    const executeScan = async ({ progress, shouldAbort }) => {
+        const yieldIfNeeded = createFrameYielder(12);
+        progress.update(0, 100, '读取角色关联…');
+        const bindingIndex = await buildWorldbookBindingIndex({
+            preloadShallow: true,
+            shouldAbort,
+            onProgress: (done, total) => {
+                if (total > 0) {
+                    progress.update(Math.round((done / total) * 75), 100, `补全角色世界书关联 ${done}/${total}`);
                 }
+            },
+        });
+        if (shouldAbort()) return;
+
+        progress.update(80, 100, '整理世界书绑定状态…');
+        const items = [];
+        let processed = 0;
+        const totalBooks = Math.max(1, bindingIndex.size);
+        for (const [, info] of bindingIndex) {
+            if (shouldAbort()) return;
+            const { isDefault, hasAnyLink, badges, sub } = summarizeWorldBindingDisplay(info);
+
+            items.push({
+                id: info.name,
+                name: info.name,
+                sub,
+                badges,
+                inUse: hasAnyLink,
+                systemLocked: isDefault,
+                filterGroup: (info.isGlobal || info.personas.length) ? 'global' : (hasAnyLink ? 'linked' : 'orphan'),
+            });
+            processed++;
+            if (processed % 25 === 0) {
+                progress.update(80 + Math.round((processed / totalBooks) * 15), 100, `整理世界书 ${processed}/${totalBooks}`);
             }
-            await refreshWorldInfoList();
-            const failCount = selectedNames.length - okCount;
-            if (failCount > 0) notify('warning', `已清理 ${okCount} 本世界书，${failCount} 本删除失败（详见控制台）`);
-            else notify('success', `已清理 ${okCount} 本世界书`);
-        },
+            await yieldIfNeeded();
+        }
+
+        items.sort((a, b) => Number(a.inUse) - Number(b.inUse) || a.name.localeCompare(b.name));
+
+        const bySeries = new Map();
+        for (const it of items) {
+            if (it.systemLocked) continue;
+            const sk = extractAssetSeriesKey(it.name);
+            if (!sk || sk.length < 2 || GENERIC_ASSET_SKELETONS.has(sk)) continue;
+            if (!bySeries.has(sk)) bySeries.set(sk, []);
+            bySeries.get(sk).push(it);
+            await yieldIfNeeded();
+        }
+        const sameSeriesGroups = [];
+        for (const [sk, groupItems] of bySeries) {
+            if (groupItems.length < 2) continue;
+            const sorted = [...groupItems].sort((a, b) => (
+                Number(Boolean(b.inUse)) - Number(Boolean(a.inUse))
+                || b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' })
+            ));
+            sameSeriesGroups.push({
+                id: `wb_grp_${sk}`,
+                title: extractSeriesDisplayName(sorted[0].name),
+                members: sorted,
+            });
+        }
+        sameSeriesGroups.sort((a, b) => b.members.length - a.members.length || a.title.localeCompare(b.title));
+
+        if (!shouldAbort()) {
+            cachedWorldScan = { items, sameSeriesGroups };
+            cachedWorldScanEpoch = getArchiveCacheEpoch();
+            cachedWorldBindingSig = computeLiveWorldBindingSig();
+            renderScannedList();
+        }
+    };
+
+    const renderScannedList = () => {
+        if (!bodyEl.isConnected || !cachedWorldScan) return;
+        const { items, sameSeriesGroups } = cachedWorldScan;
+        const countGroup = (g) => items.filter(i => i.filterGroup === g).length;
+
+        const extraHeaderActions = document.createElement('div');
+        extraHeaderActions.className = 'sts-row';
+        extraHeaderActions.style.cssText = 'justify-content:flex-end;margin:0 0 8px;gap:6px;';
+
+        const rescanBtn = document.createElement('button');
+        rescanBtn.type = 'button';
+        rescanBtn.className = 'sts-btn sts-btn-sm';
+        rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
+        rescanBtn.onclick = () => {
+            cachedWorldScan = null;
+            renderWorldbookCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+        };
+        extraHeaderActions.appendChild(rescanBtn);
+
+        if (sameSeriesGroups.length > 0) {
+            const mergeBtn = document.createElement('button');
+            mergeBtn.type = 'button';
+            mergeBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
+            mergeBtn.innerHTML = `<i class="fa-solid fa-layer-group"></i><span>同源去重 (${sameSeriesGroups.length} 组)</span>`;
+            mergeBtn.onclick = safeAsync(async () => {
+                mergeBtn.disabled = true;
+                try {
+                    const uniqueNames = [...new Set(sameSeriesGroups.flatMap(g => g.members.map(m => m.name)))];
+                    const bookCache = new Map();
+                    await runBoundedPool(uniqueNames, async (bName) => {
+                        const d = await fetchSingleWorldbookData(bName, { allowMemoryCache: true }).catch(() => ({ entries: {} }));
+                        bookCache.set(bName, d);
+                    }, { concurrency: SCAN_CONCURRENCY });
+
+                    const hydratedClusters = sameSeriesGroups.map((g) => {
+                        const firstData = bookCache.get(g.members[0].name);
+                        const secondData = bookCache.get(g.members[1].name);
+                        const sim = evaluateWorldbookSimilarity(firstData, g.members[0].name, secondData, g.members[1].name);
+                        return {
+                            id: g.id,
+                            title: g.title,
+                            reason: sim.reason || '同系列多版本',
+                            members: g.members.map(m => buildWorldClusterMemberMeta(m.name, bookCache.get(m.name), {
+                                inUse: m.inUse,
+                                bindBadges: m.badges,
+                                bindSub: m.sub,
+                            })),
+                        };
+                    });
+
+                    const changed = await openWorldbookGroupMergeModal({
+                        clusters: hydratedClusters,
+                        isImport: false,
+                    });
+                    if (changed) {
+                        cachedWorldScan = null;
+                        await renderWorldbookCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+                    }
+                } finally {
+                    mergeBtn.disabled = false;
+                }
+            }, '同源世界书合并失败');
+            extraHeaderActions.appendChild(mergeBtn);
+        }
+
+        renderMultiDeleteView(bodyEl, footerEl, {
+            extraHeaderActions,
+            filters: [
+                { value: 'all', label: `全部 (${items.length})` },
+                { value: 'orphan', label: `未绑定 (${countGroup('orphan')})` },
+                { value: 'linked', label: `角色绑定 (${countGroup('linked')})` },
+                { value: 'global', label: `全局/人设 (${countGroup('global')})` },
+            ],
+            items,
+            onClose,
+            onReload: () => {
+                cachedWorldScan = null;
+                return renderWorldbookCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+            },
+            onDelete: async (selectedNames) => {
+                const { okCount, failed } = await deleteWorldbooksBatch(selectedNames);
+                cachedWorldScan = null;
+                if (failed.length > 0) notify('warning', `已清理 ${okCount} 本世界书，${failed.length} 本删除失败（详见控制台）`);
+                else notify('success', `已清理 ${okCount} 本世界书`);
+            },
+        });
+    };
+
+    const cacheValid = cachedWorldScan
+        && cachedWorldScanEpoch === getArchiveCacheEpoch()
+        && cachedWorldBindingSig === computeLiveWorldBindingSig();
+    if (cacheValid && !forceScan) {
+        renderScannedList();
+        return () => {};
+    }
+
+    const domCnt = readDomWorldNames().length;
+    const ctrl = renderManualScanStandby(bodyEl, {
+        summaryHtml: domCnt > 0 ? `<b>${domCnt}</b> 本世界书` : '',
+        buttonText: '扫描世界书关联',
+        buttonIcon: 'fa-magnifying-glass',
+        onStart: executeScan,
     });
+    activeAbort = ctrl.abort;
+    if (forceScan) ctrl.trigger();
+
+    return () => { activeAbort?.(); };
 }
 
 export async function openWorldbookCleanupModal() {
-    const { body, footer, close } = openModal({ id: 'sts-modal-worldbooks', title: '<i class="fa-solid fa-book-atlas"></i><span>世界书管理</span>', size: 'wide' });
-    await renderWorldbookCleanupView(body, footer, { onClose: close });
+    let closed = false;
+    let cleanup = null;
+    const { body, footer, close } = openModal({
+        id: 'sts-modal-worldbooks',
+        title: '<i class="fa-solid fa-book-atlas"></i><span>世界书管理</span>',
+        size: 'wide',
+        onClose: () => {
+            closed = true;
+            try { cleanup?.(); } catch {}
+        },
+    });
+    cleanup = await renderWorldbookCleanupView(body, footer, { onClose: close });
+    if (closed) {
+        try { cleanup?.(); } catch {}
+    }
+    return { close };
+}
+
+function buildWorldClusterMemberMeta(name, bookData, {
+    inUse = false,
+    isIncoming = false,
+    bindBadges = [],
+    bindSub = '',
+    id = '',
+} = {}) {
+    const d = bookData || { entries: {} };
+    const entries = getWorldbookEntriesList(d);
+    const enabledCount = entries.filter(e => !e.disable).length;
+    const cleanBindBadges = [];
+    for (const b of bindBadges) {
+        if (b?.text && b.text !== '未绑定' && !b._isEntryStat && b.text !== '本次导入') {
+            cleanBindBadges.push(b);
+        }
+    }
+    const badges = [];
+    if (isIncoming) badges.push({ text: '本次导入', type: 'em' });
+    badges.push(...cleanBindBadges);
+    badges.push({ text: `${entries.length} 条 · 开 ${enabledCount}`, type: '', _isEntryStat: true });
+
+    return {
+        id: id || (isIncoming ? '__incoming__' : name),
+        name,
+        rawData: d,
+        inUse,
+        isIncoming,
+        bindBadges: cleanBindBadges,
+        sizeBytes: byteLength(JSON.stringify(d)),
+        badges,
+        sub: bindSub && bindSub !== '未关联角色、人设或全局' ? bindSub : '',
+    };
 }
 
 /**
- * 同源世界书双向覆盖合并弹窗（导入拦截与面板同源组共用）
+ * 同源世界书聚类去重与合并弹窗（无“新书/旧书”主观标签：直接选定「保留」基准，勾选其余项合并或清理）
  */
-function openWorldbookSimilarityModal({ newName, newBookData, candidates, isImport = true }) {
+function openWorldbookGroupMergeModal({ clusters, isImport = false }) {
     return new Promise((resolve) => {
         let settled = false;
-        const finish = (res) => {
+        let anyApplied = false;
+        const finish = (val) => {
             if (settled) return;
             settled = true;
-            resolve(res);
+            resolve(val);
         };
 
-        let chosenIdx = 0;
-        let swapped = false;
-        let direction = 'new_base'; // 'new_base' | 'old_base'
-        let inheritSwitch = true;
+        const workingClusters = clusters.map(cl => ({
+            ...cl,
+            members: cl.members.map(m => ({ ...m })),
+        }));
+
+        let clusterIdx = 0;
+        let clusterSearch = '';
+        let baseId = '';
+        const checkedIds = new Set();
+        let inheritSwitch = false;
         let relinkChars = true;
         const carrySet = new Set();
-        const keepOldContentKeys = new Set();
-        const carryNewSet = new Set();
-        let newSetSeeded = false;
-        const resetSelections = () => {
+        const keepSourceContentKeys = new Set();
+        let busy = false;
+
+        const toScopedCarryKey = (sourceId, entry) => `${sourceId}@@${getEntryCarryKey(entry)}`;
+
+        const syncCheckedForBase = (cl) => {
+            checkedIds.clear();
             carrySet.clear();
-            keepOldContentKeys.clear();
-            carryNewSet.clear();
-            newSetSeeded = false;
+            keepSourceContentKeys.clear();
+            const baseMember = cl.members.find(m => m.id === baseId);
+            for (const m of cl.members) {
+                if (m.id === baseId) continue;
+                if (isImport && !baseMember?.isIncoming) {
+                    if (m.isIncoming) checkedIds.add(m.id);
+                } else {
+                    checkedIds.add(m.id);
+                }
+            }
+            inheritSwitch = Boolean(baseMember?.isIncoming);
+            if (isImport && !baseMember?.isIncoming) {
+                const inc = cl.members.find(m => m.isIncoming);
+                if (inc && baseMember) {
+                    for (const ne of findUniqueOldWorldbookEntries(baseMember.rawData, inc.rawData)) {
+                        carrySet.add(toScopedCarryKey(inc.id, ne));
+                    }
+                }
+            }
         };
+
+        const initClusterSelection = (idx) => {
+            clusterIdx = Math.max(0, Math.min(idx, workingClusters.length - 1));
+            const cl = workingClusters[clusterIdx];
+            if (!cl) return;
+            const defBase = cl.members.find(m => m.isIncoming)
+                || cl.members.find(m => m.inUse)
+                || cl.members[0];
+            baseId = defBase?.id || '';
+            syncCheckedForBase(cl);
+        };
+
+        initClusterSelection(0);
 
         const { body, footer, close } = openModal({
             id: 'sts-modal-worldbook-merge',
-            title: '<i class="fa-solid fa-layer-group"></i><span>同源世界书合并</span>',
+            title: '<i class="fa-solid fa-layer-group"></i><span>同源世界书去重与合并</span>',
             size: 'wide',
-            onClose: () => finish({ action: 'coexist' }),
+            onClose: () => finish(isImport ? { action: 'cancel' } : anyApplied),
         });
 
         const renderContent = () => {
             body.replaceChildren();
             footer.replaceChildren();
 
-            const cand = candidates[chosenIdx] || candidates[0];
-            const rawNewName = cand.newName || newName;
-            const rawNewData = cand.newBookData || newBookData;
-            const effNewName = swapped ? cand.name : rawNewName;
-            const effNewData = swapped ? cand.data : rawNewData;
-            const effOldName = swapped ? rawNewName : cand.name;
-            const effOldData = swapped ? rawNewData : cand.data;
-
-            const uniqueOldEntries = findUniqueOldWorldbookEntries(effNewData, effOldData);
-            const uniqueNewEntries = findUniqueOldWorldbookEntries(effOldData, effNewData);
-            const modifiedEntries = findModifiedMatchingWorldbookEntries(effNewData, effOldData);
-            if (!newSetSeeded) {
-                newSetSeeded = true;
-                for (const ne of uniqueNewEntries) carryNewSet.add(getEntryCarryKey(ne));
+            const cl = workingClusters[clusterIdx];
+            if (!cl) {
+                close();
+                return;
             }
 
-            const pickCard = document.createElement('div');
-            pickCard.className = 'sts-card';
-            if (candidates.length > 1 || isImport) {
-                const sel = document.createElement('select');
-                sel.className = 'sts-select';
-                sel.style.cssText = 'width:100%;margin-bottom:6px;';
-                candidates.forEach((c, idx) => {
-                    const o = document.createElement('option');
-                    o.value = String(idx);
-                    const label = c.newName ? `${c.newName} ⇄ ${c.name}` : c.name;
-                    o.textContent = `${label}（${c.sim.reason}）`;
-                    if (idx === chosenIdx) o.selected = true;
-                    sel.appendChild(o);
-                });
-                sel.onchange = () => {
-                    chosenIdx = Number(sel.value) || 0;
-                    swapped = false;
-                    resetSelections();
+            const baseMember = cl.members.find(m => m.id === baseId) || cl.members[0];
+            baseId = baseMember.id;
+
+            const uiMembers = cl.members.map(m => ({
+                ...m,
+                lockedSource: Boolean(isImport && !baseMember.isIncoming && m.isIncoming),
+            }));
+
+            const stage = document.createElement('div');
+            stage.className = 'sts-view-stage';
+
+            renderMergeGroupSelector(stage, {
+                clusters: workingClusters,
+                activeClusterIdx: clusterIdx,
+                clusterSearch,
+                onClusterSearch: (q) => {
+                    clusterSearch = q;
+                },
+                onSelectCluster: (idx) => {
+                    initClusterSelection(idx);
                     renderContent();
-                };
-                pickCard.appendChild(sel);
+                },
+                reasonText: cl.reason,
+                members: uiMembers,
+                baseId,
+                checkedIds,
+                onChangeBase: (nextBaseId) => {
+                    baseId = nextBaseId;
+                    syncCheckedForBase(cl);
+                    renderContent();
+                },
+                onToggleCheck: (id, nextChecked) => {
+                    if (nextChecked) checkedIds.add(id);
+                    else checkedIds.delete(id);
+                    carrySet.clear();
+                    keepSourceContentKeys.clear();
+                    renderContent();
+                },
+            });
+
+            const checkedSources = uiMembers.filter(m => m.id !== baseId && (m.lockedSource || checkedIds.has(m.id)));
+            const deletableSources = checkedSources.filter(m => !m.isIncoming);
+
+            const uniquePool = [];
+            const seenEntrySigs = new Set();
+            for (const src of checkedSources) {
+                for (const ue of findUniqueOldWorldbookEntries(baseMember.rawData, src.rawData)) {
+                    const entryKey = getEntryCarryKey(ue);
+                    if (!entryKey) continue;
+                    const sig = getWorldbookEntrySignature(ue);
+                    const dedupSig = `${sig.rawTitle}@@${sig.keys}@@${fnv1aHash(String(ue.content || '').trim())}`;
+                    if (seenEntrySigs.has(dedupSig)) continue;
+                    seenEntrySigs.add(dedupSig);
+                    uniquePool.push({ entry: ue, key: `${src.id}@@${entryKey}`, sourceName: src.name });
+                }
             }
+            const primarySource = checkedSources[0] || null;
+            const modifiedEntries = primarySource
+                ? findModifiedMatchingWorldbookEntries(baseMember.rawData, primarySource.rawData)
+                : [];
 
-            const roleRow = document.createElement('div');
-            roleRow.className = 'sts-row';
-            roleRow.style.justifyContent = 'space-between';
-            roleRow.innerHTML = `
-                <div style="font-size:13px;">
-                    <strong>新书</strong>：${escapeHtml(effNewName)} &nbsp;｜&nbsp;
-                    <strong>旧书</strong>：${escapeHtml(effOldName)}
-                </div>
-            `;
-            if (!isImport) {
-                const swapBtn = document.createElement('button');
-                swapBtn.type = 'button';
-                swapBtn.className = 'sts-btn sts-btn-sm';
-                swapBtn.textContent = '⇄ 互换新旧';
-                swapBtn.onclick = () => { swapped = !swapped; resetSelections(); renderContent(); };
-                roleRow.appendChild(swapBtn);
-            }
-            pickCard.appendChild(roleRow);
-            body.appendChild(pickCard);
+            if (checkedSources.length > 0) {
+                const optCard = document.createElement('div');
+                optCard.className = 'sts-card';
 
-            const dirTabs = document.createElement('div');
-            dirTabs.className = 'sts-tabs';
-            for (const [val, label] of [
-                ['new_base', '以新为主（删旧）'],
-                ['old_base', '以旧为主（删新）'],
-            ]) {
-                const b = document.createElement('button');
-                b.type = 'button';
-                b.className = `sts-tab ${direction === val ? 'active' : ''}`;
-                b.textContent = label;
-                b.onclick = () => { direction = val; renderContent(); };
-                dirTabs.appendChild(b);
-            }
-            body.appendChild(dirTabs);
-
-            const optCard = document.createElement('div');
-            optCard.className = 'sts-card';
-
-            if (direction === 'new_base') {
                 const checkGrid = document.createElement('div');
                 checkGrid.className = 'sts-check-grid';
                 optCard.appendChild(checkGrid);
 
-                const switchRow = createCheckItem('继承旧条目开关与常驻', inheritSwitch);
+                const switchRow = createCheckItem('继承待清理项的条目开关与常驻', inheritSwitch);
                 switchRow.cb.onchange = () => { inheritSwitch = switchRow.cb.checked; };
                 checkGrid.appendChild(switchRow.lbl);
 
-                const relinkRow = createCheckItem('角色/人设改绑新书', relinkChars);
-                relinkRow.cb.onchange = () => { relinkChars = relinkRow.cb.checked; };
-                checkGrid.appendChild(relinkRow.lbl);
+                if (deletableSources.length > 0) {
+                    const relinkRow = createCheckItem('原绑定角色/人设自动改绑至保留项', relinkChars);
+                    relinkRow.cb.onchange = () => { relinkChars = relinkRow.cb.checked; };
+                    checkGrid.appendChild(relinkRow.lbl);
+                }
 
-                if (uniqueOldEntries.length > 0) {
+                if (uniquePool.length > 0) {
                     const uTitle = document.createElement('div');
                     uTitle.className = 'sts-section-title';
                     uTitle.style.marginTop = '8px';
-                    uTitle.textContent = `旧书独有条目 (${uniqueOldEntries.length})`;
+                    uTitle.textContent = `并入其他版本独有条目 (${uniquePool.length})`;
                     optCard.appendChild(uTitle);
 
                     const uList = document.createElement('div');
                     uList.className = 'sts-list';
-                    uList.style.maxHeight = '145px';
-                    for (const ue of uniqueOldEntries) {
-                        const idKey = getEntryCarryKey(ue);
+                    uList.style.maxHeight = '150px';
+                    for (const { entry: ue, key, sourceName } of uniquePool) {
                         const r = document.createElement('label');
                         r.className = 'sts-list-item';
                         r.style.cursor = 'pointer';
+                        const cz = document.createElement('span');
+                        cz.className = 'sts-check-zone';
                         const cb = document.createElement('input');
                         cb.type = 'checkbox';
-                        cb.checked = carrySet.has(idKey);
+                        cb.checked = carrySet.has(key);
                         cb.onchange = () => {
-                            if (cb.checked) carrySet.add(idKey);
-                            else carrySet.delete(idKey);
+                            if (cb.checked) carrySet.add(key);
+                            else carrySet.delete(key);
                         };
+                        cz.appendChild(cb);
                         const keys = Array.isArray(ue.key) ? ue.key : (Array.isArray(ue.keys) ? ue.keys : []);
                         const m = document.createElement('div');
                         m.className = 'sts-list-main';
-                        m.innerHTML = `<div class="sts-list-title">${escapeHtml(ue.comment || '(无标题)')}</div><div class="sts-list-sub">触发词：${escapeHtml(keys.join(', ') || '无')}</div>`;
-                        r.append(cb, m);
+                        m.innerHTML = `
+                            <div class="sts-list-title">
+                                <span>${escapeHtml(ue.comment || '(无标题)')}</span>
+                                ${checkedSources.length > 1 ? `<span class="sts-badge">${escapeHtml(sourceName)}</span>` : ''}
+                            </div>
+                            <div class="sts-list-sub">触发词：${escapeHtml(keys.join(', ') || '无')}</div>
+                        `;
+                        r.append(cz, m);
                         uList.appendChild(r);
                     }
                     optCard.appendChild(uList);
@@ -834,7 +1108,7 @@ function openWorldbookSimilarityModal({ newName, newBookData, candidates, isImpo
                 if (modifiedEntries.length > 0) {
                     const modFold = document.createElement('details');
                     modFold.style.marginTop = '8px';
-                    modFold.innerHTML = `<summary class="sts-hint">正文差异（${modifiedEntries.length} 条，勾选保留旧版）</summary>`;
+                    modFold.innerHTML = `<summary class="sts-hint">同名条目正文差异（${modifiedEntries.length} 条，勾选采用「${escapeHtml(primarySource.name)}」正文）</summary>`;
                     const mList = document.createElement('div');
                     mList.className = 'sts-list';
                     mList.style.cssText = 'margin-top:6px;max-height:140px;';
@@ -842,158 +1116,170 @@ function openWorldbookSimilarityModal({ newName, newBookData, candidates, isImpo
                         const r = document.createElement('label');
                         r.className = 'sts-list-item';
                         r.style.cursor = 'pointer';
+                        const cz = document.createElement('span');
+                        cz.className = 'sts-check-zone';
                         const cb = document.createElement('input');
                         cb.type = 'checkbox';
-                        cb.checked = keepOldContentKeys.has(m.key);
+                        cb.checked = keepSourceContentKeys.has(m.key);
                         cb.onchange = () => {
-                            if (cb.checked) keepOldContentKeys.add(m.key);
-                            else keepOldContentKeys.delete(m.key);
+                            if (cb.checked) keepSourceContentKeys.add(m.key);
+                            else keepSourceContentKeys.delete(m.key);
                         };
+                        cz.appendChild(cb);
                         const main = document.createElement('div');
                         main.className = 'sts-list-main';
                         main.innerHTML = `<div class="sts-list-title">${escapeHtml(m.oldEntry.comment || m.key)}</div>`;
-                        r.append(cb, main);
+                        r.append(cz, main);
                         mList.appendChild(r);
                     }
                     modFold.appendChild(mList);
                     optCard.appendChild(modFold);
                 }
-            } else {
-                const hint = document.createElement('div');
-                hint.className = 'sts-hint';
-                hint.textContent = '保留旧书全部条目与绑定，仅并入勾选新增项。';
-                optCard.appendChild(hint);
 
-                if (uniqueNewEntries.length > 0) {
-                    const nTitle = document.createElement('div');
-                    nTitle.className = 'sts-section-title';
-                    nTitle.style.marginTop = '8px';
-                    nTitle.textContent = `新书新增条目 (${uniqueNewEntries.length})`;
-                    optCard.appendChild(nTitle);
-
-                    const nList = document.createElement('div');
-                    nList.className = 'sts-list';
-                    nList.style.maxHeight = '160px';
-                    for (const ne of uniqueNewEntries) {
-                        const idKey = getEntryCarryKey(ne);
-                        const r = document.createElement('label');
-                        r.className = 'sts-list-item';
-                        r.style.cursor = 'pointer';
-                        const cb = document.createElement('input');
-                        cb.type = 'checkbox';
-                        cb.checked = carryNewSet.has(idKey);
-                        cb.onchange = () => {
-                            if (cb.checked) carryNewSet.add(idKey);
-                            else carryNewSet.delete(idKey);
-                        };
-                        const keys = Array.isArray(ne.key) ? ne.key : (Array.isArray(ne.keys) ? ne.keys : []);
-                        const m = document.createElement('div');
-                        m.className = 'sts-list-main';
-                        m.innerHTML = `<div class="sts-list-title">${escapeHtml(ne.comment || '(无标题)')}</div><div class="sts-list-sub">触发词：${escapeHtml(keys.join(', ') || '无')}</div>`;
-                        r.append(cb, m);
-                        nList.appendChild(r);
-                    }
-                    optCard.appendChild(nList);
-                } else {
-                    const noNew = document.createElement('div');
-                    noNew.className = 'sts-hint';
-                    noNew.style.marginTop = '6px';
-                    noNew.textContent = '无新增条目，将直接保留旧书并删新。';
-                    optCard.appendChild(noNew);
-                }
+                stage.appendChild(optCard);
             }
 
-            body.appendChild(optCard);
+            body.appendChild(stage);
+
+            const statusSpan = document.createElement('span');
+            statusSpan.className = 'sts-footer-status';
+            statusSpan.textContent = checkedSources.length > 0
+                ? `保留「${baseMember.name}」${deletableSources.length > 0 ? ` · 清理 ${deletableSources.length} 本` : ''}`
+                : '请勾选至少 1 个待处理项';
 
             const actions = document.createElement('div');
             actions.className = 'sts-footer-actions';
 
-            const coexistBtn = document.createElement('button');
-            coexistBtn.type = 'button';
-            coexistBtn.className = 'sts-btn';
-            coexistBtn.textContent = isImport ? '共存导入' : '取消';
-            coexistBtn.onclick = () => { finish({ action: 'coexist' }); close(); };
-            actions.appendChild(coexistBtn);
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'sts-btn';
+            cancelBtn.textContent = isImport ? '取消' : '关闭';
+            cancelBtn.onclick = () => {
+                finish(isImport ? { action: 'cancel' } : anyApplied);
+                close();
+            };
+            actions.appendChild(cancelBtn);
 
-            if (direction === 'new_base') {
+            if (isImport) {
+                const coexistBtn = document.createElement('button');
+                coexistBtn.type = 'button';
+                coexistBtn.className = 'sts-btn';
+                coexistBtn.disabled = busy;
+                coexistBtn.textContent = '共存导入';
+                coexistBtn.onclick = () => {
+                    finish({ action: 'coexist' });
+                    close();
+                };
+                actions.appendChild(coexistBtn);
+            }
+
+            const executeGroupCommit = async ({ mergeOptions }) => {
+                if (busy || checkedSources.length === 0) return;
+                busy = true;
+                renderContent();
+                try {
+                    let finalBookData = structuredClone(baseMember.rawData);
+                    if (mergeOptions) {
+                        for (let i = 0; i < checkedSources.length; i++) {
+                            const src = checkedSources[i];
+                            const srcPrefix = `${src.id}@@`;
+                            const srcCarrySet = new Set();
+                            for (const ck of carrySet) {
+                                if (ck.startsWith(srcPrefix)) srcCarrySet.add(ck.slice(srcPrefix.length));
+                            }
+                            finalBookData = mergeWorldbookData(finalBookData, src.rawData, {
+                                direction: 'new_base',
+                                inheritSwitchState: i === 0 ? inheritSwitch : false,
+                                carryEntryUids: srcCarrySet,
+                                keepOldContentKeys: i === 0 ? keepSourceContentKeys : new Set(),
+                            });
+                        }
+                    }
+
+                    const targetSaveName = baseMember.isIncoming
+                        ? sanitizeFileName(baseMember.name, 'worldbook')
+                        : baseMember.name;
+                    if (mergeOptions || baseMember.isIncoming) {
+                        await saveWorldbookData(targetSaveName, finalBookData);
+                    }
+
+                    let deletedCount = 0;
+                    let transferredUse = false;
+                    const toDeleteNames = [];
+                    for (const delItem of deletableSources) {
+                        if (isSameResourceName(delItem.name, targetSaveName)) continue;
+                        if (relinkChars) {
+                            if (delItem.inUse) transferredUse = true;
+                            await relinkCharactersFromOldWorldToNew(delItem.name, targetSaveName);
+                        }
+                        toDeleteNames.push(delItem.name);
+                    }
+                    if (toDeleteNames.length > 0) {
+                        const delRes = await deleteWorldbooksBatch(toDeleteNames);
+                        deletedCount = delRes.okCount;
+                    } else {
+                        await refreshWorldInfoList();
+                    }
+                    anyApplied = true;
+                    notify('success', `已保留「${targetSaveName}」${deletedCount > 0 ? `并清理 ${deletedCount} 本同源世界书` : ''}`);
+
+                    if (isImport) {
+                        finish({ action: 'merged', handled: true });
+                        close();
+                        return;
+                    }
+
+                    const deletedIds = new Set(deletableSources.map(d => d.id));
+                    const remainingMembers = cl.members.filter(m => !deletedIds.has(m.id)).map(m => (
+                        m.id === baseMember.id
+                            ? buildWorldClusterMemberMeta(targetSaveName, finalBookData, {
+                                inUse: m.inUse || transferredUse,
+                                bindBadges: m.bindBadges || m.badges,
+                                bindSub: m.sub,
+                            })
+                            : m
+                    ));
+                    if (remainingMembers.length >= 2) {
+                        cl.members = remainingMembers;
+                        initClusterSelection(clusterIdx);
+                    } else {
+                        workingClusters.splice(clusterIdx, 1);
+                        if (!workingClusters.length) {
+                            finish(true);
+                            close();
+                            return;
+                        }
+                        initClusterSelection(Math.min(clusterIdx, workingClusters.length - 1));
+                    }
+                } finally {
+                    busy = false;
+                }
+                if (body.isConnected) renderContent();
+            };
+
+            if (deletableSources.length > 0) {
                 const replaceOnlyBtn = document.createElement('button');
                 replaceOnlyBtn.type = 'button';
                 replaceOnlyBtn.className = 'sts-btn sts-btn-danger';
-                replaceOnlyBtn.textContent = '纯新书删旧';
-                replaceOnlyBtn.onclick = () => {
-                    finish({
-                        action: 'replace',
-                        direction: 'new_base',
-                        newName: effNewName,
-                        newBookData: effNewData,
-                        oldName: effOldName,
-                        oldData: effOldData,
-                        inheritSwitchState: false,
-                        carryEntryUids: new Set(),
-                        keepOldContentKeys: new Set(),
-                        relinkChars,
-                    });
-                    close();
-                };
+                replaceOnlyBtn.disabled = busy;
+                replaceOnlyBtn.textContent = `仅删勾选 (${deletableSources.length})`;
+                replaceOnlyBtn.onclick = safeAsync(() => executeGroupCommit({ mergeOptions: false }), '删除重复世界书失败');
                 actions.appendChild(replaceOnlyBtn);
             }
 
             const mergeBtn = document.createElement('button');
             mergeBtn.type = 'button';
             mergeBtn.className = 'sts-btn sts-btn-primary';
-            mergeBtn.textContent = direction === 'new_base' ? '合并至新书并删旧' : '并入旧书并删新';
-            mergeBtn.onclick = () => {
-                finish({
-                    action: 'merge_and_delete',
-                    direction,
-                    newName: effNewName,
-                    newBookData: effNewData,
-                    oldName: effOldName,
-                    oldData: effOldData,
-                    inheritSwitchState: inheritSwitch,
-                    carryEntryUids: carrySet,
-                    keepOldContentKeys,
-                    carryNewEntryUids: carryNewSet,
-                    relinkChars,
-                });
-                close();
-            };
-
+            mergeBtn.disabled = busy || checkedSources.length === 0;
+            mergeBtn.textContent = deletableSources.length > 0 ? '合并并清理' : '合并至保留项';
+            mergeBtn.onclick = safeAsync(() => executeGroupCommit({ mergeOptions: true }), '合并世界书失败');
             actions.appendChild(mergeBtn);
-            footer.appendChild(actions);
+
+            footer.append(statusSpan, actions);
         };
 
         renderContent();
     });
-}
-
-async function applyWorldbookMergeDecision(decision, { isImport = true } = {}) {
-    const isOldBase = decision.direction === 'old_base';
-    const targetSaveName = isOldBase ? decision.oldName : decision.newName;
-    const redundantDeleteName = isOldBase ? decision.newName : decision.oldName;
-
-    const finalBookData = decision.action === 'merge_and_delete'
-        ? mergeWorldbookData(decision.newBookData, decision.oldData, {
-            direction: decision.direction || 'new_base',
-            inheritSwitchState: decision.inheritSwitchState,
-            carryEntryUids: decision.carryEntryUids,
-            keepOldContentKeys: decision.keepOldContentKeys,
-            carryNewEntryUids: decision.carryNewEntryUids,
-        })
-        : decision.newBookData;
-
-    const sameFile = isSameResourceName(redundantDeleteName, targetSaveName);
-    await saveWorldbookData(targetSaveName, finalBookData);
-
-    const shouldDeleteRedundant = !sameFile && !(isImport && isOldBase);
-    if (shouldDeleteRedundant) {
-        if (decision.relinkChars) {
-            await relinkCharactersFromOldWorldToNew(redundantDeleteName, targetSaveName);
-        }
-        await deleteWorldbookByName(redundantDeleteName);
-    }
-    await refreshWorldInfoList();
-    notify('success', `已更新世界书「${targetSaveName}」${shouldDeleteRedundant ? `并清理「${redundantDeleteName}」` : ''}`);
 }
 
 /**
@@ -1004,34 +1290,29 @@ async function scanWorldImportCandidates(file, settings) {
     try {
         newBookData = JSON.parse(await file.text());
     } catch {
-        return null; // 非标准 JSON 直接放行给原生处理报错
+        return null;
     }
-    // 仅处理酒馆原生格式（entries 为以 uid 为键的对象）；NovelAI / Agnai 等数组格式需原生导入流程转换，不能直接写盘
     const entries = newBookData?.entries;
     if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return null;
 
-    // 与酒馆原生导入保持一致：去掉最后一个扩展名作为世界书名
-    const newName = file.name.replace(/\.[^.]+$/, '').trim();
+    const rawBaseName = file.name.replace(/\.[^.]+$/, '').trim();
+    const newName = sanitizeFileName(rawBaseName, '');
     if (!newName) return null;
 
     const existingNames = (await fetchAllWorldbookNames()).filter(n => n !== 'Default');
-    const threshold = Number(settings.similarityThreshold) || 0.55;
+    const threshold = Math.max(0.68, Number(settings.similarityThreshold) || 0.68);
+    const fpNew = prepareWorldbookFingerprint(newBookData, newName);
     const candidates = [];
 
-    let cursor = 0;
-    const worker = async () => {
-        while (cursor < existingNames.length) {
-            const oldName = existingNames[cursor++];
-            try {
-                const oldData = await fetchSingleWorldbookData(oldName);
-                const sim = evaluateWorldbookSimilarity(newBookData, newName, oldData, oldName);
-                if (sim.isExactName || sim.score >= threshold) {
-                    candidates.push({ name: oldName, data: oldData, sim });
-                }
-            } catch {}
-        }
-    };
-    await Promise.all(Array.from({ length: Math.min(SCAN_CONCURRENCY, existingNames.length) }, worker));
+    await runBoundedPool(existingNames, async (oldName) => {
+        try {
+            const oldData = await fetchSingleWorldbookData(oldName, { allowMemoryCache: true });
+            const sim = evaluatePreparedWorldbookSimilarity(fpNew, prepareWorldbookFingerprint(oldData, oldName));
+            if (sim.isExactName || sim.score >= threshold) {
+                candidates.push({ name: oldName, data: oldData, sim });
+            }
+        } catch {}
+    }, { concurrency: SCAN_CONCURRENCY });
 
     candidates.sort((a, b) => b.sim.score - a.sim.score || a.name.localeCompare(b.name));
     return { newName, newBookData, candidates };
@@ -1043,22 +1324,45 @@ export async function processWorldImport(input, file) {
     try {
         plan = await scanWorldImportCandidates(file, settings);
     } catch (err) {
-        // 查重环节出错时绝不吞掉用户的导入，直接交还原生流程
         console.warn('[ST-Slimmer] 世界书导入查重失败，已放行原生导入:', err);
     }
     if (!plan || !plan.candidates.length) {
-        resumeNativeFileInput(input);
+        resumeNativeFileInput(input, ['change']);
         return;
     }
 
     const { newName, newBookData, candidates } = plan;
-    const decision = await openWorldbookSimilarityModal({ newName, newBookData, candidates, isImport: true });
+    let bindingIndex = null;
+    try {
+        bindingIndex = await buildWorldbookBindingIndex({ preloadShallow: false });
+    } catch {}
 
-    if (decision.action === 'coexist') {
-        resumeNativeFileInput(input);
+    const cluster = {
+        id: 'import_world_cluster',
+        title: extractSeriesDisplayName(newName),
+        reason: candidates[0].sim.reason,
+        members: [
+            buildWorldClusterMemberMeta(newName, newBookData, { isIncoming: true, id: '__incoming__' }),
+            ...candidates.map((c) => {
+                const bInfo = bindingIndex?.get(c.name);
+                const disp = bInfo ? summarizeWorldBindingDisplay(bInfo) : null;
+                return buildWorldClusterMemberMeta(c.name, c.data, {
+                    inUse: Boolean(disp?.hasAnyLink),
+                    bindBadges: disp?.badges || [],
+                    bindSub: disp?.sub || '',
+                });
+            }),
+        ],
+    };
+
+    const res = await openWorldbookGroupMergeModal({ clusters: [cluster], isImport: true });
+    if (res?.action === 'coexist') {
+        resumeNativeFileInput(input, ['change']);
         return;
     }
 
     input.value = '';
-    await applyWorldbookMergeDecision(decision, { isImport: true });
+    if (res?.handled) {
+        cachedWorldScan = null;
+    }
 }

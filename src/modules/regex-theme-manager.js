@@ -34,8 +34,12 @@ import {
 } from '../core/css-merge.js';
 import { getSettings, saveSettings } from '../core/settings.js';
 import {
+    GENERIC_ASSET_SKELETONS,
+    clusterSimilarItems,
+    diceTextSimilarity,
     evaluatePreparedThemeSimilarity,
-    evaluateThemeSimilarity,
+    extractAssetSeriesKey,
+    extractSeriesDisplayName,
     isSameResourceName,
     normalizeSkeletonName,
     prepareThemeFingerprint,
@@ -43,9 +47,14 @@ import {
 import {
     applySafeThemeVariables,
     confirmModal,
-    createCheckboxRow,
+    createCheckItem,
+    createFrameYielder,
+    createScanProgressBar,
+    formatSizeHtml,
     openModal,
     refreshAllOpenModalThemes,
+    renderManualScanStandby,
+    renderMergeGroupSelector,
     renderMultiDeleteView,
 } from '../core/ui-modal.js';
 import { fetchAllChatCompletionPresets, saveChatCompletionPreset } from './preset-manager.js';
@@ -76,7 +85,7 @@ function appendHtml(el, html) {
 }
 
 // 常见容易漏发给 AI 浪费 Token 的冗余块特征规则
-export const PROMPT_LEAK_RULES = [
+const PROMPT_LEAK_RULES = [
     {
         id: 'html_comment',
         label: 'HTML 注释 <!-- -->',
@@ -112,7 +121,7 @@ export const PROMPT_LEAK_RULES = [
     return { ...rule, testRe: new RegExp(lit.source, lit.flags) };
 });
 
-export function buildRegexGroupSignature(script) {
+function buildRegexGroupSignature(script) {
     if (!script || typeof script !== 'object') return '';
     const rawFind = String(script.findRegex || '').trim();
     if (!rawFind) return '';
@@ -128,7 +137,7 @@ export function buildRegexGroupSignature(script) {
     return `${corePattern}/${flags}@@${rep}@@${modeTag}@@${placement}@@${depthTag}`;
 }
 
-export function scoreRegexScriptQuality(script, indexInList = 0) {
+function scoreRegexScriptQuality(script, indexInList = 0) {
     let score = 0;
     const reasons = [];
 
@@ -182,10 +191,10 @@ export function scoreRegexScriptQuality(script, indexInList = 0) {
     };
 }
 
-export function detectDuplicateRegexGroups(regexList) {
+function detectDuplicateRegexGroups(regexList) {
     const list = Array.isArray(regexList) ? regexList : [];
     const bySig = new Map();
-    const bySkeleton = new Map();
+    const bySeries = new Map();
 
     list.forEach((script, idx) => {
         if (!script || typeof script !== 'object') return;
@@ -201,21 +210,66 @@ export function detectDuplicateRegexGroups(regexList) {
     for (const [, entries] of bySig) {
         if (entries.length < 2) continue;
         entries.forEach(e => alreadyGroupedIdx.add(e.idx));
-        groups.push({ matchType: '完全一致', entries });
+        groups.push({
+            title: extractSeriesDisplayName(entries[0].script.scriptName || '未命名正则'),
+            matchType: '完全一致',
+            entries,
+        });
     }
 
-    // 同骨架名（去版本号后一致）的多版本正则归为同源组，支持一键去重或双向合并
+    // 同系列名（去版本号后一致）的多版本正则归为同源组；对泛化短名（如“状态栏”“美化”）强制校验正则规则相关性，杜绝跨作者同名误归组
     list.forEach((script, idx) => {
         if (!script || typeof script !== 'object' || alreadyGroupedIdx.has(idx)) return;
-        const skel = normalizeSkeletonName(script.scriptName || '');
-        if (!skel || skel.length < 2) return;
-        if (!bySkeleton.has(skel)) bySkeleton.set(skel, []);
-        bySkeleton.get(skel).push({ script, idx });
+        const seriesKey = extractAssetSeriesKey(script.scriptName || '') || normalizeSkeletonName(script.scriptName || '');
+        if (!seriesKey || seriesKey.length < 2) return;
+        if (!bySeries.has(seriesKey)) bySeries.set(seriesKey, []);
+        bySeries.get(seriesKey).push({ script, idx });
     });
 
-    for (const [, entries] of bySkeleton) {
+    const areRegexScriptsRelated = (a, b, isGenericName) => {
+        const findA = String(a?.findRegex || '').trim();
+        const findB = String(b?.findRegex || '').trim();
+        if (findA && findA === findB) return true;
+        const findSim = (findA && findB) ? diceTextSimilarity(findA.slice(0, 240), findB.slice(0, 240)) : 0;
+        if (!isGenericName && findSim >= 0.18) return true;
+        const repA = String(a?.replaceString || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+        const repB = String(b?.replaceString || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+        const repSim = (repA && repB) ? diceTextSimilarity(repA, repB) : 0;
+        return isGenericName ? (findSim >= 0.42 || repSim >= 0.45) : (findSim >= 0.15 || repSim >= 0.22);
+    };
+
+    for (const [seriesKey, entries] of bySeries) {
         if (entries.length < 2) continue;
-        groups.push({ matchType: '同名多版本', entries });
+        const isGeneric = GENERIC_ASSET_SKELETONS.has(seriesKey) || seriesKey.length <= 2;
+        if (isGeneric) {
+            // 泛化名称组：拆分为真正规则相近的连通子组
+            const anchorUsed = new Set();
+            for (let i = 0; i < entries.length; i++) {
+                if (anchorUsed.has(i)) continue;
+                const cluster = [entries[i]];
+                for (let j = i + 1; j < entries.length; j++) {
+                    if (anchorUsed.has(j)) continue;
+                    if (areRegexScriptsRelated(entries[i].script, entries[j].script, true)) {
+                        anchorUsed.add(j);
+                        cluster.push(entries[j]);
+                    }
+                }
+                if (cluster.length >= 2) {
+                    anchorUsed.add(i);
+                    groups.push({
+                        title: extractSeriesDisplayName(cluster[0].script.scriptName || seriesKey),
+                        matchType: '同名多版本',
+                        entries: cluster,
+                    });
+                }
+            }
+        } else {
+            groups.push({
+                title: extractSeriesDisplayName(entries[0].script.scriptName || seriesKey),
+                matchType: '同名多版本',
+                entries,
+            });
+        }
     }
 
     return groups.map((grp, gIdx) => {
@@ -223,11 +277,13 @@ export function detectDuplicateRegexGroups(regexList) {
             script,
             idx,
             key: regexItemKey(script, idx),
+            sizeBytes: byteLength(`${script.findRegex || ''}${script.replaceString || ''}`),
             eval: scoreRegexScriptQuality(script, idx),
         }));
         scored.sort((a, b) => b.eval.score - a.eval.score || b.idx - a.idx);
         return {
             groupId: `grp_${gIdx}`,
+            title: grp.title,
             matchType: grp.matchType,
             recommendedKey: scored[0].key,
             items: scored,
@@ -235,7 +291,7 @@ export function detectDuplicateRegexGroups(regexList) {
     });
 }
 
-export function detectGlobalRedundantAgainstPreset(globalRegexList, presetRegexList) {
+function detectGlobalRedundantAgainstPreset(globalRegexList, presetRegexList) {
     const presetSigs = new Map();
     for (const pr of (Array.isArray(presetRegexList) ? presetRegexList : [])) {
         const sig = buildRegexGroupSignature(pr);
@@ -256,39 +312,46 @@ export function detectGlobalRedundantAgainstPreset(globalRegexList, presetRegexL
     return redundant;
 }
 
-export async function auditActiveChatPromptLeaks() {
+async function auditActiveChatPromptLeaks({ onProgress = null, shouldAbort = null } = {}) {
     const ctx = getSTContext();
     const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
     if (!chat.length) return [];
 
     const regexEngine = await safeImport('../../../../regex/engine.js');
     const getRegexedString = regexEngine?.getRegexedString;
+    const yieldIfNeeded = createFrameYielder(12);
 
     const sendable = chat.filter(m => m && !m.is_system && typeof m.mes === 'string');
-    const sentTexts = sendable.map((m, j) => {
-        if (!m.mes || typeof getRegexedString !== 'function') return m.mes;
-        try {
-            const out = getRegexedString(m.mes, m.is_user ? 1 : 2, { isPrompt: true, depth: sendable.length - 1 - j });
-            return typeof out === 'string' ? out : m.mes;
-        } catch {
-            return m.mes;
-        }
-    });
+    const stats = PROMPT_LEAK_RULES.map(() => ({ floorHits: 0, wastedBytes: 0 }));
 
-    const leaks = [];
-    for (const rule of PROMPT_LEAK_RULES) {
-        let floorHits = 0;
-        let wastedBytes = 0;
-        for (const sentText of sentTexts) {
-            if (!sentText) continue;
-            const matches = sentText.match(rule.testRe);
-            if (matches && matches.length) {
-                floorHits++;
-                wastedBytes += matches.reduce((s, x) => s + byteLength(x), 0);
+    for (let j = 0; j < sendable.length; j++) {
+        if (shouldAbort?.()) return [];
+        const m = sendable[j];
+        let outText = m.mes;
+        if (m.mes && typeof getRegexedString === 'function') {
+            try {
+                const out = getRegexedString(m.mes, m.is_user ? 1 : 2, { isPrompt: true, depth: sendable.length - 1 - j });
+                if (typeof out === 'string') outText = out;
+            } catch {}
+        }
+        if (outText) {
+            for (let r = 0; r < PROMPT_LEAK_RULES.length; r++) {
+                const matches = outText.match(PROMPT_LEAK_RULES[r].testRe);
+                if (matches && matches.length) {
+                    stats[r].floorHits++;
+                    stats[r].wastedBytes += matches.reduce((s, x) => s + byteLength(x), 0);
+                }
             }
         }
+        if (j % 25 === 0) onProgress?.(j + 1, sendable.length);
+        await yieldIfNeeded();
+    }
+
+    const leaks = [];
+    for (let r = 0; r < PROMPT_LEAK_RULES.length; r++) {
+        const { floorHits, wastedBytes } = stats[r];
         if (floorHits > 0 && wastedBytes >= 24) {
-            leaks.push({ ...rule, floorHits, wastedBytes });
+            leaks.push({ ...PROMPT_LEAK_RULES[r], floorHits, wastedBytes });
         }
     }
     return leaks;
@@ -442,6 +505,8 @@ function probeSingleImageUrl(url, timeoutMs = 3000, signal = null) {
             }
             try {
                 const ctrl = new AbortController();
+                const onParentAbort = () => ctrl.abort();
+                signal?.addEventListener?.('abort', onParentAbort, { once: true });
                 const t2 = setTimeout(() => ctrl.abort(), 1600);
                 const res = await fetch(url, {
                     method: 'HEAD',
@@ -449,7 +514,10 @@ function probeSingleImageUrl(url, timeoutMs = 3000, signal = null) {
                     credentials: 'omit',
                     referrerPolicy: 'no-referrer',
                     signal: ctrl.signal,
-                }).finally(() => clearTimeout(t2));
+                }).finally(() => {
+                    clearTimeout(t2);
+                    signal?.removeEventListener?.('abort', onParentAbort);
+                });
                 if (res.status === 404 || res.status === 410) {
                     finish('bad');
                     return;
@@ -513,9 +581,11 @@ async function probeNonImageAssetUrl(url, timeoutMs = 3000, signal = null) {
 async function probeAssetQueue(assetQueue, { ctrl, isAlive, onProgress }) {
     const hostStats = new Map();
     const getHost = (u) => { try { return new URL(u).hostname; } catch { return ''; } };
+    const yieldIfNeeded = createFrameYielder(12);
     let finished = 0;
     const total = assetQueue.length;
     let cursor = 0;
+    let lastEmitAt = 0;
 
     const worker = async () => {
         while (!ctrl.signal.aborted && cursor < assetQueue.length) {
@@ -546,12 +616,17 @@ async function probeAssetQueue(assetQueue, { ctrl, isAlive, onProgress }) {
                 }
             }
             finished++;
-            if (!ctrl.signal.aborted) onProgress?.(finished, total);
+            const now = Date.now();
+            if (!ctrl.signal.aborted && (finished === 1 || finished === total || now - lastEmitAt >= 65)) {
+                lastEmitAt = now;
+                onProgress?.(finished, total);
+            }
+            await yieldIfNeeded();
         }
     };
 
     try {
-        await Promise.all(Array.from({ length: Math.min(6, assetQueue.length) }, () => worker()));
+        await Promise.all(Array.from({ length: Math.min(5, assetQueue.length) }, () => worker()));
     } finally {
         persistUrlProbeCache();
     }
@@ -591,7 +666,7 @@ export function setPresetImportInProgress(flag) {
     }
 }
 
-export function isAnyModalOrPopupOpen() {
+function isAnyModalOrPopupOpen() {
     if (typeof document === 'undefined') return false;
     if (document.querySelector('.sts-modal-overlay, #sts-theme-tryon-pill, dialog.popup[open]')) return true;
     for (const el of document.querySelectorAll('.popup:not(dialog), #dialogue_popup')) {
@@ -808,7 +883,17 @@ async function runSilentActiveRegexGuard(seq) {
         if (touchedPreset && state.activePresetName) {
             const res = await fetchAllChatCompletionPresets();
             const p = (res?.list || []).find(x => x.name === state.activePresetName);
-            if (p?.data) await saveChatCompletionPreset(p.name, p.data);
+            if (p?.data) {
+                const nextData = {
+                    ...p.data,
+                    extensions: {
+                        ...(p.data.extensions || {}),
+                        regex_scripts: state.presetScripts,
+                    },
+                };
+                await saveChatCompletionPreset(p.name, nextData);
+                cachedRegexPresetsState = null;
+            }
         }
         if (touchedChar && state.charMeta) {
             await saveCharacterRegexList(state.charMeta, state.charMeta.scripts);
@@ -826,21 +911,10 @@ async function runSilentActiveRegexGuard(seq) {
 // 正则同源双向覆盖合并弹窗（针对同名多版本正则组 & 导入同名正则）
 // ============================================================================
 
-export function mergeTwoRegexScripts(newScript, oldScript, {
-    direction = 'new_base', // 'new_base' | 'old_base'
+function mergeTwoRegexScripts(newScript, oldScript, {
     inheritSwitchAndDepth = true,
     cssOverrides = new Map(),
-    appendNewCssBlocks = true,
 } = {}) {
-    if (direction === 'old_base') {
-        const out = structuredClone(oldScript);
-        const { newOnlyBlocks } = diffCssKeyTweaks(newScript.replaceString || '', oldScript.replaceString || '');
-        if (appendNewCssBlocks && newOnlyBlocks.length > 0 && /<style\b/i.test(out.replaceString || '')) {
-            out.replaceString = applyCssSelectedOverrides(out.replaceString, null, newOnlyBlocks);
-        }
-        return out;
-    }
-
     const out = structuredClone(newScript);
     if (inheritSwitchAndDepth) {
         if (typeof oldScript.disabled === 'boolean') out.disabled = oldScript.disabled;
@@ -848,25 +922,48 @@ export function mergeTwoRegexScripts(newScript, oldScript, {
         if (normalizeDepth(oldScript.maxDepth) !== null) out.maxDepth = oldScript.maxDepth;
         if (Array.isArray(oldScript.placement) && oldScript.placement.length) out.placement = structuredClone(oldScript.placement);
     }
-    if (cssOverrides.size > 0 && out.replaceString) {
+    if (cssOverrides.size > 0 && /<style\b/i.test(out.replaceString || '')) {
         out.replaceString = applyCssSelectedOverrides(out.replaceString, cssOverrides);
     }
     return out;
 }
 
-function openRegexBidirectionalMergeModal({ itemA, itemB, onCommit }) {
-    // 默认把列表后方（较新导入）或评分更高项作为「新」，另一项作为「旧」，支持一键互换
-    let newer = itemA.idx >= itemB.idx ? itemA : itemB;
-    let older = newer === itemA ? itemB : itemA;
-    let direction = 'new_base';
-    let inheritMeta = true;
-    let appendBlocks = true;
+function buildRegexGroupMemberMeta(item) {
+    const s = item.script || {};
+    const risk = item.eval?.risk;
+    const badges = [];
+    badges.push({ text: s.disabled ? '已禁用' : '启用中', type: s.disabled ? '' : 'good' });
+    if (s.markdownOnly) badges.push({ text: '仅显示', type: '' });
+    if (s.promptOnly) badges.push({ text: '仅发送', type: '' });
+    if (risk?.level === 'broken') badges.push({ text: risk.tag, type: 'danger' });
+    else if (risk?.level === 'warn') badges.push({ text: risk.tag, type: 'warn' });
+
+    const findPreview = String(s.findRegex || '').replace(/\s+/g, ' ').trim().slice(0, 52);
+    return {
+        id: item.key,
+        name: s.scriptName || '未命名正则',
+        sub: findPreview ? `查找：${findPreview}` : '',
+        badges,
+        sizeBytes: item.sizeBytes || byteLength(`${s.findRegex || ''}${s.replaceString || ''}`),
+        rawItem: item,
+    };
+}
+
+function openRegexGroupMergeModal({ groupTitle = '', matchType = '', items = [], onCommit }) {
+    if (!Array.isArray(items) || items.length < 2) return;
+
+    const members = items.map(buildRegexGroupMemberMeta);
+    let baseId = members[0].id;
+    const checkedIds = new Set(members.slice(1).map(m => m.id));
+    let inheritMeta = false;
+    let keepExtraCssBlocks = false;
     const pickedOverrides = new Map();
-    let overridesSeeded = false;
+    let overridesSeededForKey = '';
+    let busy = false;
 
     const { body, footer, close } = openModal({
         id: 'sts-modal-regex-merge',
-        title: '<i class="fa-solid fa-layer-group"></i><span>同名正则合并</span>',
+        title: '<i class="fa-solid fa-layer-group"></i><span>同源正则去重与合并</span>',
         size: 'wide',
     });
 
@@ -874,9 +971,41 @@ function openRegexBidirectionalMergeModal({ itemA, itemB, onCommit }) {
         body.replaceChildren();
         footer.replaceChildren();
 
-        const cssDiff = diffCssKeyTweaks(newer.script.replaceString || '', older.script.replaceString || '');
-        if (!overridesSeeded) {
-            overridesSeeded = true;
+        const baseMember = members.find(m => m.id === baseId) || members[0];
+        baseId = baseMember.id;
+        const checkedSources = members.filter(m => m.id !== baseId && checkedIds.has(m.id));
+        const primarySource = checkedSources[0] || null;
+
+        const baseReplace = baseMember.rawItem.script.replaceString || '';
+        const hasBaseStyleTag = /<style\b/i.test(baseReplace);
+        const canDiffPrimaryCss = Boolean(
+            hasBaseStyleTag && primarySource && /<style\b/i.test(primarySource.rawItem.script.replaceString || ''),
+        );
+        const seedKey = `${baseId}|${primarySource?.id || ''}`;
+        const cssDiff = canDiffPrimaryCss
+            ? diffCssKeyTweaks(baseReplace, primarySource.rawItem.script.replaceString || '')
+            : { diffs: [], oldOnlyBlocks: [], newOnlyBlocks: [] };
+
+        const mergedExtraBlocks = [];
+        if (hasBaseStyleTag && checkedSources.length > 0) {
+            const seenSel = new Set();
+            for (const src of checkedSources) {
+                const srcRep = src.rawItem.script.replaceString || '';
+                if (!/<style\b/i.test(srcRep)) continue;
+                const d = src === primarySource ? cssDiff : diffCssKeyTweaks(baseReplace, srcRep);
+                for (const blk of d.oldOnlyBlocks) {
+                    const normSel = blk.selector.replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (normSel && !seenSel.has(normSel)) {
+                        seenSel.add(normSel);
+                        mergedExtraBlocks.push(blk);
+                    }
+                }
+            }
+        }
+
+        if (overridesSeededForKey !== seedKey) {
+            overridesSeededForKey = seedKey;
+            pickedOverrides.clear();
             for (const d of cssDiff.diffs) {
                 if (d.confirmedUserEdit) {
                     pickedOverrides.set(d.key, { selector: d.selector, prop: d.prop, keepVal: d.oldVal });
@@ -884,62 +1013,64 @@ function openRegexBidirectionalMergeModal({ itemA, itemB, onCommit }) {
             }
         }
 
-        const roleBar = document.createElement('div');
-        roleBar.className = 'sts-card';
-        roleBar.innerHTML = `
-            <div class="sts-row" style="justify-content:space-between;">
-                <div style="font-size:13px;">
-                    <strong>新版</strong>：${escapeHtml(newer.script.scriptName || '未命名')} &nbsp;｜&nbsp;
-                    <strong>旧版</strong>：${escapeHtml(older.script.scriptName || '未命名')}
-                </div>
-                <button type="button" id="sts-swap-regex-role" class="sts-btn sts-btn-sm">⇄ 互换新旧</button>
-            </div>
-        `;
-        roleBar.querySelector('#sts-swap-regex-role').onclick = () => {
-            [newer, older] = [older, newer];
-            pickedOverrides.clear();
-            overridesSeeded = false;
-            render();
-        };
-        body.appendChild(roleBar);
+        const stage = document.createElement('div');
+        stage.className = 'sts-view-stage';
 
-        const dirTabs = document.createElement('div');
-        dirTabs.className = 'sts-tabs';
-        for (const [val, label] of [
-            ['new_base', '以新为主（删旧）'],
-            ['old_base', '以旧为主（删新）'],
-        ]) {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = `sts-tab ${direction === val ? 'active' : ''}`;
-            b.textContent = label;
-            b.onclick = () => { direction = val; render(); };
-            dirTabs.appendChild(b);
-        }
-        body.appendChild(dirTabs);
+        renderMergeGroupSelector(stage, {
+            clusters: [{ title: groupTitle, members }],
+            activeClusterIdx: 0,
+            reasonText: matchType || '同名多版本',
+            members,
+            baseId,
+            checkedIds,
+            onChangeBase: (nextBaseId) => {
+                baseId = nextBaseId;
+                checkedIds.clear();
+                for (const m of members) {
+                    if (m.id !== baseId) checkedIds.add(m.id);
+                }
+                render();
+            },
+            onToggleCheck: (id, nextChecked) => {
+                if (nextChecked) checkedIds.add(id);
+                else checkedIds.delete(id);
+                render();
+            },
+        });
 
-        const optCard = document.createElement('div');
-        optCard.className = 'sts-card';
+        if (checkedSources.length > 0) {
+            const optCard = document.createElement('div');
+            optCard.className = 'sts-card';
+            const checkGrid = document.createElement('div');
+            checkGrid.className = 'sts-check-grid';
+            optCard.appendChild(checkGrid);
 
-        if (direction === 'new_base') {
-            const metaRow = createCheckboxRow('继承旧版开关、深度与作用位置', inheritMeta);
+            const metaRow = createCheckItem('继承待清理项的开关、深度与作用位置', inheritMeta);
             metaRow.cb.onchange = () => { inheritMeta = metaRow.cb.checked; };
-            optCard.appendChild(metaRow.lbl);
+            checkGrid.appendChild(metaRow.lbl);
+
+            if (hasBaseStyleTag && mergedExtraBlocks.length > 0) {
+                const addRow = createCheckItem(`并入待清理项独有样式块 (${mergedExtraBlocks.length})`, keepExtraCssBlocks);
+                addRow.cb.onchange = () => { keepExtraCssBlocks = addRow.cb.checked; };
+                checkGrid.appendChild(addRow.lbl);
+            }
 
             if (cssDiff.diffs.length > 0) {
                 const sub = document.createElement('div');
                 sub.className = 'sts-section-title';
                 sub.style.marginTop = '8px';
-                sub.textContent = '样式差异（勾选保留旧值）：';
+                sub.textContent = `样式属性差异（${cssDiff.diffs.length} 项，勾选采用「${primarySource.name}」的值）`;
                 optCard.appendChild(sub);
 
                 const list = document.createElement('div');
                 list.className = 'sts-list';
-                list.style.maxHeight = '180px';
+                list.style.maxHeight = '170px';
                 for (const d of cssDiff.diffs) {
                     const row = document.createElement('label');
                     row.className = 'sts-list-item';
                     row.style.cursor = 'pointer';
+                    const cz = document.createElement('span');
+                    cz.className = 'sts-check-zone';
                     const cb = document.createElement('input');
                     cb.type = 'checkbox';
                     cb.checked = pickedOverrides.has(d.key);
@@ -947,6 +1078,7 @@ function openRegexBidirectionalMergeModal({ itemA, itemB, onCommit }) {
                         if (cb.checked) pickedOverrides.set(d.key, { selector: d.selector, prop: d.prop, keepVal: d.oldVal });
                         else pickedOverrides.delete(d.key);
                     };
+                    cz.appendChild(cb);
                     const main = document.createElement('div');
                     main.className = 'sts-list-main';
                     main.innerHTML = `
@@ -954,25 +1086,23 @@ function openRegexBidirectionalMergeModal({ itemA, itemB, onCommit }) {
                             <span class="sts-badge ${d.priority <= 1 ? 'sts-badge-warn' : ''}">${escapeHtml(d.badge)}</span>
                             <code>${escapeHtml(d.selector)} → ${escapeHtml(d.prop)}</code>
                         </div>
-                        <div class="sts-list-sub">旧：<code>${escapeHtml(d.oldVal.slice(0, 50))}</code> ｜ 新：<code>${escapeHtml(d.newVal.slice(0, 50))}</code></div>
+                        <div class="sts-list-sub">保留项：<code>${escapeHtml(d.newVal.slice(0, 48))}</code> ｜ 待清理项：<code>${escapeHtml(d.oldVal.slice(0, 48))}</code></div>
                     `;
-                    row.append(cb, main);
+                    row.append(cz, main);
                     list.appendChild(row);
                 }
                 optCard.appendChild(list);
             }
-        } else {
-            const info = document.createElement('div');
-            info.className = 'sts-hint';
-            info.textContent = '保留旧版正则与设置，删除多余新版。';
-            optCard.appendChild(info);
-            if (cssDiff.newOnlyBlocks.length > 0) {
-                const addRow = createCheckboxRow(`并入新版新增样式块 (${cssDiff.newOnlyBlocks.length})`, appendBlocks);
-                addRow.cb.onchange = () => { appendBlocks = addRow.cb.checked; };
-                optCard.appendChild(addRow.lbl);
-            }
+            stage.appendChild(optCard);
         }
-        body.appendChild(optCard);
+
+        body.appendChild(stage);
+
+        const statusSpan = document.createElement('span');
+        statusSpan.className = 'sts-footer-status';
+        statusSpan.textContent = checkedSources.length > 0
+            ? `保留「${baseMember.name}」 · 清理 ${checkedSources.length} 条`
+            : '请勾选至少 1 条待清理项';
 
         const actions = document.createElement('div');
         actions.className = 'sts-footer-actions';
@@ -981,27 +1111,51 @@ function openRegexBidirectionalMergeModal({ itemA, itemB, onCommit }) {
         cancelBtn.className = 'sts-btn';
         cancelBtn.textContent = '取消';
         cancelBtn.onclick = close;
+        actions.appendChild(cancelBtn);
+
+        const runCommit = async (withMerge) => {
+            if (busy || !checkedSources.length) return;
+            busy = true;
+            render();
+            let mergedScript = structuredClone(baseMember.rawItem.script);
+            if (withMerge && primarySource) {
+                mergedScript = mergeTwoRegexScripts(mergedScript, primarySource.rawItem.script, {
+                    inheritSwitchAndDepth: inheritMeta,
+                    cssOverrides: pickedOverrides,
+                });
+                if (keepExtraCssBlocks && mergedExtraBlocks.length > 0 && /<style\b/i.test(mergedScript.replaceString || '')) {
+                    mergedScript.replaceString = applyCssSelectedOverrides(mergedScript.replaceString, null, mergedExtraBlocks);
+                }
+            }
+            const removeIndices = checkedSources.map(s => s.rawItem.idx);
+            await onCommit({
+                keepIdx: baseMember.rawItem.idx,
+                removeIdx: removeIndices[0],
+                removeIndices,
+                mergedScript,
+            });
+            close();
+        };
+
+        if (checkedSources.length > 0) {
+            const directDelBtn = document.createElement('button');
+            directDelBtn.type = 'button';
+            directDelBtn.className = 'sts-btn sts-btn-danger';
+            directDelBtn.disabled = busy;
+            directDelBtn.textContent = `仅删勾选 (${checkedSources.length})`;
+            directDelBtn.onclick = safeAsync(() => runCommit(false), '删除重复正则失败');
+            actions.appendChild(directDelBtn);
+        }
 
         const okBtn = document.createElement('button');
         okBtn.type = 'button';
         okBtn.className = 'sts-btn sts-btn-primary';
-        okBtn.textContent = direction === 'new_base' ? '合并至新版并删旧' : '保留旧版并删新';
-        okBtn.onclick = safeAsync(async () => {
-            okBtn.disabled = true;
-            const mergedScript = mergeTwoRegexScripts(newer.script, older.script, {
-                direction,
-                inheritSwitchAndDepth: inheritMeta,
-                cssOverrides: pickedOverrides,
-                appendNewCssBlocks: appendBlocks,
-            });
-            const keepTarget = direction === 'new_base' ? newer : older;
-            const removeTarget = direction === 'new_base' ? older : newer;
-            await onCommit({ keepIdx: keepTarget.idx, removeIdx: removeTarget.idx, mergedScript });
-            close();
-        }, '正则合并失败');
+        okBtn.disabled = busy || checkedSources.length === 0;
+        okBtn.textContent = '合并并清理';
+        okBtn.onclick = safeAsync(() => runCommit(true), '正则合并失败');
+        actions.appendChild(okBtn);
 
-        actions.append(cancelBtn, okBtn);
-        footer.appendChild(actions);
+        footer.append(statusSpan, actions);
     };
 
     render();
@@ -1041,107 +1195,116 @@ function createKeyCheckbox(keySet, key, onToggle) {
     return cb;
 }
 
+let cachedRegexPresetsState = null;
+
 /**
- * 原地渲染「正则分域查重、前端外链/字体阻塞体检与高危回溯排查」视图
+ * 原地渲染「正则分域查重、前端外链/字体阻塞体检与高危回溯排查」视图（首次手动触发 + 实时进度条）
  */
-export async function renderRegexCleanupView(body, footer, { onClose, initialTab = 'global' } = {}) {
-    body.innerHTML = `<div class="sts-view-stage sts-empty">正在扫描正则配置…</div>`;
+export async function renderRegexCleanupView(body, footer, { onClose, initialTab = 'global', forceScan = false } = {}) {
     footer.replaceChildren();
-
     const ctx = getSTContext();
-    let presets = [];
-    let activePresetName = '';
-    try {
-        const res = await fetchAllChatCompletionPresets();
-        presets = Array.isArray(res?.list) ? res.list : [];
-        activePresetName = res?.activeName || '';
-    } catch {}
-    if (!body.isConnected) return;
-    const presetsWithRegex = presets.filter(p => Array.isArray(p.data?.extensions?.regex_scripts) && p.data.extensions.regex_scripts.length > 0);
-
-    let scopeTab = initialTab || 'global'; // 'global' | 'global_vs_preset' | 'preset_internal' | 'assets' | 'health'
-    let selectedPresetName = presetsWithRegex.find(p => p.name === activePresetName)?.name || presetsWithRegex[0]?.name || '';
-    const toDeleteKeys = new Set();
-    let renderSeq = 0;
-    let busy = false;
+    let standbyAbort = null;
     let assetScanCtrl = null;
+    let healthAborted = false;
 
-    body.replaceChildren();
-    const stage = document.createElement('div');
-    stage.className = 'sts-view-stage';
+    const mountActiveRegexManager = (presets, activePresetName) => {
+        if (!body.isConnected) return;
+        const presetsWithRegex = presets.filter(p => Array.isArray(p.data?.extensions?.regex_scripts) && p.data.extensions.regex_scripts.length > 0);
 
-    const tabs = document.createElement('div');
-    tabs.className = 'sts-tabs';
-    const tabDefs = [
-        ['global', '全局查重'],
-        ['global_vs_preset', '预设残留'],
-        ['preset_internal', '预设内查重'],
-        ['assets', '外链/字体'],
-        ['health', '异常/回溯'],
-    ];
-    for (const [val, label] of tabDefs) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = `sts-tab ${scopeTab === val ? 'active' : ''}`;
-        b.textContent = label;
-        b.onclick = () => {
-            if (busy) return;
+        let scopeTab = initialTab || 'global';
+        let selectedPresetName = presetsWithRegex.find(p => p.name === activePresetName)?.name || presetsWithRegex[0]?.name || '';
+        const toDeleteKeys = new Set();
+        let renderSeq = 0;
+        let busy = false;
+
+        body.replaceChildren();
+        footer.replaceChildren();
+        const stage = document.createElement('div');
+        stage.className = 'sts-view-stage';
+
+        const topBar = document.createElement('div');
+        topBar.className = 'sts-row';
+        topBar.style.cssText = 'justify-content:space-between;align-items:center;margin:0 0 8px;gap:6px;';
+
+        const tabs = document.createElement('div');
+        tabs.className = 'sts-tabs';
+        tabs.style.cssText = 'margin-bottom:0;flex:1 1 auto;';
+        const tabDefs = [
+            ['global', '全局查重'],
+            ['global_vs_preset', '预设残留'],
+            ['preset_internal', '预设内查重'],
+            ['assets', '外链/字体'],
+            ['health', '异常/回溯'],
+        ];
+        for (const [val, label] of tabDefs) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = `sts-tab ${scopeTab === val ? 'active' : ''}`;
+            b.textContent = label;
+            b.onclick = () => {
+                if (busy) return;
+                assetScanCtrl?.abort();
+                healthAborted = true;
+                viewProg.hide();
+                scopeTab = val;
+                toDeleteKeys.clear();
+                for (const c of tabs.children) c.classList.remove('active');
+                b.classList.add('active');
+                renderView();
+            };
+            tabs.appendChild(b);
+        }
+
+        const rescanBtn = document.createElement('button');
+        rescanBtn.type = 'button';
+        rescanBtn.className = 'sts-btn sts-btn-sm';
+        rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
+        rescanBtn.onclick = () => {
             assetScanCtrl?.abort();
-            scopeTab = val;
-            toDeleteKeys.clear();
-            for (const c of tabs.children) c.classList.remove('active');
-            b.classList.add('active');
-            renderView();
+            healthAborted = true;
+            cachedRegexPresetsState = null;
+            renderRegexCleanupView(body, footer, { onClose, initialTab: scopeTab, forceScan: true });
         };
-        tabs.appendChild(b);
-    }
 
-    const contentWrap = document.createElement('div');
-    stage.append(tabs, contentWrap);
-    body.appendChild(stage);
+        topBar.append(tabs, rescanBtn);
 
-    const statusSpan = document.createElement('span');
-    statusSpan.className = 'sts-footer-status';
-    const footerActions = document.createElement('div');
-    footerActions.className = 'sts-footer-actions';
+        const viewProg = createScanProgressBar();
+        const contentWrap = document.createElement('div');
+        stage.append(topBar, viewProg.el, contentWrap);
+        body.appendChild(stage);
 
-    const autoPickBtn = document.createElement('button');
-    autoPickBtn.type = 'button';
-    autoPickBtn.className = 'sts-btn sts-btn-sm';
-    autoPickBtn.textContent = '勾选多余项';
+        const statusSpan = document.createElement('span');
+        statusSpan.className = 'sts-footer-status';
+        const footerActions = document.createElement('div');
+        footerActions.className = 'sts-footer-actions';
 
-    const stripUrlsBtn = document.createElement('button');
-    stripUrlsBtn.type = 'button';
-    stripUrlsBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
-    stripUrlsBtn.style.display = 'none';
-    stripUrlsBtn.textContent = '剥离坏链';
-    stripUrlsBtn.title = '保留排版，仅移除选中正则里的失效/阻塞外链';
+        const autoPickBtn = document.createElement('button');
+        autoPickBtn.type = 'button';
+        autoPickBtn.className = 'sts-btn sts-btn-sm';
+        autoPickBtn.textContent = '勾选多余项';
 
-    const disableSelBtn = document.createElement('button');
-    disableSelBtn.type = 'button';
-    disableSelBtn.className = 'sts-btn sts-btn-sm';
-    disableSelBtn.style.display = 'none';
-    disableSelBtn.textContent = '禁用勾选';
+        const stripUrlsBtn = document.createElement('button');
+        stripUrlsBtn.type = 'button';
+        stripUrlsBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
+        stripUrlsBtn.style.display = 'none';
+        stripUrlsBtn.textContent = '剥离坏链';
+        stripUrlsBtn.title = '保留排版，仅移除选中正则里的失效/阻塞外链';
 
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'sts-btn';
-    closeBtn.textContent = '关闭';
-    closeBtn.onclick = () => {
-        assetScanCtrl?.abort();
-        onClose?.();
-    };
+        const disableSelBtn = document.createElement('button');
+        disableSelBtn.type = 'button';
+        disableSelBtn.className = 'sts-btn sts-btn-sm';
+        disableSelBtn.style.display = 'none';
+        disableSelBtn.textContent = '禁用勾选';
 
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'sts-btn sts-btn-danger';
-    delBtn.disabled = true;
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'sts-btn sts-btn-danger';
+        delBtn.disabled = true;
 
-    footerActions.append(autoPickBtn, stripUrlsBtn, disableSelBtn, closeBtn, delBtn);
-    footer.append(statusSpan, footerActions);
+        footerActions.append(autoPickBtn, stripUrlsBtn, disableSelBtn, delBtn);
+        footer.append(statusSpan, footerActions);
 
-    // 跨作用域条目表（供 assets 与 health 页按统一复合键批量禁用/剥离/删除）
-    let scopedEntryLookup = new Map(); // compositeKey -> { scope: 'global'|'preset'|'char', presetObj?, charMeta?, script, idx }
+        let scopedEntryLookup = new Map();
 
     function updateFooterCount() {
         const cnt = toDeleteKeys.size;
@@ -1201,12 +1364,8 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         await markCurrentRegexStateScanned();
     }
 
-    function renderDuplicateGroupsUI(groups, scopeNoticeHtml, onCommitPairMerge) {
+    function renderDuplicateGroupsUI(groups, _scopeNoticeHtml, onCommitGroupMerge) {
         contentWrap.replaceChildren();
-        const notice = document.createElement('div');
-        notice.className = 'sts-alert';
-        notice.innerHTML = scopeNoticeHtml;
-        contentWrap.appendChild(notice);
 
         if (!groups.length) {
             appendEmptyCard('当前作用域内无重复正则');
@@ -1216,6 +1375,7 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         }
 
         autoPickBtn.style.display = '';
+        autoPickBtn.textContent = '勾选每组其余项';
         autoPickBtn.onclick = () => {
             toDeleteKeys.clear();
             for (const g of groups) {
@@ -1228,59 +1388,91 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
 
         for (const grp of groups) {
             const card = document.createElement('div');
-            card.className = 'sts-card';
+            card.className = 'sts-card sts-dup-group-card';
             const head = document.createElement('div');
             head.className = 'sts-row';
             head.style.justifyContent = 'space-between';
-            head.innerHTML = `<div class="sts-section-title" style="margin:0;">重复组（${grp.items.length} 条）· <span class="sts-hint" style="font-weight:400;">${escapeHtml(grp.matchType)}</span></div>`;
+            head.innerHTML = `
+                <div class="sts-row" style="gap:6px;">
+                    <span class="sts-section-title" style="margin:0;">${escapeHtml(grp.title || '重复组')}</span>
+                    <span class="sts-badge ${grp.matchType === '完全一致' ? 'sts-badge-em' : ''}">${escapeHtml(grp.matchType)} · ${grp.items.length}</span>
+                </div>
+            `;
 
-            // 同名多版本组提供「🔄 双向合并」按钮
-            if (grp.items.length >= 2 && typeof onCommitPairMerge === 'function') {
-                const mergePairBtn = document.createElement('button');
-                mergePairBtn.type = 'button';
-                mergePairBtn.className = 'sts-btn sts-btn-sm';
-                mergePairBtn.textContent = '双向合并';
-                mergePairBtn.onclick = () => {
-                    openRegexBidirectionalMergeModal({
-                        itemA: grp.items[0],
-                        itemB: grp.items[1],
-                        onCommit: onCommitPairMerge,
+            if (grp.items.length >= 2 && typeof onCommitGroupMerge === 'function') {
+                const mergeGroupBtn = document.createElement('button');
+                mergeGroupBtn.type = 'button';
+                mergeGroupBtn.className = 'sts-btn sts-btn-sm';
+                mergeGroupBtn.innerHTML = '<i class="fa-solid fa-layer-group"></i><span>对比合并</span>';
+                mergeGroupBtn.onclick = () => {
+                    openRegexGroupMergeModal({
+                        groupTitle: grp.title,
+                        matchType: grp.matchType,
+                        items: grp.items,
+                        onCommit: onCommitGroupMerge,
                     });
                 };
-                head.appendChild(mergePairBtn);
+                head.appendChild(mergeGroupBtn);
             }
             card.appendChild(head);
 
+            const listEl = document.createElement('div');
+            listEl.className = 'sts-list';
+
             for (const item of grp.items) {
-                const isRec = item.key === grp.recommendedKey;
+                const s = item.script;
                 const risk = item.eval.risk;
-                const boxWrap = document.createElement('div');
-                boxWrap.style.cssText = 'border-top:1px solid var(--sts-border);padding:7px 0;';
+                const row = document.createElement('div');
+                row.className = `sts-list-item ${toDeleteKeys.has(item.key) ? 'is-selected' : ''}`.trim();
 
-                const lbl = document.createElement('label');
-                lbl.className = 'sts-row';
-                lbl.style.cursor = 'pointer';
+                const checkZone = document.createElement('label');
+                checkZone.className = 'sts-check-zone';
+                checkZone.onclick = (e) => e.stopPropagation();
+                const cb = createKeyCheckbox(toDeleteKeys, item.key, () => {
+                    row.classList.toggle('is-selected', toDeleteKeys.has(item.key));
+                    updateFooterCount();
+                });
+                checkZone.appendChild(cb);
 
-                const cb = createKeyCheckbox(toDeleteKeys, item.key, updateFooterCount);
                 const riskBadge = risk?.level === 'broken'
                     ? `<span class="sts-badge sts-badge-danger">${escapeHtml(risk.tag)}</span>`
                     : (risk?.level === 'warn' ? `<span class="sts-badge sts-badge-warn">${escapeHtml(risk.tag)}</span>` : '');
 
-                const titleHtml = document.createElement('span');
-                titleHtml.className = 'sts-list-title';
-                titleHtml.innerHTML = `
-                    <span>${escapeHtml(item.script.scriptName || '未命名正则')}</span>
-                    ${isRec ? `<span class="sts-badge sts-badge-good" title="${escapeHtml(item.eval.reasonText)}">推荐</span>` : `<span class="sts-badge">评分 ${item.eval.score}</span>`}
-                    ${riskBadge}
+                const main = document.createElement('div');
+                main.className = 'sts-list-main';
+                main.innerHTML = `
+                    <div class="sts-list-title">
+                        <span>${escapeHtml(s.scriptName || '未命名正则')}</span>
+                        <span class="sts-badge ${s.disabled ? '' : 'sts-badge-good'}">${s.disabled ? '已禁用' : '启用中'}</span>
+                        ${s.markdownOnly ? '<span class="sts-badge">仅显示</span>' : ''}
+                        ${s.promptOnly ? '<span class="sts-badge">仅发送</span>' : ''}
+                        ${riskBadge}
+                    </div>
                 `;
-                lbl.append(cb, titleHtml);
 
                 const detailFold = document.createElement('details');
-                detailFold.innerHTML = `<summary class="sts-hint">查看详情</summary>${formatRegexDetailHtml(item.script)}`;
+                detailFold.style.marginTop = '2px';
+                detailFold.onclick = (e) => e.stopPropagation();
+                detailFold.innerHTML = `<summary class="sts-hint">规则详情</summary>${formatRegexDetailHtml(s)}`;
+                main.appendChild(detailFold);
 
-                boxWrap.append(lbl, detailFold);
-                card.appendChild(boxWrap);
+                row.style.cursor = 'pointer';
+                row.onclick = () => {
+                    cb.checked = !cb.checked;
+                    cb.dispatchEvent(new Event('change'));
+                };
+
+                const sizeCol = document.createElement('div');
+                sizeCol.className = 'sts-item-size';
+                const sizeMain = document.createElement('div');
+                sizeMain.className = 'sts-item-size-main';
+                sizeMain.innerHTML = formatSizeHtml(formatBytes(item.sizeBytes || 0));
+                sizeCol.appendChild(sizeMain);
+
+                row.append(checkZone, main, sizeCol);
+                listEl.appendChild(row);
             }
+            card.appendChild(listEl);
             contentWrap.appendChild(card);
         }
         updateFooterCount();
@@ -1421,17 +1613,21 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
 
             const ctrl = new AbortController();
             assetScanCtrl = ctrl;
-            probeBtn.textContent = `停止 (0/${queue.length})`;
+            probeBtn.textContent = '停止';
+            viewProg.show(`检测外链 0/${queue.length}`, () => ctrl.abort());
+            viewProg.update(0, queue.length);
             try {
                 await probeAssetQueue(queue, {
                     ctrl,
                     isAlive: () => toolBar.isConnected && scopeTab === 'assets',
                     onProgress: (done, total) => {
                         probeBtn.textContent = `停止 (${done}/${total})`;
+                        viewProg.update(done, total, `检测外链 ${done}/${total}`);
                     },
                 });
             } finally {
                 if (assetScanCtrl === ctrl) assetScanCtrl = null;
+                viewProg.hide();
             }
             if (toolBar.isConnected && scopeTab === 'assets') renderAssetsTab();
         }, '前端外链体检异常');
@@ -1448,9 +1644,17 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
             const fontCnt = r.assets.filter(a => a.kind === 'font').length;
             const imgCnt = r.assets.filter(a => a.kind === 'image').length;
             const row = document.createElement('div');
-            row.className = 'sts-list-item';
+            row.className = `sts-list-item ${toDeleteKeys.has(r.cKey) ? 'is-selected' : ''}`.trim();
 
-            const cb = createKeyCheckbox(toDeleteKeys, r.cKey, updateFooterCount);
+            const checkZone = document.createElement('label');
+            checkZone.className = 'sts-check-zone';
+            checkZone.onclick = (e) => e.stopPropagation();
+            const cb = createKeyCheckbox(toDeleteKeys, r.cKey, () => {
+                row.classList.toggle('is-selected', toDeleteKeys.has(r.cKey));
+                updateFooterCount();
+            });
+            checkZone.appendChild(cb);
+
             const main = document.createElement('div');
             main.className = 'sts-list-main';
 
@@ -1484,7 +1688,7 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
                     <div class="sts-hint" style="margin-top:4px;word-break:break-all;">${urlLines}</div>
                 </details>
             `;
-            row.append(cb, main);
+            row.append(checkZone, main);
             listCard.appendChild(row);
         }
         contentWrap.appendChild(listCard);
@@ -1496,18 +1700,32 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         autoPickBtn.style.display = 'none';
         stripUrlsBtn.style.display = 'none';
         disableSelBtn.style.display = '';
+        healthAborted = false;
 
         if (presetsWithRegex.length > 0) {
             contentWrap.appendChild(renderPresetPickerBar());
         }
 
+        const yieldIfNeeded = createFrameYielder(12);
         const allScoped = collectAllScopedRegexEntries();
         const riskyItems = [];
-        for (const entry of allScoped) {
+        const totalScoped = Math.max(1, allScoped.length);
+        viewProg.show(`排查回溯风险 0/${allScoped.length}`, () => { healthAborted = true; });
+
+        for (let i = 0; i < allScoped.length; i++) {
+            if (healthAborted || seq !== renderSeq || !contentWrap.isConnected) {
+                viewProg.hide();
+                return;
+            }
+            const entry = allScoped[i];
             const risk = analyzeRegexScriptRisk(entry.script, { runMicroBench: !entry.script.disabled });
             if (risk.level === 'broken' || (risk.level === 'warn' && !entry.script.disabled)) {
                 riskyItems.push({ ...entry, risk });
             }
+            if (i % 15 === 0 || i === allScoped.length - 1) {
+                viewProg.update(i + 1, totalScoped, `排查回溯风险 ${i + 1}/${allScoped.length}`);
+            }
+            await yieldIfNeeded();
         }
 
         const riskCard = document.createElement('div');
@@ -1517,10 +1735,16 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
             appendHtml(riskCard, `<div style="font-size:13px;color:var(--sts-good);">未发现语法报错或高危回溯正则。</div>`);
         } else {
             for (const item of riskyItems) {
-                const row = document.createElement('label');
-                row.className = 'sts-list-item';
-                row.style.cursor = 'pointer';
-                const cb = createKeyCheckbox(toDeleteKeys, item.cKey, updateFooterCount);
+                const row = document.createElement('div');
+                row.className = `sts-list-item ${toDeleteKeys.has(item.cKey) ? 'is-selected' : ''}`.trim();
+                const checkZone = document.createElement('label');
+                checkZone.className = 'sts-check-zone';
+                checkZone.onclick = (e) => e.stopPropagation();
+                const cb = createKeyCheckbox(toDeleteKeys, item.cKey, () => {
+                    row.classList.toggle('is-selected', toDeleteKeys.has(item.cKey));
+                    updateFooterCount();
+                });
+                checkZone.appendChild(cb);
                 const isBroken = item.risk.level === 'broken';
                 const main = document.createElement('div');
                 main.className = 'sts-list-main';
@@ -1532,7 +1756,7 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
                     </div>
                     <div class="sts-list-sub">${escapeHtml(item.risk.detail)} · <code>${escapeHtml((item.script.findRegex || '(空)').slice(0, 90))}</code></div>
                 `;
-                row.append(cb, main);
+                row.append(checkZone, main);
                 riskCard.appendChild(row);
             }
         }
@@ -1545,9 +1769,16 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         leakCard.innerHTML = `<div class="sts-section-title">当前聊天漏发标签</div>`;
         let leaks = [];
         try {
-            leaks = await auditActiveChatPromptLeaks();
+            if (ctx?.chat?.length) {
+                viewProg.update(0, ctx.chat.length, `检测聊天漏发标签 0/${ctx.chat.length}`);
+            }
+            leaks = await auditActiveChatPromptLeaks({
+                shouldAbort: () => healthAborted || seq !== renderSeq || !contentWrap.isConnected,
+                onProgress: (done, tot) => viewProg.update(done, tot, `检测聊天漏发标签 ${done}/${tot}`),
+            });
         } catch {}
-        if (seq !== renderSeq || !contentWrap.isConnected) return;
+        viewProg.hide();
+        if (healthAborted || seq !== renderSeq || !contentWrap.isConnected) return;
 
         if (!ctx?.chat?.length) {
             appendHtml(leakCard, `<div class="sts-hint">进入聊天后可检测。</div>`);
@@ -1634,14 +1865,17 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
             const globals = getGlobalRegexArray();
             renderDuplicateGroupsUI(
                 detectDuplicateRegexGroups(globals),
-                `扫描 <strong>全局正则（${globals.length} 条）</strong>，不含预设正则。`,
-                async ({ keepIdx, removeIdx, mergedScript }) => {
+                '',
+                async ({ keepIdx, removeIdx, removeIndices, mergedScript }) => {
                     globals[keepIdx] = mergedScript;
-                    globals.splice(removeIdx, 1);
+                    const toRemove = (Array.isArray(removeIndices) && removeIndices.length ? [...removeIndices] : [removeIdx])
+                        .filter(i => Number.isInteger(i) && i !== keepIdx)
+                        .sort((a, b) => b - a);
+                    for (const idx of toRemove) globals.splice(idx, 1);
                     toDeleteKeys.clear();
                     ctx?.saveSettingsDebounced?.();
                     await markCurrentRegexStateScanned();
-                    notify('success', '已合并同名全局正则并清理多余项');
+                    notify('success', `已保留选中正则并清理 ${toRemove.length} 条重复项`);
                     renderView();
                 },
             );
@@ -1663,17 +1897,20 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         if (scopeTab === 'preset_internal') {
             renderDuplicateGroupsUI(
                 detectDuplicateRegexGroups(presetScripts),
-                `检查预设 <strong>${escapeHtml(targetPreset.name)}</strong> 内部 ${presetScripts.length} 条绑定正则。`,
-                async ({ keepIdx, removeIdx, mergedScript }) => {
+                '',
+                async ({ keepIdx, removeIdx, removeIndices, mergedScript }) => {
                     const nextArr = presetScripts.slice();
                     nextArr[keepIdx] = mergedScript;
-                    nextArr.splice(removeIdx, 1);
+                    const toRemove = (Array.isArray(removeIndices) && removeIndices.length ? [...removeIndices] : [removeIdx])
+                        .filter(i => Number.isInteger(i) && i !== keepIdx)
+                        .sort((a, b) => b - a);
+                    for (const idx of toRemove) nextArr.splice(idx, 1);
                     toDeleteKeys.clear();
                     const newData = { ...targetPreset.data, extensions: { ...targetPreset.data.extensions, regex_scripts: nextArr } };
                     await saveChatCompletionPreset(targetPreset.name, newData);
                     targetPreset.data = newData;
                     await markCurrentRegexStateScanned();
-                    notify('success', '已合并预设内同名正则并清理多余项');
+                    notify('success', `已保留选中正则并清理 ${toRemove.length} 条重复项`);
                     renderView();
                 },
             );
@@ -1685,11 +1922,6 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         contentWrap.appendChild(renderPresetPickerBar());
         const crossRedundant = detectGlobalRedundantAgainstPreset(getGlobalRegexArray(), presetScripts);
 
-        const tip = document.createElement('div');
-        tip.className = 'sts-alert sts-alert-warn';
-        tip.innerHTML = `仅清理<strong>全局正则</strong>中已被预设「${escapeHtml(targetPreset.name)}」自带正则覆盖的重复项。`;
-        contentWrap.appendChild(tip);
-
         if (!crossRedundant.length) {
             appendEmptyCard('全局正则中无此预设的重复残留。');
             autoPickBtn.style.display = 'none';
@@ -1698,26 +1930,56 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         }
 
         autoPickBtn.style.display = '';
+        autoPickBtn.textContent = '全选残留项';
         autoPickBtn.onclick = () => {
             toDeleteKeys.clear();
             for (const r of crossRedundant) toDeleteKeys.add(r.key);
             renderView();
         };
 
+        const listCard = document.createElement('div');
+        listCard.className = 'sts-list';
         for (const r of crossRedundant) {
-            const card = document.createElement('div');
-            card.className = 'sts-card';
-            const lbl = document.createElement('label');
-            lbl.className = 'sts-row';
-            lbl.style.cursor = 'pointer';
-            const cb = createKeyCheckbox(toDeleteKeys, r.key, updateFooterCount);
-            const span = document.createElement('span');
-            span.className = 'sts-list-title';
-            span.innerHTML = `<span>[全局残留] ${escapeHtml(r.globalScript.scriptName || '未命名')}</span><span class="sts-badge sts-badge-good">预设已自带</span>`;
-            lbl.append(cb, span);
-            card.appendChild(lbl);
-            contentWrap.appendChild(card);
+            const s = r.globalScript;
+            const row = document.createElement('div');
+            row.className = `sts-list-item ${toDeleteKeys.has(r.key) ? 'is-selected' : ''}`.trim();
+
+            const checkZone = document.createElement('label');
+            checkZone.className = 'sts-check-zone';
+            checkZone.onclick = (e) => e.stopPropagation();
+            const cb = createKeyCheckbox(toDeleteKeys, r.key, () => {
+                row.classList.toggle('is-selected', toDeleteKeys.has(r.key));
+                updateFooterCount();
+            });
+            checkZone.appendChild(cb);
+
+            const main = document.createElement('div');
+            main.className = 'sts-list-main';
+            main.innerHTML = `
+                <div class="sts-list-title">
+                    <span>${escapeHtml(s.scriptName || '未命名')}</span>
+                    <span class="sts-badge sts-badge-good">预设已自带</span>
+                </div>
+                <div class="sts-list-sub">全局残留 · 已被「${escapeHtml(targetPreset.name)}」内置同名规则覆盖</div>
+            `;
+
+            const sizeBytes = byteLength(`${s.findRegex || ''}${s.replaceString || ''}`);
+            const sizeCol = document.createElement('div');
+            sizeCol.className = 'sts-item-size';
+            const sizeMain = document.createElement('div');
+            sizeMain.className = 'sts-item-size-main';
+            sizeMain.innerHTML = formatSizeHtml(formatBytes(sizeBytes));
+            sizeCol.appendChild(sizeMain);
+
+            row.style.cursor = 'pointer';
+            row.onclick = () => {
+                cb.checked = !cb.checked;
+                cb.dispatchEvent(new Event('change'));
+            };
+            row.append(checkZone, main, sizeCol);
+            listCard.appendChild(row);
         }
+        contentWrap.appendChild(listCard);
         updateFooterCount();
     }
 
@@ -1825,19 +2087,84 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         }
     }, '删除正则失败');
 
-    renderView();
-    return () => { assetScanCtrl?.abort(); };
+        renderView();
+    };
+
+    const readDomPresetListInfo = () => {
+        if (typeof document === 'undefined') return null;
+        const sel = document.getElementById('settings_preset_openai');
+        if (!(sel instanceof HTMLSelectElement)) return null;
+        const active = sel.options[sel.selectedIndex]?.textContent?.trim() || '';
+        const names = [...sel.options].map(o => o.textContent?.trim() || '').filter(Boolean);
+        return { active, listSig: names.join('\0') };
+    };
+
+    const domPresetInfo = readDomPresetListInfo();
+    if (cachedRegexPresetsState && domPresetInfo && cachedRegexPresetsState.listSig && cachedRegexPresetsState.listSig !== domPresetInfo.listSig) {
+        cachedRegexPresetsState = null;
+    }
+
+    if (cachedRegexPresetsState && !forceScan) {
+        const liveActive = domPresetInfo?.active || cachedRegexPresetsState.activePresetName;
+        cachedRegexPresetsState.activePresetName = liveActive;
+        mountActiveRegexManager(cachedRegexPresetsState.presets, liveActive);
+        return () => {
+            assetScanCtrl?.abort();
+            healthAborted = true;
+        };
+    }
+
+    const globalCnt = getGlobalRegexArray().length;
+    const ctrl = renderManualScanStandby(body, {
+        summaryHtml: `<b>${globalCnt}</b> 条全局正则`,
+        buttonText: '扫描正则与查重',
+        buttonIcon: 'fa-magnifying-glass',
+        onStart: async ({ progress, shouldAbort }) => {
+            progress.setIndeterminate('读取预设绑定正则…');
+            let presets = [];
+            let activePresetName = '';
+            try {
+                const res = await fetchAllChatCompletionPresets();
+                presets = Array.isArray(res?.list) ? res.list : [];
+                activePresetName = res?.activeName || '';
+            } catch {}
+            if (shouldAbort()) return;
+            const curDom = readDomPresetListInfo();
+            cachedRegexPresetsState = {
+                presets,
+                activePresetName: curDom?.active || activePresetName,
+                listSig: curDom?.listSig || '',
+            };
+            mountActiveRegexManager(presets, cachedRegexPresetsState.activePresetName);
+        },
+    });
+    standbyAbort = ctrl.abort;
+    if (forceScan) ctrl.trigger();
+
+    return () => {
+        standbyAbort?.();
+        assetScanCtrl?.abort();
+        healthAborted = true;
+    };
 }
 
 export async function openRegexCleanupModal(initialTab = 'global') {
+    let closed = false;
     let cleanup = null;
     const { body, footer, close } = openModal({
         id: 'sts-modal-regex',
         title: '<i class="fa-solid fa-code"></i><span>正则查重与体检</span>',
         size: 'wide',
-        onClose: () => { try { cleanup?.(); } catch {} },
+        onClose: () => {
+            closed = true;
+            try { cleanup?.(); } catch {}
+        },
     });
     cleanup = await renderRegexCleanupView(body, footer, { onClose: close, initialTab });
+    if (closed) {
+        try { cleanup?.(); } catch {}
+    }
+    return { close };
 }
 
 // ============================================================================
@@ -1881,7 +2208,7 @@ async function fetchAllUiThemes({ useCache = false } = {}) {
     return { themes, activeTheme };
 }
 
-export async function saveUiThemeData(themeObj) {
+async function saveUiThemeData(themeObj) {
     if (!themeObj?.name) throw new Error('美化主题缺少名称');
     await apiPost('/api/themes/save', themeObj);
     recordCssBaseline(themeObj.name, themeObj.custom_css || '');
@@ -1923,7 +2250,7 @@ async function deleteUiThemeByName(name) {
             if (wasSelected && sel.options.length > 0) {
                 sel.selectedIndex = 0;
                 applyTavernThemeByName(sel.value);
-                document.querySelectorAll('.sts-modal-overlay').forEach(applySafeThemeVariables);
+                refreshAllOpenModalThemes();
             }
         }
     }
@@ -1945,12 +2272,17 @@ function computeCrc32(bytes) {
     return (crc ^ 0xffffffff) >>> 0;
 }
 
-export function buildSimpleZipBytes(files) {
+function buildSimpleZipBytes(files) {
     const enc = new TextEncoder();
     const localParts = [];
     const cdParts = [];
     let offset = 0;
     let cdSize = 0;
+
+    const now = new Date();
+    const dosYear = Math.max(0, Math.min(127, now.getFullYear() - 1980));
+    const dosDate = (dosYear << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+    const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
 
     for (const f of files) {
         const nameBytes = enc.encode(f.name);
@@ -1961,6 +2293,8 @@ export function buildSimpleZipBytes(files) {
         lh.setUint32(0, 0x04034b50, true);
         lh.setUint16(4, 20, true);
         lh.setUint16(6, 0x0800, true);
+        lh.setUint16(10, dosTime, true);
+        lh.setUint16(12, dosDate, true);
         lh.setUint32(14, crc, true);
         lh.setUint32(18, dataBytes.length, true);
         lh.setUint32(22, dataBytes.length, true);
@@ -1972,6 +2306,8 @@ export function buildSimpleZipBytes(files) {
         cd.setUint16(4, 20, true);
         cd.setUint16(6, 20, true);
         cd.setUint16(8, 0x0800, true);
+        cd.setUint16(12, dosTime, true);
+        cd.setUint16(14, dosDate, true);
         cd.setUint32(16, crc, true);
         cd.setUint32(20, dataBytes.length, true);
         cd.setUint32(24, dataBytes.length, true);
@@ -2061,25 +2397,13 @@ function applyTavernThemeByName(targetName) {
 }
 
 /**
- * 合并两套同源美化主题的数据（支持「以新为主保留旧常驻/变量/面板参数」与「以旧为主仅补新增样式块」）
+ * 合并同源美化主题的数据（以保留基准为主，选择性沿用旧面板参数、属性差异与勾选来源的独有 CSS 块）
  */
-export function mergeUiThemeData(newTheme, oldTheme, {
-    direction = 'new_base', // 'new_base' | 'old_base'
+function mergeUiThemeData(newTheme, oldTheme, {
     keepOldPanelProps = false,
     cssOverrides = new Map(),
-    keepOldExtraBlocks = false,
-    appendNewExtraBlocks = true,
+    extraOldBlocks = [],
 } = {}) {
-    const cssDiff = diffCssKeyTweaks(newTheme?.custom_css || '', oldTheme?.custom_css || '', oldTheme?.name || '');
-
-    if (direction === 'old_base') {
-        const out = structuredClone(oldTheme);
-        if (appendNewExtraBlocks && cssDiff.newOnlyBlocks.length > 0) {
-            out.custom_css = applyCssSelectedOverrides(out.custom_css || '', null, cssDiff.newOnlyBlocks);
-        }
-        return out;
-    }
-
     const out = structuredClone(newTheme);
     if (keepOldPanelProps && oldTheme) {
         for (const [k, v] of Object.entries(oldTheme)) {
@@ -2090,68 +2414,150 @@ export function mergeUiThemeData(newTheme, oldTheme, {
     out.custom_css = applyCssSelectedOverrides(
         out.custom_css || '',
         cssOverrides,
-        keepOldExtraBlocks ? cssDiff.oldOnlyBlocks : [],
+        extraOldBlocks,
     );
     return out;
 }
 
-/**
- * 自动识别馆内已共存的同源/同系列美化组（仅相似度 >= 0.7 的才归组，明显不同的绝不归组）
- */
-function detectSimilarThemePairs(themes) {
-    const pairs = [];
-    const list = (Array.isArray(themes) ? themes : []).filter(t => t?.name && t.name !== 'Default');
-    const fps = list.map(prepareThemeFingerprint);
-    for (let i = 0; i < list.length; i++) {
-        for (let j = i + 1; j < list.length; j++) {
-            const sim = evaluatePreparedThemeSimilarity(fps[j], fps[i]);
-            if (sim.score >= 0.7) {
-                pairs.push({ newTheme: list[j], oldTheme: list[i], sim });
-            }
-        }
-    }
-    pairs.sort((a, b) => b.sim.score - a.sim.score);
-    return pairs;
+function buildThemeClusterMemberMeta(themeObj, { isActive = false, isIncoming = false, id = '' } = {}) {
+    const t = themeObj || {};
+    const cssStr = String(t.custom_css || '');
+    const cssBytes = byteLength(cssStr);
+    const badges = [];
+    if (isIncoming) badges.push({ text: '本次导入', type: 'em' });
+    if (isActive) badges.push({ text: '使用中', type: 'good' });
+    if (!cssBytes) badges.push({ text: '纯配色', type: '' });
+
+    return {
+        id: id || (isIncoming ? '__incoming__' : t.name),
+        name: t.name || '未命名美化',
+        rawData: t,
+        isActive,
+        isIncoming,
+        sizeBytes: cssBytes || byteLength(JSON.stringify(t)),
+        badges,
+        sub: '',
+    };
 }
 
 /**
- * 美化新旧双向覆盖合并弹窗（导入同源美化 & 面板同源组共用）
+ * 同源美化主题聚类去重与合并弹窗（无“新版/旧版”主观标签：直接选定「保留」基准，勾选其余项合并或清理）
  */
-function openThemeBidirectionalMergeModal({ newTheme, candidates, isImport = false }) {
+function openThemeGroupMergeModal({ clusters, activeTheme = '', isImport = false }) {
     return new Promise((resolve) => {
         let settled = false;
+        let anyApplied = false;
         const finish = (res) => {
             if (settled) return;
             settled = true;
             resolve(res);
         };
 
-        let chosenIdx = 0;
-        let swapped = false;
-        let direction = 'new_base';
+        const workingClusters = clusters.map(cl => ({
+            ...cl,
+            members: cl.members.map(m => (m.rawData
+                ? { ...m }
+                : buildThemeClusterMemberMeta(m, { isActive: m.name === activeTheme }))),
+        }));
+
+        let clusterIdx = 0;
+        let clusterSearch = '';
+        let baseId = '';
+        const checkedIds = new Set();
         let keepPanelProps = false;
-        let keepOldBlocks = false;
-        let appendNewBlocks = true;
+        let keepExtraBlocks = false;
         const pickedOverrides = new Map();
-        let overridesSeeded = false;
+        let overridesSeedKey = '';
+        let busy = false;
+
+        const syncCheckedForBase = (cl) => {
+            checkedIds.clear();
+            pickedOverrides.clear();
+            overridesSeedKey = '';
+            keepPanelProps = false;
+            keepExtraBlocks = false;
+            const baseMember = cl.members.find(m => m.id === baseId);
+            for (const m of cl.members) {
+                if (m.id === baseId) continue;
+                if (isImport && !baseMember?.isIncoming) {
+                    if (m.isIncoming) {
+                        checkedIds.add(m.id);
+                        keepExtraBlocks = true;
+                    }
+                } else {
+                    checkedIds.add(m.id);
+                }
+            }
+        };
+
+        const initClusterSelection = (idx) => {
+            clusterIdx = Math.max(0, Math.min(idx, workingClusters.length - 1));
+            const cl = workingClusters[clusterIdx];
+            if (!cl) return;
+            const defBase = cl.members.find(m => m.isIncoming)
+                || cl.members.find(m => m.isActive)
+                || cl.members[0];
+            baseId = defBase?.id || '';
+            syncCheckedForBase(cl);
+        };
+
+        initClusterSelection(0);
 
         const { body, footer, close } = openModal({
             id: 'sts-modal-theme-merge',
-            title: '<i class="fa-solid fa-layer-group"></i><span>同源美化合并</span>',
+            title: '<i class="fa-solid fa-layer-group"></i><span>同源美化去重与合并</span>',
             size: 'wide',
-            onClose: () => finish({ action: 'cancel' }),
+            onClose: () => finish(isImport ? { action: 'cancel' } : anyApplied),
         });
 
         const render = () => {
             body.replaceChildren();
             footer.replaceChildren();
 
-            const cand = candidates[chosenIdx] || candidates[0];
-            const effNew = swapped ? cand.oldTheme : (cand.newTheme || newTheme);
-            const effOld = swapped ? (cand.newTheme || newTheme) : cand.oldTheme;
-            const cssDiff = diffCssKeyTweaks(effNew?.custom_css || '', effOld?.custom_css || '', effOld?.name || '');
-            if (!overridesSeeded) {
-                overridesSeeded = true;
+            const cl = workingClusters[clusterIdx];
+            if (!cl) {
+                close();
+                return;
+            }
+
+            const baseMember = cl.members.find(m => m.id === baseId) || cl.members[0];
+            baseId = baseMember.id;
+
+            const uiMembers = cl.members.map(m => ({
+                ...m,
+                lockedSource: Boolean(isImport && !baseMember.isIncoming && m.isIncoming),
+            }));
+
+            const checkedSources = uiMembers.filter(m => m.id !== baseId && (m.lockedSource || checkedIds.has(m.id)));
+            const deletableSources = checkedSources.filter(m => !m.isIncoming);
+            const primarySource = checkedSources[0] || null;
+
+            const baseCss = baseMember.rawData?.custom_css || '';
+            const nextSeedKey = `${baseId}|${primarySource?.id || ''}`;
+            const cssDiff = primarySource
+                ? diffCssKeyTweaks(baseCss, primarySource.rawData?.custom_css || '', primarySource.name || '')
+                : { diffs: [], oldOnlyBlocks: [], newOnlyBlocks: [] };
+
+            const mergedExtraBlocks = [];
+            if (checkedSources.length > 0) {
+                const seenSel = new Set();
+                for (const src of checkedSources) {
+                    const d = src === primarySource
+                        ? cssDiff
+                        : diffCssKeyTweaks(baseCss, src.rawData?.custom_css || '', src.name || '');
+                    for (const blk of d.oldOnlyBlocks) {
+                        const normSel = blk.selector.replace(/\s+/g, ' ').trim().toLowerCase();
+                        if (normSel && !seenSel.has(normSel)) {
+                            seenSel.add(normSel);
+                            mergedExtraBlocks.push(blk);
+                        }
+                    }
+                }
+            }
+
+            if (overridesSeedKey !== nextSeedKey) {
+                overridesSeedKey = nextSeedKey;
+                pickedOverrides.clear();
                 for (const d of cssDiff.diffs) {
                     if (d.confirmedUserEdit) {
                         pickedOverrides.set(d.key, { selector: d.selector, prop: d.prop, keepVal: d.oldVal });
@@ -2160,103 +2566,79 @@ function openThemeBidirectionalMergeModal({ newTheme, candidates, isImport = fal
             }
 
             let panelDiffCount = 0;
-            for (const k of Object.keys(effOld || {})) {
-                if (k === 'name' || k === 'custom_css') continue;
-                if (JSON.stringify(effOld[k]) !== JSON.stringify(effNew?.[k])) panelDiffCount++;
+            if (primarySource?.rawData) {
+                for (const k of Object.keys(primarySource.rawData)) {
+                    if (k === 'name' || k === 'custom_css') continue;
+                    if (JSON.stringify(primarySource.rawData[k]) !== JSON.stringify(baseMember.rawData?.[k])) panelDiffCount++;
+                }
             }
 
-            const topCard = document.createElement('div');
-            topCard.className = 'sts-card';
-            if (candidates.length > 1) {
-                const sel = document.createElement('select');
-                sel.className = 'sts-select';
-                sel.style.cssText = 'width:100%;margin-bottom:6px;';
-                candidates.forEach((c, i) => {
-                    const o = document.createElement('option');
-                    o.value = String(i);
-                    const leftName = c.newTheme ? `${c.newTheme.name} ⇄ ${c.oldTheme.name}` : c.oldTheme.name;
-                    o.textContent = `${leftName}（${c.sim.reason}）`;
-                    if (i === chosenIdx) o.selected = true;
-                    sel.appendChild(o);
-                });
-                sel.onchange = () => {
-                    chosenIdx = Number(sel.value) || 0;
-                    swapped = false;
-                    pickedOverrides.clear();
-                    overridesSeeded = false;
+            const stage = document.createElement('div');
+            stage.className = 'sts-view-stage';
+
+            renderMergeGroupSelector(stage, {
+                clusters: workingClusters,
+                activeClusterIdx: clusterIdx,
+                clusterSearch,
+                onClusterSearch: (q) => {
+                    clusterSearch = q;
+                },
+                onSelectCluster: (idx) => {
+                    initClusterSelection(idx);
                     render();
-                };
-                topCard.appendChild(sel);
-            }
-
-            const roleRow = document.createElement('div');
-            roleRow.className = 'sts-row';
-            roleRow.style.justifyContent = 'space-between';
-            roleRow.innerHTML = `
-                <div style="font-size:13px;">
-                    <strong>新版</strong>：${escapeHtml(effNew.name)} &nbsp;｜&nbsp;
-                    <strong>旧版</strong>：${escapeHtml(effOld.name)}
-                </div>
-            `;
-            if (!isImport) {
-                const swapBtn = document.createElement('button');
-                swapBtn.type = 'button';
-                swapBtn.className = 'sts-btn sts-btn-sm';
-                swapBtn.textContent = '⇄ 互换新旧';
-                swapBtn.onclick = () => {
-                    swapped = !swapped;
-                    pickedOverrides.clear();
-                    overridesSeeded = false;
+                },
+                reasonText: cl.reason,
+                members: uiMembers,
+                baseId,
+                checkedIds,
+                onChangeBase: (nextBaseId) => {
+                    baseId = nextBaseId;
+                    syncCheckedForBase(cl);
                     render();
-                };
-                roleRow.appendChild(swapBtn);
-            }
-            topCard.appendChild(roleRow);
-            body.appendChild(topCard);
+                },
+                onToggleCheck: (id, nextChecked) => {
+                    if (nextChecked) checkedIds.add(id);
+                    else checkedIds.delete(id);
+                    pickedOverrides.clear();
+                    overridesSeedKey = '';
+                    render();
+                },
+            });
 
-            const dirTabs = document.createElement('div');
-            dirTabs.className = 'sts-tabs';
-            for (const [val, label] of [
-                ['new_base', '以新为主（删旧）'],
-                ['old_base', '以旧为主（删新）'],
-            ]) {
-                const b = document.createElement('button');
-                b.type = 'button';
-                b.className = `sts-tab ${direction === val ? 'active' : ''}`;
-                b.textContent = label;
-                b.onclick = () => { direction = val; render(); };
-                dirTabs.appendChild(b);
-            }
-            body.appendChild(dirTabs);
+            if (checkedSources.length > 0 && (panelDiffCount > 0 || mergedExtraBlocks.length > 0 || cssDiff.diffs.length > 0)) {
+                const optCard = document.createElement('div');
+                optCard.className = 'sts-card';
+                const checkGrid = document.createElement('div');
+                checkGrid.className = 'sts-check-grid';
+                optCard.appendChild(checkGrid);
 
-            const optCard = document.createElement('div');
-            optCard.className = 'sts-card';
-
-            if (direction === 'new_base') {
                 if (panelDiffCount > 0) {
-                    const pRow = createCheckboxRow(`保留旧版面板字号与配色 (${panelDiffCount} 项)`, keepPanelProps);
+                    const pRow = createCheckItem(`沿用待清理项的面板字号与配色 (${panelDiffCount} 项)`, keepPanelProps);
                     pRow.cb.onchange = () => { keepPanelProps = pRow.cb.checked; };
-                    optCard.appendChild(pRow.lbl);
+                    checkGrid.appendChild(pRow.lbl);
                 }
-                if (cssDiff.oldOnlyBlocks.length > 0) {
-                    const bRow = createCheckboxRow(`保留旧版独有 CSS 块 (${cssDiff.oldOnlyBlocks.length})`, keepOldBlocks);
-                    bRow.cb.onchange = () => { keepOldBlocks = bRow.cb.checked; };
-                    optCard.appendChild(bRow.lbl);
+                if (mergedExtraBlocks.length > 0) {
+                    const bRow = createCheckItem(`并入待清理项独有 CSS 块 (${mergedExtraBlocks.length})`, keepExtraBlocks);
+                    bRow.cb.onchange = () => { keepExtraBlocks = bRow.cb.checked; };
+                    checkGrid.appendChild(bRow.lbl);
                 }
+
                 if (cssDiff.diffs.length > 0) {
                     const head = document.createElement('div');
                     head.className = 'sts-section-title';
-                    head.style.marginTop = '6px';
-                    head.textContent = 'CSS 差异（勾选保留旧值）：';
+                    head.style.marginTop = (panelDiffCount > 0 || mergedExtraBlocks.length > 0) ? '8px' : '0';
+                    head.textContent = `CSS 属性差异（${cssDiff.diffs.length} 项，勾选采用「${primarySource.name}」的值）`;
                     optCard.appendChild(head);
 
                     const list = document.createElement('div');
                     list.className = 'sts-list';
-                    list.style.maxHeight = '195px';
+                    list.style.maxHeight = '185px';
                     for (const d of cssDiff.diffs) {
                         const row = document.createElement('label');
                         row.className = 'sts-list-item';
                         row.style.cursor = 'pointer';
+                        const cz = document.createElement('span');
+                        cz.className = 'sts-check-zone';
                         const cb = document.createElement('input');
                         cb.type = 'checkbox';
                         cb.checked = pickedOverrides.has(d.key);
@@ -2264,6 +2646,7 @@ function openThemeBidirectionalMergeModal({ newTheme, candidates, isImport = fal
                             if (cb.checked) pickedOverrides.set(d.key, { selector: d.selector, prop: d.prop, keepVal: d.oldVal });
                             else pickedOverrides.delete(d.key);
                         };
+                        cz.appendChild(cb);
                         const main = document.createElement('div');
                         main.className = 'sts-list-main';
                         main.innerHTML = `
@@ -2271,27 +2654,24 @@ function openThemeBidirectionalMergeModal({ newTheme, candidates, isImport = fal
                                 <span class="sts-badge ${d.priority <= 1 ? 'sts-badge-warn' : ''}">${escapeHtml(d.badge)}</span>
                                 <code>${escapeHtml(d.selector)} → ${escapeHtml(d.prop)}</code>
                             </div>
-                            <div class="sts-list-sub">旧：<code>${escapeHtml(d.oldVal.slice(0, 56))}</code> ｜ 新：<code>${escapeHtml(d.newVal.slice(0, 56))}</code></div>
+                            <div class="sts-list-sub">保留项：<code>${escapeHtml(d.newVal.slice(0, 52))}</code> ｜ 待清理项：<code>${escapeHtml(d.oldVal.slice(0, 52))}</code></div>
                         `;
-                        row.append(cb, main);
+                        row.append(cz, main);
                         list.appendChild(row);
                     }
                     optCard.appendChild(list);
-                } else if (!panelDiffCount && !cssDiff.oldOnlyBlocks.length) {
-                    optCard.innerHTML = `<div class="sts-hint">核心属性一致，将保留新版并删旧。</div>`;
                 }
-            } else {
-                const hint = document.createElement('div');
-                hint.className = 'sts-hint';
-                hint.textContent = '保留旧版全部设置与改动，删除多余新版。';
-                optCard.appendChild(hint);
-                if (cssDiff.newOnlyBlocks.length > 0) {
-                    const addRow = createCheckboxRow(`并入新版新增 CSS 块 (${cssDiff.newOnlyBlocks.length})`, appendNewBlocks);
-                    addRow.cb.onchange = () => { appendNewBlocks = addRow.cb.checked; };
-                    optCard.appendChild(addRow.lbl);
-                }
+
+                stage.appendChild(optCard);
             }
-            body.appendChild(optCard);
+
+            body.appendChild(stage);
+
+            const statusSpan = document.createElement('span');
+            statusSpan.className = 'sts-footer-status';
+            statusSpan.textContent = checkedSources.length > 0
+                ? `保留「${baseMember.name}」${deletableSources.length > 0 ? ` · 清理 ${deletableSources.length} 套` : ''}`
+                : '请勾选至少 1 套待处理美化';
 
             const actions = document.createElement('div');
             actions.className = 'sts-footer-actions';
@@ -2299,33 +2679,112 @@ function openThemeBidirectionalMergeModal({ newTheme, candidates, isImport = fal
             const cancelBtn = document.createElement('button');
             cancelBtn.type = 'button';
             cancelBtn.className = 'sts-btn';
-            cancelBtn.textContent = isImport ? '共存导入' : '取消';
-            cancelBtn.onclick = () => { finish({ action: isImport ? 'coexist' : 'cancel' }); close(); };
+            cancelBtn.textContent = isImport ? '取消' : '关闭';
+            cancelBtn.onclick = () => {
+                finish(isImport ? { action: 'cancel' } : anyApplied);
+                close();
+            };
+            actions.appendChild(cancelBtn);
+
+            if (isImport) {
+                const coexistBtn = document.createElement('button');
+                coexistBtn.type = 'button';
+                coexistBtn.className = 'sts-btn';
+                coexistBtn.disabled = busy;
+                coexistBtn.textContent = '共存导入';
+                coexistBtn.onclick = () => {
+                    finish({ action: 'coexist' });
+                    close();
+                };
+                actions.appendChild(coexistBtn);
+            }
+
+            const executeGroupCommit = async ({ mergeOptions }) => {
+                if (busy || checkedSources.length === 0) return;
+                busy = true;
+                render();
+                try {
+                    let finalTheme = structuredClone(baseMember.rawData);
+                    if (mergeOptions && (primarySource || mergedExtraBlocks.length > 0)) {
+                        finalTheme = mergeUiThemeData(finalTheme, primarySource?.rawData || null, {
+                            keepOldPanelProps: keepPanelProps,
+                            cssOverrides: pickedOverrides,
+                            extraOldBlocks: keepExtraBlocks ? mergedExtraBlocks : [],
+                        });
+                    }
+
+                    const needSaveBase = mergeOptions || baseMember.isIncoming;
+                    if (needSaveBase) {
+                        await saveUiThemeData(finalTheme);
+                        themeParsedMetaCache.delete(finalTheme.name);
+                    }
+
+                    let deletedCount = 0;
+                    let wasActiveDeleted = false;
+                    for (const delItem of deletableSources) {
+                        if (isSameResourceName(delItem.name, finalTheme.name)) continue;
+                        if (activeTheme === delItem.name) {
+                            wasActiveDeleted = true;
+                        }
+                        await deleteUiThemeByName(delItem.name);
+                        themeParsedMetaCache.delete(delItem.name);
+                        deletedCount++;
+                    }
+                    if (wasActiveDeleted || (activeTheme === finalTheme.name && needSaveBase)) {
+                        applyTavernThemeByName(finalTheme.name);
+                        activeTheme = finalTheme.name;
+                    }
+
+                    anyApplied = true;
+                    notify('success', `已保留「${finalTheme.name}」${deletedCount > 0 ? `并清理 ${deletedCount} 套同源美化` : ''}`);
+
+                    if (isImport) {
+                        finish({ action: 'merged', handled: true });
+                        close();
+                        return;
+                    }
+
+                    const deletedIds = new Set(deletableSources.map(d => d.id));
+                    const remainingMembers = cl.members.filter(m => !deletedIds.has(m.id)).map(m => (
+                        m.id === baseMember.id ? buildThemeClusterMemberMeta(finalTheme, { isActive: m.isActive || wasActiveDeleted }) : m
+                    ));
+                    if (remainingMembers.length >= 2) {
+                        cl.members = remainingMembers;
+                        initClusterSelection(clusterIdx);
+                    } else {
+                        workingClusters.splice(clusterIdx, 1);
+                        if (!workingClusters.length) {
+                            finish(true);
+                            close();
+                            return;
+                        }
+                        initClusterSelection(Math.min(clusterIdx, workingClusters.length - 1));
+                    }
+                } finally {
+                    busy = false;
+                }
+                if (body.isConnected) render();
+            };
+
+            if (deletableSources.length > 0) {
+                const directDelBtn = document.createElement('button');
+                directDelBtn.type = 'button';
+                directDelBtn.className = 'sts-btn sts-btn-danger';
+                directDelBtn.disabled = busy;
+                directDelBtn.textContent = `仅删勾选 (${deletableSources.length})`;
+                directDelBtn.onclick = safeAsync(() => executeGroupCommit({ mergeOptions: false }), '删除重复美化失败');
+                actions.appendChild(directDelBtn);
+            }
 
             const okBtn = document.createElement('button');
             okBtn.type = 'button';
             okBtn.className = 'sts-btn sts-btn-primary';
-            okBtn.textContent = direction === 'new_base' ? '合并至新版并删旧' : '保留旧版并删新';
-            okBtn.onclick = () => {
-                const merged = mergeUiThemeData(effNew, effOld, {
-                    direction,
-                    keepOldPanelProps: keepPanelProps,
-                    cssOverrides: pickedOverrides,
-                    keepOldExtraBlocks: keepOldBlocks,
-                    appendNewExtraBlocks: appendNewBlocks,
-                });
-                finish({
-                    action: 'merge',
-                    direction,
-                    mergedTheme: merged,
-                    keepName: merged.name,
-                    deleteName: direction === 'new_base' ? effOld.name : effNew.name,
-                });
-                close();
-            };
+            okBtn.disabled = busy || checkedSources.length === 0;
+            okBtn.textContent = deletableSources.length > 0 ? '合并并清理' : '合并至保留项';
+            okBtn.onclick = safeAsync(() => executeGroupCommit({ mergeOptions: true }), '美化合并失败');
+            actions.appendChild(okBtn);
 
-            actions.append(cancelBtn, okBtn);
-            footer.appendChild(actions);
+            footer.append(statusSpan, actions);
         };
 
         render();
@@ -2417,7 +2876,7 @@ function startThemeSandboxTryOn({
     (document.documentElement || document.body).appendChild(pill);
 
     setTimeout(() => {
-        if (!finished && pill.isConnected) applySafeThemeVariables(pill);
+        if (!finished && pill.isConnected) refreshAllOpenModalThemes();
     }, 180);
 
     backBtn.onclick = () => teardown(true, true);
@@ -2601,354 +3060,483 @@ function openThemeAssetDetailModal(it, themeObj, { canDelete, onDeleteTheme, onS
     footer.appendChild(actions);
 }
 
-export async function renderThemeCleanupView(bodyEl, footerEl, { onClose, useCache = false } = {}) {
+const themeParsedMetaCache = new Map(); // name -> { cssRef, cssBytes, hasHeavyBase64, assets, fp }
+let cachedThemeAudit = null; // { similarPairs }
+
+async function getOrParseThemeMeta(theme, yieldIfNeeded = null) {
+    const name = String(theme?.name || '');
+    const cssStr = String(theme?.custom_css || '');
+    const hit = themeParsedMetaCache.get(name);
+    if (hit && hit.cssRef === cssStr) return hit;
+
+    const cssBytes = byteLength(cssStr);
+    const hasHeavyBase64 = cssBytes >= 200 * 1024 && /data:(?:image|font|application|octet-stream)\//i.test(cssStr);
+    const assets = extractExternalAssets(cssStr);
+    if (yieldIfNeeded) await yieldIfNeeded();
+    const fp = name !== 'Default' ? prepareThemeFingerprint(theme) : null;
+    if (yieldIfNeeded) await yieldIfNeeded();
+
+    const meta = { cssRef: cssStr, cssBytes, hasHeavyBase64, assets, fp };
+    if (themeParsedMetaCache.size > 300) themeParsedMetaCache.clear();
+    themeParsedMetaCache.set(name, meta);
+    return meta;
+}
+
+async function detectSimilarThemeClustersAsync(themes, activeTheme = '', { yieldIfNeeded, onProgress, shouldAbort } = {}) {
+    const list = (Array.isArray(themes) ? themes : []).filter(t => t?.name && t.name !== 'Default');
+    const fpByName = new Map();
+    for (let i = 0; i < list.length; i++) {
+        if (shouldAbort?.()) return [];
+        const meta = await getOrParseThemeMeta(list[i], yieldIfNeeded);
+        fpByName.set(list[i].name, meta.fp || prepareThemeFingerprint(list[i]));
+        if (yieldIfNeeded) await yieldIfNeeded();
+    }
+    return clusterSimilarItems(list, {
+        getFingerprint: (t) => fpByName.get(t.name) || prepareThemeFingerprint(t),
+        evaluateSimilarity: (fpA, fpB) => evaluatePreparedThemeSimilarity(fpA, fpB),
+        getName: (t) => t.name,
+        isPinned: (t) => t.name === activeTheme,
+        threshold: 0.74,
+        yieldIfNeeded,
+        onProgress,
+        shouldAbort,
+    });
+}
+
+export async function renderThemeCleanupView(bodyEl, footerEl, { onClose, useCache = false, forceScan = false } = {}) {
     const seq = (themeRenderSeqs.get(bodyEl) || 0) + 1;
     themeRenderSeqs.set(bodyEl, seq);
     themeScanCtrls.get(bodyEl)?.abort();
     themeScanCtrls.delete(bodyEl);
+    footerEl.replaceChildren();
 
-    if (!useCache || !Array.isArray(cachedUiThemes)) {
-        bodyEl.innerHTML = `<div class="sts-view-stage sts-empty">正在读取美化主题…</div>`;
-        footerEl.replaceChildren();
-    }
+    let standbyAbort = null;
 
     const settings = getSettings();
     if (!Array.isArray(settings.lockedThemes)) settings.lockedThemes = [];
     const lockedSet = new Set(settings.lockedThemes);
 
-    const { themes, activeTheme } = await fetchAllUiThemes({ useCache });
-    if (!bodyEl.isConnected || themeRenderSeqs.get(bodyEl) !== seq) return;
+    const runInitialThemeScan = async ({ progress, shouldAbort }) => {
+        const yieldIfNeeded = createFrameYielder(12);
+        progress.setIndeterminate('读取美化主题配置…');
+        const { themes, activeTheme } = await fetchAllUiThemes({ useCache: false });
+        if (shouldAbort()) return;
 
-    const rerender = () => renderThemeCleanupView(bodyEl, footerEl, { onClose, useCache: true });
-    const themeByName = new Map();
-
-    const items = themes.map((t) => {
-        const name = String(t?.name || '');
-        if (!name) return null;
-        themeByName.set(name, t);
-        const isActive = name === activeTheme;
-        const isLocked = lockedSet.has(name);
-        const cssStr = String(t?.custom_css || '');
-        const cssBytes = byteLength(cssStr);
-        const hasHeavyBase64 = cssBytes >= 200 * 1024 && /data:image\//i.test(cssStr);
-        const assets = extractExternalAssets(cssStr);
-        const urls = assets.map(a => a.url);
-        const fontCount = assets.filter(a => a.kind !== 'image').length;
-        const imgCount = assets.length - fontCount;
-        const health = summarizeAssetHealth(assets);
-
-        const badges = [];
-        if (isActive) badges.push({ text: '使用中', type: 'em' });
-        if (isLocked) badges.push({ text: '已锁', type: 'warn' });
-        if (hasHeavyBase64) {
-            badges.push({ text: `大图 ${formatBytes(cssBytes)}`, type: 'danger' });
-        } else if (cssBytes > 0) {
-            badges.push({ text: `CSS ${formatBytes(cssBytes)}`, type: '' });
-        }
-
-        if (health) {
-            if (health.state === 'bad') badges.push({ text: `失效 (${health.badCount})`, type: 'danger' });
-            else if (health.state === 'warn') badges.push({ text: `阻塞 (${health.warnCount})`, type: 'warn' });
-            else if (health.state === 'ok') badges.push({ text: `外链正常`, type: 'good' });
-            else if (health.state === 'partial') badges.push({ text: `已检 ${health.checkedCount}/${health.total}`, type: '' });
-        } else if (assets.length > 0) {
-            badges.push({ text: `外链 ${assets.length}`, type: '' });
-        }
-
-        const isAbnormal = health?.state === 'bad' || health?.state === 'warn';
-
-        return {
-            id: name,
-            name,
-            sub: cssBytes
-                ? `体积 ${formatBytes(cssBytes)}${imgCount ? ` · 图 ${imgCount}` : ''}${fontCount ? ` · 字体 ${fontCount}` : ''}`
-                : '纯配色主题',
-            badges,
-            inUse: isActive,
-            userLocked: isLocked,
-            filterGroup: isAbnormal ? 'abnormal' : (hasHeavyBase64 ? 'bloated' : (isLocked ? 'locked' : 'normal')),
-            assets,
-            urls,
-            cssBytes,
-            hasHeavyBase64,
-            isAbnormal,
-        };
-    }).filter(Boolean);
-
-    const uniqueAssetMap = new Map();
-    for (const it of items) {
-        for (const a of it.assets) {
-            if (!uniqueAssetMap.has(a.url)) uniqueAssetMap.set(a.url, a.kind);
-        }
-    }
-    const allUniqueAssets = [...uniqueAssetMap.entries()].map(([url, kind]) => ({ url, kind }));
-    const uncheckedAssets = allUniqueAssets.filter(a => !urlProbeCache.has(a.url));
-    const similarPairs = detectSimilarThemePairs(themes);
-
-    const headerTools = document.createElement('div');
-    headerTools.className = 'sts-row';
-    headerTools.style.cssText = 'justify-content:space-between;margin-bottom:8px;';
-    const scanInfo = document.createElement('span');
-    scanInfo.className = 'sts-hint';
-    scanInfo.textContent = allUniqueAssets.length
-        ? `共 ${allUniqueAssets.length} 条外链（已检 ${allUniqueAssets.length - uncheckedAssets.length}）`
-        : '所有美化均无外部链接';
-    const isViewAlive = () => headerTools.isConnected && themeRenderSeqs.get(bodyEl) === seq;
-
-    const btnWrap = document.createElement('div');
-    btnWrap.className = 'sts-row';
-    btnWrap.style.margin = '0';
-
-    // 仅当馆内确实存在高度相似的同源新旧美化时才显示「合并同源」按钮
-    if (similarPairs.length > 0) {
-        const mergeSimBtn = document.createElement('button');
-        mergeSimBtn.type = 'button';
-        mergeSimBtn.className = 'sts-btn sts-btn-sm';
-        mergeSimBtn.textContent = `合并同源 (${similarPairs.length})`;
-        mergeSimBtn.onclick = safeAsync(async () => {
-            const res = await openThemeBidirectionalMergeModal({
-                newTheme: similarPairs[0].newTheme,
-                candidates: similarPairs,
-                isImport: false,
-            });
-            if (res.action !== 'merge') return;
-            await saveUiThemeData(res.mergedTheme);
-            const wasActiveDeleted = activeTheme === res.deleteName;
-            if (!isSameResourceName(res.keepName, res.deleteName)) {
-                if (wasActiveDeleted) applyTavernThemeByName(res.keepName);
-                await deleteUiThemeByName(res.deleteName);
-            } else if (activeTheme === res.keepName) {
-                applyTavernThemeByName(res.keepName);
+        const validThemes = themes.filter(t => t?.name);
+        const total = Math.max(1, validThemes.length);
+        for (let i = 0; i < validThemes.length; i++) {
+            if (shouldAbort()) return;
+            await getOrParseThemeMeta(validThemes[i], yieldIfNeeded);
+            if (i % 3 === 0 || i === validThemes.length - 1) {
+                progress.update(Math.round(((i + 1) / total) * 60), 100, `解析主题 CSS ${i + 1}/${total}`);
             }
-            notify('success', `已合并保留「${res.keepName}」并清理「${res.deleteName}」`);
-            if (isViewAlive()) await rerender();
-        }, '同源美化合并失败');
-        btnWrap.appendChild(mergeSimBtn);
-    }
-
-    const scanBtn = document.createElement('button');
-    scanBtn.type = 'button';
-    scanBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
-    scanBtn.textContent = uncheckedAssets.length > 0
-        ? (uncheckedAssets.length < allUniqueAssets.length ? `续检 (${uncheckedAssets.length})` : `外链体检 (${allUniqueAssets.length})`)
-        : '重检';
-    scanBtn.disabled = allUniqueAssets.length === 0;
-    btnWrap.appendChild(scanBtn);
-
-    if (urlProbeCache.size > 0) {
-        const clearCacheBtn = document.createElement('button');
-        clearCacheBtn.type = 'button';
-        clearCacheBtn.className = 'sts-btn sts-btn-sm';
-        clearCacheBtn.textContent = '清缓存';
-        clearCacheBtn.onclick = () => {
-            themeScanCtrls.get(bodyEl)?.abort();
-            urlProbeCache.clear();
-            persistUrlProbeCache();
-            rerender();
-        };
-        btnWrap.appendChild(clearCacheBtn);
-    }
-    headerTools.append(scanInfo, btnWrap);
-
-    const exportBtn = document.createElement('button');
-    exportBtn.type = 'button';
-    exportBtn.className = 'sts-btn';
-    exportBtn.textContent = '导出选中';
-    exportBtn.disabled = true;
-
-    let currentSelectedIds = [];
-
-    exportBtn.onclick = () => {
-        const picked = currentSelectedIds.map(n => themeByName.get(n)).filter(Boolean);
-        if (!picked.length) return;
-        if (picked.length === 1) {
-            const safe = sanitizeFileName(picked[0].name, 'theme');
-            downloadTextFile(JSON.stringify(picked[0], null, 2), `${safe}.json`, 'application/json');
-            notify('success', `已导出：${safe}.json`);
-        } else {
-            const usedNames = new Set();
-            const files = picked.map((th, idx) => {
-                const base = sanitizeFileName(th.name, `theme_${idx}`);
-                let fname = `${base}.json`;
-                for (let n = 2; usedNames.has(fname.toLowerCase()); n++) fname = `${base} (${n}).json`;
-                usedNames.add(fname.toLowerCase());
-                return { name: fname, content: JSON.stringify(th, null, 2) };
-            });
-            const zipBytes = buildSimpleZipBytes(files);
-            downloadTextFile(zipBytes, `酒馆美化备份_${picked.length}套.zip`, 'application/zip');
-            notify('success', `已打包导出 ${picked.length} 套美化`);
+            await yieldIfNeeded();
         }
+
+        const similarClusters = await detectSimilarThemeClustersAsync(validThemes, activeTheme, {
+            yieldIfNeeded,
+            shouldAbort,
+            onProgress: (done, tot) => {
+                progress.update(60 + Math.round((done / Math.max(1, tot)) * 40), 100, `聚类同源美化 ${done}/${tot}`);
+            },
+        });
+        if (shouldAbort()) return;
+
+        cachedThemeAudit = { similarClusters };
+        await renderScannedThemes();
     };
 
-    scanBtn.onclick = safeAsync(async () => {
-        const running = themeScanCtrls.get(bodyEl);
-        if (running) {
-            running.abort();
-            return;
-        }
-        if (uncheckedAssets.length === 0) {
-            for (const a of allUniqueAssets) urlProbeCache.delete(a.url);
-        }
-        const queue = allUniqueAssets.filter(a => !urlProbeCache.has(a.url));
-        if (!queue.length) return;
+    const renderScannedThemes = async () => {
+        if (!bodyEl.isConnected || themeRenderSeqs.get(bodyEl) !== seq) return;
+        const yieldIfNeeded = createFrameYielder(12);
+        const { themes, activeTheme } = await fetchAllUiThemes({ useCache: true });
+        if (!bodyEl.isConnected || themeRenderSeqs.get(bodyEl) !== seq) return;
 
-        const ctrl = new AbortController();
-        themeScanCtrls.set(bodyEl, ctrl);
-        scanBtn.textContent = `停止 (0/${queue.length})`;
+        const rerender = () => renderThemeCleanupView(bodyEl, footerEl, { onClose, useCache: true });
+        const themeByName = new Map();
+        const items = [];
 
-        let finished = 0;
-        try {
-            finished = await probeAssetQueue(queue, {
-                ctrl,
-                isAlive: () => headerTools.isConnected,
-                onProgress: (done, total) => {
-                    scanBtn.textContent = `停止 (${done}/${total})`;
-                    scanInfo.textContent = `检测中 ${done}/${total}`;
-                },
+        for (const t of themes) {
+            const name = String(t?.name || '');
+            if (!name) continue;
+            themeByName.set(name, t);
+            const isActive = name === activeTheme;
+            const isLocked = lockedSet.has(name);
+            const meta = await getOrParseThemeMeta(t, yieldIfNeeded);
+            const { cssBytes, hasHeavyBase64, assets } = meta;
+            const urls = assets.map(a => a.url);
+            const fontCount = assets.filter(a => a.kind !== 'image').length;
+            const imgCount = assets.length - fontCount;
+            const health = summarizeAssetHealth(assets);
+
+            const isDefault = name === 'Default';
+            const badges = [];
+            if (isDefault) badges.push({ text: '内置默认', type: '' });
+            if (isActive) badges.push({ text: '使用中', type: 'em' });
+            if (isLocked) badges.push({ text: '已锁', type: 'warn' });
+            if (hasHeavyBase64) badges.push({ text: '内嵌大图', type: 'danger' });
+
+            if (health) {
+                if (health.state === 'bad') badges.push({ text: `失效 (${health.badCount})`, type: 'danger' });
+                else if (health.state === 'warn') badges.push({ text: `阻塞 (${health.warnCount})`, type: 'warn' });
+                else if (health.state === 'ok') badges.push({ text: '外链正常', type: 'good' });
+                else if (health.state === 'partial') badges.push({ text: `已检 ${health.checkedCount}/${health.total}`, type: '' });
+            } else if (assets.length > 0) {
+                badges.push({ text: `外链 ${assets.length}`, type: '' });
+            }
+
+            const isAbnormal = health?.state === 'bad' || health?.state === 'warn';
+            const subParts = [];
+            if (imgCount) subParts.push(`图 ${imgCount}`);
+            if (fontCount) subParts.push(`字体 ${fontCount}`);
+
+            items.push({
+                id: name,
+                name,
+                sub: subParts.join(' · ') || (cssBytes ? '' : '纯配色'),
+                badges,
+                inUse: isActive,
+                systemLocked: isDefault,
+                userLocked: isLocked,
+                filterGroup: isAbnormal ? 'abnormal' : (hasHeavyBase64 ? 'bloated' : (isLocked ? 'locked' : 'normal')),
+                assets,
+                urls,
+                cssBytes,
+                sizeBytes: cssBytes,
+                hasHeavyBase64,
+                isAbnormal,
             });
-        } finally {
-            if (themeScanCtrls.get(bodyEl) === ctrl) themeScanCtrls.delete(bodyEl);
+            await yieldIfNeeded();
         }
-        if (!isViewAlive()) return;
-        notify('info', ctrl.signal.aborted ? `已暂停，保留 ${finished} 条结果` : '外链体检完成');
-        await rerender();
-    }, '外链体检异常');
 
-    const abnormalCount = items.filter(i => i.isAbnormal).length;
-    const bloatedCount = items.filter(i => i.hasHeavyBase64).length;
-    const lockedCount = items.filter(i => i.userLocked).length;
+        const uniqueAssetMap = new Map();
+        for (const it of items) {
+            for (const a of it.assets) {
+                if (!uniqueAssetMap.has(a.url)) uniqueAssetMap.set(a.url, a.kind);
+            }
+        }
+        const allUniqueAssets = [...uniqueAssetMap.entries()].map(([url, kind]) => ({ url, kind }));
+        const uncheckedAssets = allUniqueAssets.filter(a => !urlProbeCache.has(a.url));
+        const activeThemeNameSet = new Set(items.map(i => i.id));
+        const similarClusters = (cachedThemeAudit?.similarClusters || [])
+            .map(cl => ({
+                ...cl,
+                members: (cl.members || []).filter(t => activeThemeNameSet.has(t?.name)),
+            }))
+            .filter(cl => cl.members.length >= 2);
 
-    renderMultiDeleteView(bodyEl, footerEl, {
-        subtitle: `共 <strong>${items.length}</strong> 套美化${abnormalCount ? ` · 外链异常 <strong>${abnormalCount}</strong> 套` : ''}${bloatedCount ? ` · 内嵌大图 <strong>${bloatedCount}</strong> 套` : ''}。`,
-        extraHeaderActions: headerTools,
-        filters: [
-            { value: 'all', label: `全部 (${items.length})` },
-            { value: 'abnormal', label: `外链异常 (${abnormalCount})`, match: i => i.isAbnormal },
-            { value: 'bloated', label: `体积臃肿 (${bloatedCount})`, match: i => i.hasHeavyBase64 },
-            { value: 'locked', label: `已上锁 (${lockedCount})`, match: i => i.userLocked },
-        ],
-        items,
-        extraFooterButtons: [exportBtn],
-        onSelectionChange: (selIds) => {
-            currentSelectedIds = selIds;
-            exportBtn.disabled = selIds.length === 0;
-            exportBtn.textContent = selIds.length > 0 ? `导出选中 (${selIds.length})` : '导出选中';
-        },
-        renderRowExtraActions: (it) => {
-            const box = document.createElement('div');
-            box.className = 'sts-row';
-            box.style.margin = '0';
-            box.style.flexShrink = '0';
-            box.style.gap = '5px';
+        const headerContainer = document.createElement('div');
+        const headerTools = document.createElement('div');
+        headerTools.className = 'sts-row';
+        headerTools.style.cssText = 'justify-content:space-between;margin:0 0 8px;';
+        const scanInfo = document.createElement('span');
+        scanInfo.className = 'sts-hint';
+        scanInfo.textContent = allUniqueAssets.length
+            ? `外链 ${allUniqueAssets.length}（已检 ${allUniqueAssets.length - uncheckedAssets.length}）`
+            : '无外部链接';
+        const isViewAlive = () => headerContainer.isConnected && themeRenderSeqs.get(bodyEl) === seq;
 
-            const deleteSingleTheme = async (targetName) => {
-                await deleteUiThemeByName(targetName);
-                if (lockedSet.delete(targetName)) {
+        const btnWrap = document.createElement('div');
+        btnWrap.className = 'sts-row';
+        btnWrap.style.cssText = 'margin:0;gap:6px;';
+
+        const fullRescanBtn = document.createElement('button');
+        fullRescanBtn.type = 'button';
+        fullRescanBtn.className = 'sts-btn sts-btn-sm';
+        fullRescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
+        fullRescanBtn.onclick = () => {
+            themeScanCtrls.get(bodyEl)?.abort();
+            cachedThemeAudit = null;
+            cachedUiThemes = null;
+            themeParsedMetaCache.clear();
+            renderThemeCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+        };
+        btnWrap.appendChild(fullRescanBtn);
+
+        if (similarClusters.length > 0) {
+            const mergeSimBtn = document.createElement('button');
+            mergeSimBtn.type = 'button';
+            mergeSimBtn.className = 'sts-btn sts-btn-sm';
+            mergeSimBtn.innerHTML = `<i class="fa-solid fa-layer-group"></i><span>同源去重 (${similarClusters.length} 组)</span>`;
+            mergeSimBtn.onclick = safeAsync(async () => {
+                const changed = await openThemeGroupMergeModal({
+                    clusters: similarClusters,
+                    activeTheme,
+                    isImport: false,
+                });
+                if (changed && isViewAlive()) {
+                    await rerender();
+                }
+            }, '同源美化合并失败');
+            btnWrap.appendChild(mergeSimBtn);
+        }
+
+        const scanBtn = document.createElement('button');
+        scanBtn.type = 'button';
+        scanBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
+        scanBtn.textContent = uncheckedAssets.length > 0
+            ? (uncheckedAssets.length < allUniqueAssets.length ? `续检外链 (${uncheckedAssets.length})` : `外链体检 (${allUniqueAssets.length})`)
+            : '重检外链';
+        scanBtn.disabled = allUniqueAssets.length === 0;
+        btnWrap.appendChild(scanBtn);
+
+        if (urlProbeCache.size > 0) {
+            const clearCacheBtn = document.createElement('button');
+            clearCacheBtn.type = 'button';
+            clearCacheBtn.className = 'sts-btn sts-btn-sm';
+            clearCacheBtn.textContent = '清缓存';
+            clearCacheBtn.onclick = () => {
+                themeScanCtrls.get(bodyEl)?.abort();
+                urlProbeCache.clear();
+                persistUrlProbeCache();
+                rerender();
+            };
+            btnWrap.appendChild(clearCacheBtn);
+        }
+        headerTools.append(scanInfo, btnWrap);
+
+        const probeProg = createScanProgressBar();
+        headerContainer.append(headerTools, probeProg.el);
+
+        const exportBtn = document.createElement('button');
+        exportBtn.type = 'button';
+        exportBtn.className = 'sts-btn';
+        exportBtn.textContent = '导出选中';
+        exportBtn.disabled = true;
+
+        let currentSelectedIds = [];
+
+        exportBtn.onclick = () => {
+            const picked = currentSelectedIds.map(n => themeByName.get(n)).filter(Boolean);
+            if (!picked.length) return;
+            if (picked.length === 1) {
+                const safe = sanitizeFileName(picked[0].name, 'theme');
+                downloadTextFile(JSON.stringify(picked[0], null, 2), `${safe}.json`, 'application/json');
+                notify('success', `已导出：${safe}.json`);
+            } else {
+                const usedNames = new Set();
+                const files = picked.map((th, idx) => {
+                    const base = sanitizeFileName(th.name, `theme_${idx}`);
+                    let fname = `${base}.json`;
+                    for (let n = 2; usedNames.has(fname.toLowerCase()); n++) fname = `${base} (${n}).json`;
+                    usedNames.add(fname.toLowerCase());
+                    return { name: fname, content: JSON.stringify(th, null, 2) };
+                });
+                const zipBytes = buildSimpleZipBytes(files);
+                downloadTextFile(zipBytes, `酒馆美化备份_${picked.length}套.zip`, 'application/zip');
+                notify('success', `已打包导出 ${picked.length} 套美化`);
+            }
+        };
+
+        scanBtn.onclick = safeAsync(async () => {
+            const running = themeScanCtrls.get(bodyEl);
+            if (running) {
+                running.abort();
+                return;
+            }
+            if (uncheckedAssets.length === 0) {
+                for (const a of allUniqueAssets) urlProbeCache.delete(a.url);
+            }
+            const queue = allUniqueAssets.filter(a => !urlProbeCache.has(a.url));
+            if (!queue.length) return;
+
+            const ctrl = new AbortController();
+            themeScanCtrls.set(bodyEl, ctrl);
+            scanBtn.textContent = '停止';
+            probeProg.show(`检测外链 0/${queue.length}`, () => ctrl.abort());
+            probeProg.update(0, queue.length);
+
+            let finished = 0;
+            try {
+                finished = await probeAssetQueue(queue, {
+                    ctrl,
+                    isAlive: () => headerContainer.isConnected,
+                    onProgress: (done, total) => {
+                        scanBtn.textContent = `停止 (${done}/${total})`;
+                        scanInfo.textContent = `检测中 ${done}/${total}`;
+                        probeProg.update(done, total, `检测外链 ${done}/${total}`);
+                    },
+                });
+            } finally {
+                if (themeScanCtrls.get(bodyEl) === ctrl) themeScanCtrls.delete(bodyEl);
+                probeProg.hide();
+            }
+            if (!isViewAlive()) return;
+            notify('info', ctrl.signal.aborted ? `已暂停，保留 ${finished} 条结果` : '外链体检完成');
+            await rerender();
+        }, '外链体检异常');
+
+        const abnormalCount = items.filter(i => i.isAbnormal).length;
+        const bloatedCount = items.filter(i => i.hasHeavyBase64).length;
+        const lockedCount = items.filter(i => i.userLocked).length;
+
+        renderMultiDeleteView(bodyEl, footerEl, {
+            extraHeaderActions: headerContainer,
+            filters: [
+                { value: 'all', label: `全部 (${items.length})` },
+                { value: 'abnormal', label: `外链异常 (${abnormalCount})`, match: i => i.isAbnormal },
+                { value: 'bloated', label: `体积臃肿 (${bloatedCount})`, match: i => i.hasHeavyBase64 },
+                { value: 'locked', label: `已上锁 (${lockedCount})`, match: i => i.userLocked },
+            ],
+            sortOptions: [
+                { value: 'size', label: '体积 ↓', compare: (a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0) },
+                { value: 'assets', label: '外链数 ↓', compare: (a, b) => (b.assets?.length || 0) - (a.assets?.length || 0) },
+                { value: 'name', label: '名称 A-Z', compare: (a, b) => a.name.localeCompare(b.name) },
+            ],
+            defaultSort: 'size',
+            items,
+            extraFooterButtons: [exportBtn],
+            onSelectionChange: (selIds) => {
+                currentSelectedIds = selIds;
+                exportBtn.disabled = selIds.length === 0;
+                exportBtn.textContent = selIds.length > 0 ? `导出选中 (${selIds.length})` : '导出选中';
+            },
+            renderRowExtraActions: (it) => {
+                const box = document.createElement('div');
+                box.className = 'sts-row';
+                box.style.margin = '0';
+                box.style.flexShrink = '0';
+                box.style.gap = '5px';
+
+                const deleteSingleTheme = async (targetName) => {
+                    await deleteUiThemeByName(targetName);
+                    themeParsedMetaCache.delete(targetName);
+                    if (lockedSet.delete(targetName)) {
+                        settings.lockedThemes = [...lockedSet];
+                        saveSettings();
+                    }
+                    notify('success', `已删除美化「${targetName}」`);
+                    if (isViewAlive()) await rerender();
+                };
+
+                const stripThemeBadUrls = async (targetThemeObj) => {
+                    const badSet = new Set();
+                    for (const [u, st] of urlProbeCache) {
+                        if (st === 'bad' || st === 'warn') badSet.add(u);
+                    }
+                    const { code, strippedCount } = stripBrokenUrlsFromCode(targetThemeObj.custom_css || '', badSet);
+                    if (!strippedCount) {
+                        notify('info', '未命中可剥离的异常外链');
+                        return;
+                    }
+                    const updated = { ...structuredClone(targetThemeObj), custom_css: code };
+                    await saveUiThemeData(updated);
+                    themeParsedMetaCache.delete(updated.name);
+                    if (activeTheme === updated.name) applyTavernThemeByName(updated.name);
+                    notify('success', `已从「${updated.name}」剥离 ${strippedCount} 处失效/阻塞外链`);
+                    if (isViewAlive()) await rerender();
+                };
+
+                if (it.assets.length > 0 || it.hasHeavyBase64) {
+                    const detailBtn = document.createElement('button');
+                    detailBtn.type = 'button';
+                    detailBtn.className = `sts-btn sts-btn-sm ${it.isAbnormal ? 'sts-btn-danger' : ''}`.trim();
+                    detailBtn.textContent = it.isAbnormal ? '查错' : '查图';
+                    detailBtn.title = '查看外链缩略图、字体状态，可剥离坏链';
+                    detailBtn.onclick = (e) => {
+                        e.stopPropagation();
+                        openThemeAssetDetailModal(it, themeByName.get(it.name), {
+                            canDelete: !it.inUse && !lockedSet.has(it.name) && it.name !== 'Default',
+                            onDeleteTheme: deleteSingleTheme,
+                            onStripThemeBrokenUrls: stripThemeBadUrls,
+                        });
+                    };
+                    box.appendChild(detailBtn);
+                }
+
+                const tryBtn = document.createElement('button');
+                tryBtn.type = 'button';
+                tryBtn.className = 'sts-btn sts-btn-sm';
+                tryBtn.textContent = it.inUse ? '当前' : '试穿';
+                tryBtn.disabled = it.inUse;
+                tryBtn.title = it.inUse ? '当前主题' : '收起窗口试穿（角落胶囊可还原或直接删掉）';
+                tryBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    startThemeSandboxTryOn({
+                        tryThemeName: it.name,
+                        originThemeName: activeTheme,
+                        canDelete: !lockedSet.has(it.name) && it.name !== 'Default',
+                        overlayEl: bodyEl.closest('.sts-modal-overlay'),
+                        onDeleteTheme: deleteSingleTheme,
+                        onFinished: () => { if (isViewAlive()) rerender(); },
+                    });
+                };
+
+                const lockBtn = document.createElement('button');
+                lockBtn.type = 'button';
+                lockBtn.className = 'sts-btn sts-btn-sm';
+                lockBtn.innerHTML = lockedSet.has(it.name) ? '<i class="fa-solid fa-lock"></i>' : '<i class="fa-solid fa-lock-open"></i>';
+                lockBtn.title = lockedSet.has(it.name) ? '已上锁，点击解锁' : '点击上锁保护';
+                lockBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    if (lockedSet.has(it.name)) lockedSet.delete(it.name);
+                    else lockedSet.add(it.name);
+                    settings.lockedThemes = [...lockedSet];
+                    saveSettings();
+                    rerender();
+                };
+
+                box.append(tryBtn, lockBtn);
+                return box;
+            },
+            onClose: () => {
+                activeTryOnAbort?.();
+                themeScanCtrls.get(bodyEl)?.abort();
+                onClose?.();
+            },
+            onReload: rerender,
+            onDelete: async (selectedNames) => {
+                let count = 0;
+                const failed = [];
+                for (const name of selectedNames) {
+                    try {
+                        await deleteUiThemeByName(name);
+                        themeParsedMetaCache.delete(name);
+                        count++;
+                        lockedSet.delete(name);
+                    } catch (err) {
+                        failed.push(name);
+                        console.error(`[ST-Slimmer] 删除主题 ${name} 失败:`, err);
+                    }
+                }
+                if (settings.lockedThemes.length !== lockedSet.size) {
                     settings.lockedThemes = [...lockedSet];
                     saveSettings();
                 }
-                notify('success', `已删除美化「${targetName}」`);
-                if (isViewAlive()) await rerender();
-            };
+                if (count) notify('success', `已删除 ${count} 套美化主题`);
+                if (failed.length) notify('error', `${failed.length} 套删除失败`);
+            },
+        });
+    };
 
-            const stripThemeBadUrls = async (targetThemeObj) => {
-                const badSet = new Set();
-                for (const [u, st] of urlProbeCache) {
-                    if (st === 'bad' || st === 'warn') badSet.add(u);
-                }
-                const { code, strippedCount } = stripBrokenUrlsFromCode(targetThemeObj.custom_css || '', badSet);
-                if (!strippedCount) {
-                    notify('info', '未命中可剥离的异常外链');
-                    return;
-                }
-                const updated = { ...structuredClone(targetThemeObj), custom_css: code };
-                await saveUiThemeData(updated);
-                if (activeTheme === updated.name) applyTavernThemeByName(updated.name);
-                notify('success', `已从「${updated.name}」剥离 ${strippedCount} 处失效/阻塞外链`);
-                if (isViewAlive()) await rerender();
-            };
-
-            if (it.assets.length > 0 || it.hasHeavyBase64) {
-                const detailBtn = document.createElement('button');
-                detailBtn.type = 'button';
-                detailBtn.className = `sts-btn sts-btn-sm ${it.isAbnormal ? 'sts-btn-danger' : ''}`.trim();
-                detailBtn.textContent = it.isAbnormal ? '查错' : '查图';
-                detailBtn.title = '查看外链缩略图、字体状态，可剥离坏链';
-                detailBtn.onclick = (e) => {
-                    e.stopPropagation();
-                    openThemeAssetDetailModal(it, themeByName.get(it.name), {
-                        canDelete: !it.inUse && !lockedSet.has(it.name) && it.name !== 'Default',
-                        onDeleteTheme: deleteSingleTheme,
-                        onStripThemeBrokenUrls: stripThemeBadUrls,
-                    });
-                };
-                box.appendChild(detailBtn);
-            }
-
-            const tryBtn = document.createElement('button');
-            tryBtn.type = 'button';
-            tryBtn.className = 'sts-btn sts-btn-sm';
-            tryBtn.textContent = it.inUse ? '当前' : '试穿';
-            tryBtn.disabled = it.inUse;
-            tryBtn.title = it.inUse ? '当前主题' : '收起窗口试穿（角落胶囊可还原或直接删掉）';
-            tryBtn.onclick = (e) => {
-                e.stopPropagation();
-                startThemeSandboxTryOn({
-                    tryThemeName: it.name,
-                    originThemeName: activeTheme,
-                    canDelete: !lockedSet.has(it.name) && it.name !== 'Default',
-                    overlayEl: bodyEl.closest('.sts-modal-overlay'),
-                    onDeleteTheme: deleteSingleTheme,
-                    onFinished: () => { if (isViewAlive()) rerender(); },
-                });
-            };
-
-            const lockBtn = document.createElement('button');
-            lockBtn.type = 'button';
-            lockBtn.className = 'sts-btn sts-btn-sm';
-            lockBtn.innerHTML = lockedSet.has(it.name) ? '<i class="fa-solid fa-lock"></i>' : '<i class="fa-solid fa-lock-open"></i>';
-            lockBtn.title = lockedSet.has(it.name) ? '已上锁，点击解锁' : '点击上锁保护';
-            lockBtn.onclick = (e) => {
-                e.stopPropagation();
-                if (lockedSet.has(it.name)) lockedSet.delete(it.name);
-                else lockedSet.add(it.name);
-                settings.lockedThemes = [...lockedSet];
-                saveSettings();
-                rerender();
-            };
-
-            box.append(tryBtn, lockBtn);
-            return box;
-        },
-        onClose: () => {
+    const hasSessionCache = Boolean(cachedThemeAudit && Array.isArray(cachedUiThemes));
+    if ((useCache || hasSessionCache) && !forceScan && hasSessionCache) {
+        await renderScannedThemes();
+        return () => {
             activeTryOnAbort?.();
             themeScanCtrls.get(bodyEl)?.abort();
-            onClose?.();
-        },
-        onReload: rerender,
-        onDelete: async (selectedNames) => {
-            let count = 0;
-            const failed = [];
-            for (const name of selectedNames) {
-                try {
-                    await deleteUiThemeByName(name);
-                    count++;
-                    lockedSet.delete(name);
-                } catch (err) {
-                    failed.push(name);
-                    console.error(`[ST-Slimmer] 删除主题 ${name} 失败:`, err);
-                }
-            }
-            if (settings.lockedThemes.length !== lockedSet.size) {
-                settings.lockedThemes = [...lockedSet];
-                saveSettings();
-            }
-            if (count) notify('success', `已删除 ${count} 套美化主题`);
-            if (failed.length) notify('error', `${failed.length} 套删除失败`);
-        },
+            themeScanCtrls.delete(bodyEl);
+        };
+    }
+
+    const liveCtx = getSTContext();
+    let domThemeCnt = Array.isArray(liveCtx?.powerUserSettings?.themes) ? liveCtx.powerUserSettings.themes.length : 0;
+    if (!domThemeCnt && typeof document !== 'undefined') {
+        const tSel = document.getElementById('themes');
+        if (tSel instanceof HTMLSelectElement) domThemeCnt = tSel.options.length;
+    }
+
+    const ctrl = renderManualScanStandby(bodyEl, {
+        summaryHtml: domThemeCnt > 0 ? `<b>${domThemeCnt}</b> 套美化主题` : '',
+        buttonText: '扫描美化主题',
+        buttonIcon: 'fa-magnifying-glass',
+        onStart: runInitialThemeScan,
     });
+    standbyAbort = ctrl.abort;
+    if (forceScan) ctrl.trigger();
 
     return () => {
+        standbyAbort?.();
         activeTryOnAbort?.();
         themeScanCtrls.get(bodyEl)?.abort();
         themeScanCtrls.delete(bodyEl);
@@ -2956,6 +3544,7 @@ export async function renderThemeCleanupView(bodyEl, footerEl, { onClose, useCac
 }
 
 export async function openThemeCleanupModal() {
+    let closed = false;
     let cleanup = null;
     let bodyRef = null;
     const { body, footer, close } = openModal({
@@ -2963,6 +3552,7 @@ export async function openThemeCleanupModal() {
         title: '<i class="fa-solid fa-palette"></i><span>美化主题管理</span>',
         size: 'wide',
         onClose: () => {
+            closed = true;
             try { cleanup?.(); } catch {}
             activeTryOnAbort?.();
             if (bodyRef) {
@@ -2973,67 +3563,78 @@ export async function openThemeCleanupModal() {
     });
     bodyRef = body;
     cleanup = await renderThemeCleanupView(body, footer, { onClose: close });
+    if (closed) {
+        try { cleanup?.(); } catch {}
+    }
+    return { close };
 }
 
 /**
- * 拦截导入新 UI 美化主题：记录原始基线指纹，若发现同源旧美化则弹出「新旧双向覆盖合并」向导
+ * 拦截导入新 UI 美化主题：记录原始基线指纹，若发现同源旧美化则弹出「同源去重合并」向导
  */
 export async function processThemeImport(input, file) {
     if (!getSettings().interceptThemeImport || !file) {
-        resumeNativeFileInput(input);
+        resumeNativeFileInput(input, ['change']);
         return;
     }
     let newTheme;
     try {
         newTheme = JSON.parse(await file.text());
     } catch {
-        resumeNativeFileInput(input);
+        resumeNativeFileInput(input, ['change']);
         return;
     }
     if (!newTheme || typeof newTheme !== 'object' || !newTheme.name) {
-        resumeNativeFileInput(input);
+        resumeNativeFileInput(input, ['change']);
         return;
     }
 
     const { themes, activeTheme } = await fetchAllUiThemes();
+    const newFp = prepareThemeFingerprint(newTheme);
     const candidates = [];
     for (const oldTheme of themes) {
         if (!oldTheme?.name || oldTheme.name === 'Default') continue;
         const exact = isSameResourceName(newTheme.name, oldTheme.name);
-        const sim = evaluateThemeSimilarity(newTheme, oldTheme);
-        if (exact || sim.score >= 0.7) {
-            candidates.push({ oldTheme, sim: exact ? { score: 1, reason: '同名覆盖更新' } : sim });
+        if (exact) {
+            candidates.push({ oldTheme, sim: { score: 1, reason: '同名美化主题' } });
+            continue;
+        }
+        const sim = evaluatePreparedThemeSimilarity(newFp, prepareThemeFingerprint(oldTheme));
+        if (sim.score >= 0.74) {
+            candidates.push({ oldTheme, sim });
         }
     }
     candidates.sort((a, b) => b.sim.score - a.sim.score);
 
     if (!candidates.length) {
         recordCssBaseline(newTheme.name, newTheme.custom_css || '');
-        resumeNativeFileInput(input);
+        resumeNativeFileInput(input, ['change']);
         return;
     }
 
-    const decision = await openThemeBidirectionalMergeModal({ newTheme, candidates, isImport: true });
-    if (decision.action === 'coexist' || decision.action === 'cancel') {
+    const cluster = {
+        id: 'import_theme_cluster',
+        title: extractSeriesDisplayName(newTheme.name),
+        reason: candidates[0].sim.reason,
+        members: [
+            buildThemeClusterMemberMeta(newTheme, { isIncoming: true, id: '__incoming__' }),
+            ...candidates.map(c => buildThemeClusterMemberMeta(c.oldTheme, { isActive: c.oldTheme.name === activeTheme })),
+        ],
+    };
+
+    const res = await openThemeGroupMergeModal({
+        clusters: [cluster],
+        activeTheme,
+        isImport: true,
+    });
+    if (res?.action === 'coexist') {
         recordCssBaseline(newTheme.name, newTheme.custom_css || '');
-        resumeNativeFileInput(input);
+        resumeNativeFileInput(input, ['change']);
         return;
     }
 
     input.value = '';
-    await saveUiThemeData(decision.mergedTheme);
-    const sameFile = isSameResourceName(decision.keepName, decision.deleteName);
-    // 导入场景下若选「以旧为主 (old_base)」，新文件从未落盘，不可调用后端删除接口
-    const shouldDelete = !sameFile && decision.direction !== 'old_base';
-    if (shouldDelete) {
-        if (activeTheme === decision.deleteName) {
-            applyTavernThemeByName(decision.keepName);
-        }
-        await deleteUiThemeByName(decision.deleteName);
-    } else if (activeTheme === decision.keepName) {
-        applyTavernThemeByName(decision.keepName);
+    if (res?.handled) {
+        cachedThemeAudit = null;
     }
-    notify('success', shouldDelete
-        ? `已合并保留「${decision.keepName}」并清理「${decision.deleteName}」`
-        : `已合并更新美化「${decision.keepName}」`);
 }

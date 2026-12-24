@@ -18,13 +18,27 @@ import {
     getSTContext,
     notify,
     safeAsync,
+    safeDecodeURIComponent,
     safeImport,
 } from '../core/context.js';
-import { normalizeSkeletonName } from '../core/similarity.js';
-import { confirmModal, openModal, renderMultiDeleteView } from '../core/ui-modal.js';
+import {
+    GENERIC_ASSET_SKELETONS,
+    extractAssetSeriesKey,
+    normalizeSkeletonName,
+} from '../core/similarity.js';
+import {
+    confirmModal,
+    createFrameYielder,
+    openModal,
+    renderManualScanStandby,
+    renderMultiDeleteView,
+} from '../core/ui-modal.js';
 import {
     CORE_EXTENSION_SETTING_KEYS,
     KNOWN_PLUGIN_KEY_ALIASES,
+    SYSTEM_PROTECTED_IDB_RE,
+    createPluginStorageOwnershipMatcher,
+    deleteIndexedDbDatabase,
     normPluginKey,
     scanAllInstalledExtensions,
     scanInstalledPluginStorageOwnership,
@@ -42,6 +56,22 @@ const PROTECTED_SETTING_ROOT_KEYS = new Set([
     EXTENSION_ID,
     EXTENSION_ID.toLowerCase(),
 ]);
+
+// 单次打开清理面板期间的子页扫描缓存（切换子标签免重复扫盘；关闭清理视图时自动清空，绝不跨次残留旧状态）
+let storageTabCache = new Map();
+
+function createRescanToolbarRow(onRescan) {
+    const row = document.createElement('div');
+    row.className = 'sts-row';
+    row.style.justifyContent = 'flex-end';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'sts-btn sts-btn-sm';
+    btn.innerHTML = '<i class="fa-solid fa-rotate"></i><span>重扫</span>';
+    btn.onclick = onRescan;
+    row.appendChild(btn);
+    return row;
+}
 
 function summarizeSettingObjectPreview(val) {
     if (val === null || val === undefined) return '空值';
@@ -74,13 +104,14 @@ function sanitizeStorageValuePreview(key, rawVal) {
 // 1. settings.json 僵尸配置扫描与清理
 // ============================================================================
 
-export async function scanSettingsBloat() {
+async function scanSettingsBloat({ onProgress = null, shouldAbort = null } = {}) {
     const ctx = getSTContext();
     const characters = Array.isArray(ctx?.characters) ? ctx.characters : [];
     const groups = Array.isArray(ctx?.groups) ? ctx.groups : [];
     // 安全防线：只有当角色列表已正常加载（非空）时才允许比对“已删除角色”外键，彻底杜绝酒馆尚未加载完角色时误判全员已删
     const hasLoadedCharacters = characters.length > 0;
 
+    onProgress?.(5, 100, '汇总角色与群聊索引…');
     const validAvatars = new Set();
     const validBareAvatars = new Set();
     for (const c of characters) {
@@ -98,13 +129,15 @@ export async function scanSettingsBloat() {
     }
     const isValidTagOwner = (key) => validAvatars.has(key) || validGroupIds.has(String(key));
 
+    onProgress?.(15, 100, '读取人设、扩展与预设索引…');
     // 读取真实存在的人设头像文件、已装扩展清单（优先零请求走内存 extensions.js）、对话预设名单
     const [userAvatarsRes, extReport, presetsRes, wiMod] = await Promise.all([
         apiPost('/api/avatars/get', {}).catch(() => null),
-        scanAllInstalledExtensions().catch(() => null),
+        scanAllInstalledExtensions({ shouldAbort }).catch(() => null),
         fetchAllChatCompletionPresets().catch(() => ({ list: [] })),
         safeImport(WORLD_INFO_MODULE),
     ]);
+    if (shouldAbort?.()) return [];
 
     const installedExts = Array.isArray(extReport?.extensions) ? extReport.extensions : [];
     const validPersonaAvatars = Array.isArray(userAvatarsRes) && userAvatarsRes.length > 0
@@ -122,7 +155,7 @@ export async function scanSettingsBloat() {
             const url = el.getAttribute('src') || el.getAttribute('href') || '';
             const m = url.match(/\/extensions\/(?:third-party\/)?([^/?#]+)/i);
             if (m?.[1]) {
-                const decoded = decodeURIComponent(m[1]);
+                const decoded = safeDecodeURIComponent(m[1]);
                 const nk = normPluginKey(decoded);
                 installedExtNorms.add(nk);
                 installedExtNorms.add(normPluginKey(decoded.replace(/^(sillytavern|st)-/i, '')));
@@ -153,7 +186,15 @@ export async function scanSettingsBloat() {
             return Boolean(nk && !installedExtNorms.has(nk) && (!stripped || !installedExtNorms.has(stripped)));
         });
         if (hasUnmatchedKey) {
-            const ownershipMap = await scanInstalledPluginStorageOwnership(installedExts).catch(() => null);
+            const ownershipMap = await scanInstalledPluginStorageOwnership(installedExts, {
+                concurrency: 4,
+                shouldAbort,
+                onProgress: (done, total) => {
+                    const pct = 30 + (total > 0 ? Math.round((done / total) * 45) : 45);
+                    onProgress?.(pct, 100, `反查插件源码归属 (${done}/${total})…`);
+                },
+            }).catch(() => null);
+            if (shouldAbort?.()) return [];
             if (ownershipMap) {
                 for (const [, own] of ownershipMap) {
                     for (const sk of own.settingsKeys || []) {
@@ -166,6 +207,8 @@ export async function scanSettingsBloat() {
         }
     }
 
+    onProgress?.(82, 100, '比对僵尸外键与未知扩展配置…');
+    const yieldIfNeeded = createFrameYielder(12);
     const items = [];
 
     // A. tag_map 中既不属于现存角色卡、也不属于现存群聊的死记录（100% 确定性外键失效）
@@ -178,8 +221,9 @@ export async function scanSettingsBloat() {
                 id: 'dead_tag_map',
                 name: `已删除角色/群聊的标签映射残留 (${deadTagKeys.length} 条)`,
                 sub: `100% 确定性残留 · 示例：${deadTagKeys.slice(0, 4).join('、')}${deadTagKeys.length > 4 ? '…' : ''}`,
-                badges: [{ text: '确定性残留', type: 'good' }, { text: formatBytes(bytes), type: 'warn' }],
+                badges: [{ text: '确定性残留', type: 'good' }],
                 bytes,
+                sizeBytes: bytes,
                 apply: () => {
                     for (const k of deadTagKeys) delete tagMap[k];
                 },
@@ -203,9 +247,10 @@ export async function scanSettingsBloat() {
                 id: 'unused_empty_tags',
                 name: `无任何角色或群聊使用的空标签 (${unusedTags.length} 个)`,
                 sub: `可能为你预建的空分类夹，已默认上锁 · 标签：${unusedTags.slice(0, 6).map(t => t.name).join('、')}${unusedTags.length > 6 ? '…' : ''}`,
-                badges: [{ text: '空分类保护 · 默认加锁', type: 'warn' }, { text: formatBytes(bytes) }],
+                badges: [{ text: '空分类保护 · 默认加锁', type: 'warn' }],
                 inUse: true,
                 bytes,
+                sizeBytes: bytes,
                 apply: () => {
                     const dropIds = new Set(unusedTags.map(t => t.id));
                     for (let i = tags.length - 1; i >= 0; i--) {
@@ -229,8 +274,9 @@ export async function scanSettingsBloat() {
                 id: 'dead_char_lore',
                 name: `已删除角色的附加世界书绑定 (charLore · ${deadLore.length} 条)`,
                 sub: `100% 确定性残留 · 示例：${deadLore.slice(0, 4).map(e => e.name).join('、')}${deadLore.length > 4 ? '…' : ''}`,
-                badges: [{ text: '确定性残留', type: 'good' }, { text: formatBytes(bytes), type: 'warn' }],
+                badges: [{ text: '确定性残留', type: 'good' }],
                 bytes,
+                sizeBytes: bytes,
                 apply: () => {
                     const deadSet = new Set(deadLore);
                     for (let i = charLore.length - 1; i >= 0; i--) {
@@ -240,6 +286,7 @@ export async function scanSettingsBloat() {
             });
         }
     }
+    await yieldIfNeeded();
 
     // D. extension_settings.character_allowed_regex & preset_allowed_regex 失效白名单（100% 确定性外键失效）
     const extSettings = ctx?.extensionSettings;
@@ -253,8 +300,9 @@ export async function scanSettingsBloat() {
                     id: 'dead_char_allowed_regex',
                     name: `局部正则白名单中的已删角色 (${deadAllowed.length} 条)`,
                     sub: `100% 确定性残留 · 示例：${deadAllowed.slice(0, 4).join('、')}${deadAllowed.length > 4 ? '…' : ''}`,
-                    badges: [{ text: '确定性残留', type: 'good' }, { text: formatBytes(bytes) }],
+                    badges: [{ text: '确定性残留', type: 'good' }],
                     bytes,
+                    sizeBytes: bytes,
                     apply: () => {
                         for (let i = charAllowed.length - 1; i >= 0; i--) {
                             if (!validAvatars.has(charAllowed[i])) charAllowed.splice(i, 1);
@@ -273,8 +321,9 @@ export async function scanSettingsBloat() {
                     id: 'dead_preset_allowed_regex',
                     name: `预设正则白名单中的已删预设 (${deadPresets.length} 条)`,
                     sub: `100% 确定性残留 · 示例：${deadPresets.slice(0, 4).join('、')}${deadPresets.length > 4 ? '…' : ''}`,
-                    badges: [{ text: '确定性残留', type: 'good' }, { text: formatBytes(bytes) }],
+                    badges: [{ text: '确定性残留', type: 'good' }],
                     bytes,
+                    sizeBytes: bytes,
                     apply: () => {
                         for (let i = oaiAllowed.length - 1; i >= 0; i--) {
                             if (!presetNames.has(oaiAllowed[i])) oaiAllowed.splice(i, 1);
@@ -294,8 +343,9 @@ export async function scanSettingsBloat() {
                     id: 'dead_qr_char_configs',
                     name: `快捷回复 (QR) 中已删角色的绑定记录 (${deadQrChars.length} 条)`,
                     sub: `100% 确定性残留 · 示例：${deadQrChars.slice(0, 4).join('、')}${deadQrChars.length > 4 ? '…' : ''}`,
-                    badges: [{ text: '确定性残留', type: 'good' }, { text: formatBytes(bytes) }],
+                    badges: [{ text: '确定性残留', type: 'good' }],
                     bytes,
+                    sizeBytes: bytes,
                     apply: () => {
                         for (const k of deadQrChars) delete qrCharConfigs[k];
                     },
@@ -317,8 +367,9 @@ export async function scanSettingsBloat() {
                     id: 'dead_slimmer_char_profiles',
                     name: `本管家内已删角色/群聊的独立裁剪配置 (${deadProfileKeys.length} 条)`,
                     sub: `100% 确定性残留 · 示例：${deadProfileKeys.slice(0, 4).join('、')}${deadProfileKeys.length > 4 ? '…' : ''}`,
-                    badges: [{ text: '确定性残留', type: 'good' }, { text: formatBytes(bytes) }],
+                    badges: [{ text: '确定性残留', type: 'good' }],
                     bytes,
+                    sizeBytes: bytes,
                     apply: () => {
                         for (const k of deadProfileKeys) delete slimmerProfiles[k];
                     },
@@ -329,6 +380,8 @@ export async function scanSettingsBloat() {
         // F. 疑似已卸载第三方插件遗留配置（已通过全部现存及已关闭插件的 JS 源码反查排除在用键，仍默认上锁附带结构预览防误删）
         if (installedExts.length > 0) {
             for (const [key, val] of Object.entries(extSettings)) {
+                if (shouldAbort?.()) return [];
+                await yieldIfNeeded();
                 if (!key || installedExtExactKeys.has(key)) continue;
                 const nk = normPluginKey(key);
                 const stripped = normPluginKey(key.replace(/^(sillytavern|st)[-_]/i, ''));
@@ -342,10 +395,10 @@ export async function scanSettingsBloat() {
                     sub: `经 JS 源码反查无任何现存扩展（含已禁用扩展）认领 · ${preview} · 默认上锁保护`,
                     badges: [
                         { text: '源码无认领 · 默认加锁', type: 'warn' },
-                        { text: formatBytes(bytes), type: bytes > 10240 ? 'danger' : '' },
                     ],
                     inUse: true,
                     bytes,
+                    sizeBytes: bytes,
                     apply: () => {
                         delete extSettings[key];
                     },
@@ -380,8 +433,9 @@ export async function scanSettingsBloat() {
                 id: 'dead_personas',
                 name: `头像文件已删除的人设残留 (${list.length} 个)`,
                 sub: `100% 确定性残留 · 示例：${list.slice(0, 4).map(k => personas?.[k] || k).join('、')}`,
-                badges: [{ text: '确定性残留', type: 'good' }, { text: formatBytes(bytes) }],
+                badges: [{ text: '确定性残留', type: 'good' }],
                 bytes,
+                sizeBytes: bytes,
                 apply: () => {
                     for (const k of list) {
                         if (pDescs) delete pDescs[k];
@@ -392,43 +446,69 @@ export async function scanSettingsBloat() {
         }
     }
 
+    onProgress?.(100, 100, '设置档扫描完成');
     items.sort((a, b) => Number(Boolean(a.inUse)) - Number(Boolean(b.inUse)) || b.bytes - a.bytes);
     return items;
 }
 
-async function renderSettingsSlimTab(hostEl, footerEl, { onClose }) {
-    hostEl.innerHTML = `<div class="sts-empty">正在扫描 settings.json 僵尸配置与已卸载插件残留…</div>`;
+async function renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanup, forceScan = false }) {
     footerEl.replaceChildren();
 
-    let items = [];
-    try {
-        items = await scanSettingsBloat();
-    } catch (err) {
-        if (hostEl.isConnected) {
-            hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">扫描设置失败：${escapeHtml(err?.message || err)}</div>`;
-        }
+    const renderScanned = (items) => {
+        if (!hostEl.isConnected) return;
+        const rescanRow = createRescanToolbarRow(() => {
+            storageTabCache.delete('settings');
+            renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+        });
+        renderMultiDeleteView(hostEl, footerEl, {
+            extraHeaderActions: rescanRow,
+            items,
+            onClose,
+            onReload: () => {
+                storageTabCache.delete('settings');
+                return renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+            },
+            onDelete: async (selectedIds, chosenItems) => {
+                let freed = 0;
+                for (const it of chosenItems) {
+                    it.apply?.();
+                    freed += it.bytes || 0;
+                }
+                storageTabCache.delete('settings');
+                getSTContext()?.saveSettingsDebounced?.();
+                notify('success', `已清理 ${chosenItems.length} 项僵尸设置，精简约 ${formatBytes(freed)}`);
+            },
+        });
+    };
+
+    if (!forceScan && storageTabCache.has('settings')) {
+        renderScanned(storageTabCache.get('settings'));
         return;
     }
-    if (!hostEl.isConnected) return;
 
-    const totalBytes = items.reduce((s, i) => s + i.bytes, 0);
-    renderMultiDeleteView(hostEl, footerEl, {
-        subtitle: items.length
-            ? `共 <strong>${items.length}</strong> 项，约 <strong>${formatBytes(totalBytes)}</strong>。「确定性残留」可放心清理；空标签与未知插件键已默认加锁。`
-            : 'settings.json 很干净，未发现残留。',
-        items,
-        onClose,
-        onReload: () => renderSettingsSlimTab(hostEl, footerEl, { onClose }),
-        onDelete: async (selectedIds, chosenItems) => {
-            let freed = 0;
-            for (const it of chosenItems) {
-                it.apply?.();
-                freed += it.bytes || 0;
+    const standby = renderManualScanStandby(hostEl, {
+        buttonText: '扫描设置档残留',
+        buttonIcon: 'fa-sliders',
+        onStart: async ({ progress, shouldAbort }) => {
+            let items = [];
+            try {
+                items = await scanSettingsBloat({
+                    shouldAbort,
+                    onProgress: (done, total, label) => progress.update(done, total, label),
+                });
+            } catch (err) {
+                if (hostEl.isConnected) {
+                    hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">扫描设置失败：${escapeHtml(err?.message || err)}</div>`;
+                }
+                return;
             }
-            getSTContext()?.saveSettingsDebounced?.();
-            notify('success', `已清理 ${chosenItems.length} 项僵尸设置，精简约 ${formatBytes(freed)}`);
+            if (shouldAbort() || !hostEl.isConnected) return;
+            storageTabCache.set('settings', items);
+            renderScanned(items);
         },
     });
+    registerCleanup?.(() => standby.abort());
+    if (forceScan) standby.trigger();
 }
 
 // ============================================================================
@@ -449,80 +529,32 @@ const DATA_MAID_CATEGORIES = [
     { key: 'files', label: '未登记引用的上传附件', group: 'media', safeDirect: false, lockBadge: '需人工确认 · 默认加锁', desc: 'user/files 下未在消息附件栏或知识库登记的文件，默认加锁保护' },
 ];
 
-async function renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup }) {
-    hostEl.innerHTML = `<div class="sts-empty">正在调用酒馆底层扫描磁盘备份、孤立图片附件与废弃缩略图…</div>`;
-    footerEl.replaceChildren();
-
-    let maidToken = '';
-    const finalizeToken = () => {
-        if (!maidToken) return;
-        const tk = maidToken;
-        maidToken = '';
-        apiPost('/api/data-maid/finalize', { token: tk }).catch(() => {});
-    };
-    registerCleanup?.(finalizeToken);
-
-    let report = null;
-    try {
-        const res = await apiPost('/api/data-maid/report', {}, { timeoutMs: 60000 });
-        report = res?.report || {};
-        maidToken = res?.token || '';
-    } catch (err) {
-        if (hostEl.isConnected) {
-            hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">无法调用酒馆数据扫描接口 (/api/data-maid/report)：${escapeHtml(err?.message || err)}（请确认酒馆版本较新）</div>`;
-        }
-        return;
-    }
-    // 扫描期间若用户已切换到其他子标签或关闭了弹窗，立即释放服务端缓存令牌
-    if (!hostEl.isConnected) {
-        finalizeToken();
-        return;
-    }
-
-    const items = [];
-    const countsByGroup = { backups: 0, orphans: 0, media: 0, thumbs: 0 };
-
-    for (const cat of DATA_MAID_CATEGORIES) {
-        const arr = Array.isArray(report?.[cat.key]) ? report[cat.key] : [];
-        for (const rec of arr) {
-            if (!rec?.hash) continue;
-            const size = Number(rec.size) || 0;
-            const isPreOverwrite = cat.key === 'chatBackups' && String(rec.name || '').startsWith('chat_pre_overwrite_');
-            const dateStr = rec.mtime ? new Date(rec.mtime).toLocaleString() : '';
-            countsByGroup[cat.group] = (countsByGroup[cat.group] || 0) + 1;
-            items.push({
-                id: rec.hash,
-                name: rec.parent ? `${rec.parent} / ${rec.name}` : String(rec.name || rec.hash),
-                sub: `${cat.label}${dateStr ? ` ｜ ${dateStr}` : ''}${!cat.safeDirect ? ` · ${cat.desc}` : ''}`,
-                badges: [
-                    { text: formatBytes(size), type: size >= 1024 * 1024 ? 'danger' : size >= 200 * 1024 ? 'warn' : '' },
-                    ...(cat.safeDirect ? [{ text: '安全缓存/备份', type: 'good' }] : [{ text: cat.lockBadge || '默认加锁', type: 'warn' }]),
-                    ...(isPreOverwrite ? [{ text: '覆盖前快照', type: 'em' }] : []),
-                ],
-                inUse: !cat.safeDirect,
-                size,
-                filterGroup: cat.group,
-            });
-        }
-    }
-
-    items.sort((a, b) => Number(Boolean(a.inUse)) - Number(Boolean(b.inUse)) || b.size - a.size);
-    const totalBytes = items.reduce((s, i) => s + i.size, 0);
-
-    // 顶部附带「一键清空向量数据库缓存」快捷条
+function buildVectorPurgeCard(onRescan = null) {
     const vectorBar = document.createElement('div');
     vectorBar.className = 'sts-card sts-row';
     vectorBar.style.justifyContent = 'space-between';
     vectorBar.innerHTML = `
         <div>
             <div class="sts-section-title"><i class="fa-solid fa-diagram-project"></i><span>向量索引缓存</span></div>
-            <div class="sts-hint">清空 vectors/ 下的嵌入索引，不影响聊天与世界书，可重新向量化。</div>
+            <div class="sts-hint">清空 vectors/ 下的嵌入索引，不影响聊天与世界书。</div>
         </div>
     `;
+    const btnRow = document.createElement('div');
+    btnRow.className = 'sts-row';
+
+    if (typeof onRescan === 'function') {
+        const rescanBtn = document.createElement('button');
+        rescanBtn.type = 'button';
+        rescanBtn.className = 'sts-btn sts-btn-sm';
+        rescanBtn.innerHTML = '<i class="fa-solid fa-rotate"></i><span>重扫</span>';
+        rescanBtn.onclick = onRescan;
+        btnRow.appendChild(rescanBtn);
+    }
+
     const purgeVecBtn = document.createElement('button');
     purgeVecBtn.type = 'button';
     purgeVecBtn.className = 'sts-btn sts-btn-sm sts-btn-danger';
-    purgeVecBtn.textContent = '清空全部向量缓存';
+    purgeVecBtn.textContent = '清空向量缓存';
     purgeVecBtn.onclick = safeAsync(async () => {
         const ok = await confirmModal({
             title: '清空全部向量索引缓存？',
@@ -539,287 +571,472 @@ async function renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup })
             purgeVecBtn.disabled = false;
         }
     }, '清空向量缓存失败');
-    vectorBar.appendChild(purgeVecBtn);
+    btnRow.appendChild(purgeVecBtn);
+    vectorBar.appendChild(btnRow);
+    return vectorBar;
+}
 
-    renderMultiDeleteView(hostEl, footerEl, {
-        subtitle: `共 <strong>${items.length}</strong> 个文件，合计 <strong>${formatBytes(totalBytes)}</strong>。历史备份与废弃缩略图可安全清理；图片/附件与遗留聊天可能仍被引用，已默认加锁。`,
-        extraHeaderActions: vectorBar,
-        filters: [
-            { value: 'all', label: `全部 (${items.length})` },
-            { value: 'backups', label: `历史备份 (${countsByGroup.backups})` },
-            { value: 'thumbs', label: `废弃缩略图 (${countsByGroup.thumbs})` },
-            { value: 'media', label: `图片/附件 (${countsByGroup.media})` },
-            { value: 'orphans', label: `遗留聊天 (${countsByGroup.orphans})` },
-        ],
-        items,
-        onClose: () => {
-            finalizeToken();
-            onClose?.();
-        },
-        onReload: () => {
-            finalizeToken();
-            return renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup });
-        },
-        onDelete: async (selectedHashes, chosenItems) => {
-            await apiPost('/api/data-maid/delete', {
-                token: maidToken,
-                hashes: selectedHashes,
-            }, { timeoutMs: 60000 });
-            bumpArchiveCacheEpoch();
-            const freed = chosenItems.reduce((s, i) => s + (i.size || 0), 0);
-            finalizeToken();
-            notify('success', `已清理 ${selectedHashes.length} 个磁盘文件，释放空间 ${formatBytes(freed)}`);
+async function renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, forceScan = false }) {
+    footerEl.replaceChildren();
+
+    let maidToken = '';
+    let activeAbort = null;
+    const releaseMaidToken = () => {
+        if (!maidToken) return;
+        const tk = maidToken;
+        maidToken = '';
+        apiPost('/api/data-maid/finalize', { token: tk }).catch(() => {});
+    };
+    const cleanupDataMaid = () => {
+        activeAbort?.();
+        releaseMaidToken();
+    };
+    registerCleanup?.(cleanupDataMaid);
+
+    const standby = renderManualScanStandby(hostEl, {
+        buttonText: '扫描备份与孤立文件',
+        buttonIcon: 'fa-hard-drive',
+        extraTopNode: buildVectorPurgeCard(null),
+        onStart: async ({ progress, shouldAbort }) => {
+            releaseMaidToken();
+            progress.setIndeterminate('扫描磁盘备份与孤立文件…');
+            let report = null;
+            try {
+                const res = await apiPost('/api/data-maid/report', {}, { timeoutMs: 60000 });
+                report = res?.report || {};
+                maidToken = res?.token || '';
+            } catch (err) {
+                if (hostEl.isConnected) {
+                    hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">无法调用酒馆数据扫描接口 (/api/data-maid/report)：${escapeHtml(err?.message || err)}（请确认酒馆版本较新）</div>`;
+                }
+                return;
+            }
+            if (shouldAbort() || !hostEl.isConnected) {
+                releaseMaidToken();
+                return;
+            }
+
+            const yieldIfNeeded = createFrameYielder(12);
+            const items = [];
+            const countsByGroup = { backups: 0, orphans: 0, media: 0, thumbs: 0 };
+            let totalRaw = 0;
+            for (const cat of DATA_MAID_CATEGORIES) {
+                if (Array.isArray(report?.[cat.key])) totalRaw += report[cat.key].length;
+            }
+            let processed = 0;
+
+            for (const cat of DATA_MAID_CATEGORIES) {
+                const arr = Array.isArray(report?.[cat.key]) ? report[cat.key] : [];
+                for (const rec of arr) {
+                    if (shouldAbort()) {
+                        releaseMaidToken();
+                        return;
+                    }
+                    processed++;
+                    if ((processed & 63) === 0) {
+                        progress.update(processed, Math.max(1, totalRaw), `整理文件清单 (${processed}/${totalRaw})…`);
+                        await yieldIfNeeded();
+                    }
+                    if (!rec?.hash) continue;
+                    const size = Number(rec.size) || 0;
+                    const isPreOverwrite = cat.key === 'chatBackups' && String(rec.name || '').startsWith('chat_pre_overwrite_');
+                    const dateStr = rec.mtime ? new Date(rec.mtime).toLocaleString() : '';
+                    countsByGroup[cat.group] = (countsByGroup[cat.group] || 0) + 1;
+                    items.push({
+                        id: rec.hash,
+                        name: rec.parent ? `${rec.parent} / ${rec.name}` : String(rec.name || rec.hash),
+                        sub: `${cat.label}${dateStr ? ` ｜ ${dateStr}` : ''}${!cat.safeDirect ? ` · ${cat.desc}` : ''}`,
+                        badges: [
+                            ...(cat.safeDirect ? [{ text: '安全缓存/备份', type: 'good' }] : [{ text: cat.lockBadge || '默认加锁', type: 'warn' }]),
+                            ...(isPreOverwrite ? [{ text: '覆盖前快照', type: 'em' }] : []),
+                        ],
+                        inUse: !cat.safeDirect,
+                        size,
+                        sizeBytes: size,
+                        filterGroup: cat.group,
+                    });
+                }
+            }
+
+            items.sort((a, b) => Number(Boolean(a.inUse)) - Number(Boolean(b.inUse)) || b.size - a.size);
+            if (shouldAbort() || !hostEl.isConnected) {
+                releaseMaidToken();
+                return;
+            }
+
+            const triggerRescan = () => {
+                releaseMaidToken();
+                renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+            };
+
+            renderMultiDeleteView(hostEl, footerEl, {
+                extraHeaderActions: buildVectorPurgeCard(triggerRescan),
+                filters: [
+                    { value: 'all', label: `全部 (${items.length})` },
+                    { value: 'backups', label: `历史备份 (${countsByGroup.backups})` },
+                    { value: 'thumbs', label: `废弃缩略图 (${countsByGroup.thumbs})` },
+                    { value: 'media', label: `图片/附件 (${countsByGroup.media})` },
+                    { value: 'orphans', label: `遗留聊天 (${countsByGroup.orphans})` },
+                ],
+                items,
+                onClose: () => {
+                    releaseMaidToken();
+                    onClose?.();
+                },
+                onReload: () => {
+                    releaseMaidToken();
+                    return renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+                },
+                onDelete: async (selectedHashes, chosenItems) => {
+                    await apiPost('/api/data-maid/delete', {
+                        token: maidToken,
+                        hashes: selectedHashes,
+                    }, { timeoutMs: 60000 });
+                    bumpArchiveCacheEpoch();
+                    const freed = chosenItems.reduce((s, i) => s + (i.size || 0), 0);
+                    releaseMaidToken();
+                    notify('success', `已清理 ${selectedHashes.length} 个磁盘文件，释放空间 ${formatBytes(freed)}`);
+                },
+            });
         },
     });
+    activeAbort = standby.abort;
+    if (forceScan) standby.trigger();
 }
 
 // ============================================================================
 // 3. 快捷回复 (Quick Replies v2) 批量清理与同名查重
 // ============================================================================
 
-async function renderQuickRepliesTab(hostEl, footerEl, { onClose }) {
-    hostEl.innerHTML = `<div class="sts-empty">正在读取快捷回复 (Quick Replies) 列表与挂载状态…</div>`;
+async function renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanup, forceScan = false }) {
     footerEl.replaceChildren();
 
-    let qrSets = [];
-    try {
-        // 优先直接读取酒馆内存已载入的 QuickReplySet.list，避免反复拉取数 MB 的 /api/settings/get
-        const qrsMod = await safeImport(QUICK_REPLY_SET_MODULE);
-        const liveList = qrsMod?.QuickReplySet?.list;
-        if (Array.isArray(liveList) && liveList.length > 0) {
-            qrSets = liveList.map(s => (typeof s?.toJSON === 'function' ? s.toJSON() : s));
-        } else {
-            const data = await apiPost('/api/settings/get', {});
-            if (Array.isArray(data?.quickReplyPresets)) qrSets = data.quickReplyPresets;
-        }
-    } catch (err) {
-        if (hostEl.isConnected) {
-            hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">读取快捷回复失败：${escapeHtml(err?.message || err)}</div>`;
-        }
-        return;
-    }
-    if (!hostEl.isConnected) return;
+    const renderScanned = (items) => {
+        if (!hostEl.isConnected) return;
+        const idleCount = items.filter(i => !i.inUse).length;
+        const dupCount = items.filter(i => i.isDup).length;
+        const usedCount = items.filter(i => i.inUse).length;
+        const rescanRow = createRescanToolbarRow(() => {
+            storageTabCache.delete('qr');
+            renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+        });
 
-    const ctx = getSTContext();
-    const qrSettings = ctx?.extensionSettings?.quickReplyV2;
-    const activeGlobal = new Set(
-        (qrSettings?.config?.setList || []).map(x => (typeof x?.set === 'string' ? x.set : x?.set?.name)).filter(Boolean),
-    );
-    const activeChat = new Set(
-        (ctx?.chatMetadata?.quickReply?.setList || []).map(x => (typeof x?.set === 'string' ? x.set : x?.set?.name)).filter(Boolean),
-    );
-    const charRefs = new Map(); // qrName -> count
-    if (qrSettings?.characterConfigs && typeof qrSettings.characterConfigs === 'object') {
-        for (const cfg of Object.values(qrSettings.characterConfigs)) {
-            for (const item of cfg?.setList || []) {
-                const sn = typeof item?.set === 'string' ? item.set : item?.set?.name;
-                if (sn) charRefs.set(sn, (charRefs.get(sn) || 0) + 1);
-            }
-        }
-    }
-
-    // 递归追踪被活跃 QR 集作为右键/二级子菜单 (contextList / contextMenu) 或 /qr /run 命令调用的子集
-    const setByName = new Map(qrSets.filter(s => s?.name).map(s => [s.name, s]));
-    const nameMatchReMap = new Map();
-    for (const n of setByName.keys()) {
-        const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        nameMatchReMap.set(n, new RegExp(`(?:^|[\\s"'=|.,;:/])(${esc})(?=$|[\\s"'=|.,;:/])`));
-    }
-    const collectReferencedSetsInCommand = (rawMsg, curName, linkedSet) => {
-        const msg = String(rawMsg || '');
-        if (!msg || !/(?:^|[|\s])\/(?:qr(?:-[a-z0-9-]+)?|run)\b/i.test(msg)) return;
-        for (const [otherName, re] of nameMatchReMap) {
-            if (otherName !== curName && re.test(msg)) linkedSet.add(otherName);
-        }
+        renderMultiDeleteView(hostEl, footerEl, {
+            extraHeaderActions: rescanRow,
+            filters: [
+                { value: 'all', label: `全部 (${items.length})` },
+                { value: 'idle', label: `闲置未挂载 (${idleCount})`, match: i => !i.inUse },
+                { value: 'dup', label: `同系列重复 (${dupCount})`, match: i => i.isDup },
+                { value: 'used', label: `使用中 (${usedCount})`, match: i => i.inUse },
+            ],
+            items,
+            onClose,
+            onReload: () => {
+                storageTabCache.delete('qr');
+                return renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+            },
+            onDelete: async (selectedNames) => {
+                const qrMod = await safeImport(QUICK_REPLY_MODULE);
+                const qrApi = qrMod?.quickReplyApi;
+                let okCount = 0;
+                for (const name of selectedNames) {
+                    try {
+                        if (typeof qrApi?.deleteSet === 'function' && typeof qrApi?.getSetByName === 'function' && qrApi.getSetByName(name)) {
+                            await qrApi.deleteSet(name);
+                        } else {
+                            await apiPost('/api/quick-replies/delete', { name });
+                        }
+                        okCount++;
+                    } catch (err) {
+                        console.warn(`[ST-Slimmer] 删除快捷回复 ${name} 失败:`, err);
+                    }
+                }
+                storageTabCache.delete('qr');
+                if (okCount) notify('success', `已删除 ${okCount} 套快捷回复集`);
+            },
+        });
     };
 
-    const chainedUsed = new Set();
-    const bfsQueue = [...activeGlobal, ...activeChat, ...charRefs.keys()];
-    const visited = new Set(bfsQueue);
-    while (bfsQueue.length > 0) {
-        const curName = bfsQueue.shift();
-        const curSet = setByName.get(curName);
-        if (!curSet) continue;
-        const linked = new Set();
-        for (const qr of curSet.qrList || []) {
-            for (const ctxItem of qr?.contextList || []) {
-                const sub = typeof ctxItem?.set === 'string' ? ctxItem.set : ctxItem?.set?.name;
-                if (sub) linked.add(sub);
-            }
-            collectReferencedSetsInCommand(qr?.message, curName, linked);
-        }
-        for (const slot of curSet.quickReplySlots || []) {
-            for (const cm of slot?.contextMenu || []) {
-                if (cm?.preset) linked.add(cm.preset);
-            }
-            collectReferencedSetsInCommand(slot?.mes, curName, linked);
-        }
-        for (const subName of linked) {
-            if (!setByName.has(subName)) continue;
-            chainedUsed.add(subName);
-            if (!visited.has(subName)) {
-                visited.add(subName);
-                bfsQueue.push(subName);
-            }
-        }
+    if (!forceScan && storageTabCache.has('qr')) {
+        renderScanned(storageTabCache.get('qr'));
+        return;
     }
 
-    // 按去版本号骨架名统计同系列重复集
-    const skelGroups = new Map();
-    for (const s of qrSets) {
-        if (!s?.name) continue;
-        const sk = normalizeSkeletonName(s.name);
-        if (sk && sk.length >= 2) {
-            if (!skelGroups.has(sk)) skelGroups.set(sk, []);
-            skelGroups.get(sk).push(s.name);
-        }
-    }
+    const standby = renderManualScanStandby(hostEl, {
+        buttonText: '扫描快捷回复',
+        buttonIcon: 'fa-bolt',
+        onStart: async ({ progress, shouldAbort }) => {
+            progress.update(10, 100, '读取快捷回复集…');
+            let qrSets = [];
+            try {
+                // 优先直接读取酒馆内存已载入的 QuickReplySet.list，避免反复拉取数 MB 的 /api/settings/get
+                const qrsMod = await safeImport(QUICK_REPLY_SET_MODULE);
+                const liveList = qrsMod?.QuickReplySet?.list;
+                if (Array.isArray(liveList) && liveList.length > 0) {
+                    qrSets = liveList.map(s => (typeof s?.toJSON === 'function' ? s.toJSON() : s));
+                } else {
+                    progress.setIndeterminate('加载快捷回复配置…');
+                    const data = await apiPost('/api/settings/get', {});
+                    if (Array.isArray(data?.quickReplyPresets)) qrSets = data.quickReplyPresets;
+                }
+            } catch (err) {
+                if (hostEl.isConnected) {
+                    hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">读取快捷回复失败：${escapeHtml(err?.message || err)}</div>`;
+                }
+                return;
+            }
+            if (shouldAbort() || !hostEl.isConnected) return;
 
-    const items = qrSets.filter(s => s?.name).map((s) => {
-        const name = s.name;
-        const isGlobal = activeGlobal.has(name);
-        const isChat = activeChat.has(name);
-        const cCount = charRefs.get(name) || 0;
-        const isChained = !isGlobal && !isChat && cCount === 0 && chainedUsed.has(name);
-        const inUse = isGlobal || isChat || cCount > 0 || isChained;
-        const btnCount = Array.isArray(s.qrList) ? s.qrList.length : (Array.isArray(s.quickReplySlots) ? s.quickReplySlots.length : 0);
-        const bytes = byteLength(JSON.stringify(s));
-        const sk = normalizeSkeletonName(name);
-        const isDup = Boolean(sk && (skelGroups.get(sk)?.length || 0) > 1);
-
-        const badges = [{ text: `${btnCount} 个按钮` }, { text: formatBytes(bytes) }];
-        if (isGlobal) badges.unshift({ text: '全局挂载', type: 'good' });
-        if (isChat) badges.unshift({ text: '当前会话', type: 'em' });
-        if (cCount > 0) badges.push({ text: `${cCount} 角色绑定`, type: 'good' });
-        if (isChained) badges.unshift({ text: '子菜单/脚本联动', type: 'good' });
-        if (isDup) badges.push({ text: '同系列多版本', type: 'warn' });
-
-        return {
-            id: name,
-            name,
-            sub: inUse ? '正在使用中（默认加锁保护）' : '未挂载闲置',
-            badges,
-            inUse,
-            isDup,
-            systemLocked: name === 'Default',
-            filterGroup: isDup ? 'dup' : (inUse ? 'used' : 'idle'),
-            bytes,
-        };
-    }).sort((a, b) => Number(a.inUse) - Number(b.inUse) || b.bytes - a.bytes);
-
-    const idleCount = items.filter(i => !i.inUse).length;
-    const dupCount = items.filter(i => i.isDup).length;
-    const usedCount = items.filter(i => i.inUse).length;
-
-    renderMultiDeleteView(hostEl, footerEl, {
-        subtitle: `共 <strong>${items.length}</strong> 套快捷回复集（闲置未挂载 <strong>${idleCount}</strong> 套${dupCount ? ` · 同名多版本 <strong>${dupCount}</strong> 套` : ''}）。`,
-        filters: [
-            { value: 'all', label: `全部 (${items.length})` },
-            { value: 'idle', label: `闲置未挂载 (${idleCount})`, match: i => !i.inUse },
-            { value: 'dup', label: `同系列重复 (${dupCount})`, match: i => i.isDup },
-            { value: 'used', label: `使用中 (${usedCount})`, match: i => i.inUse },
-        ],
-        items,
-        onClose,
-        onReload: () => renderQuickRepliesTab(hostEl, footerEl, { onClose }),
-        onDelete: async (selectedNames) => {
-            const qrMod = await safeImport(QUICK_REPLY_MODULE);
-            const qrApi = qrMod?.quickReplyApi;
-            let okCount = 0;
-            for (const name of selectedNames) {
-                try {
-                    if (typeof qrApi?.deleteSet === 'function' && typeof qrApi?.getSetByName === 'function' && qrApi.getSetByName(name)) {
-                        await qrApi.deleteSet(name);
-                    } else {
-                        await apiPost('/api/quick-replies/delete', { name });
+            const yieldIfNeeded = createFrameYielder(12);
+            progress.update(45, 100, '追踪挂载与子菜单调用链…');
+            const ctx = getSTContext();
+            const qrSettings = ctx?.extensionSettings?.quickReplyV2;
+            const activeGlobal = new Set(
+                (qrSettings?.config?.setList || []).map(x => (typeof x?.set === 'string' ? x.set : x?.set?.name)).filter(Boolean),
+            );
+            const activeChat = new Set(
+                (ctx?.chatMetadata?.quickReply?.setList || []).map(x => (typeof x?.set === 'string' ? x.set : x?.set?.name)).filter(Boolean),
+            );
+            const charRefs = new Map(); // qrName -> count
+            if (qrSettings?.characterConfigs && typeof qrSettings.characterConfigs === 'object') {
+                for (const cfg of Object.values(qrSettings.characterConfigs)) {
+                    for (const item of cfg?.setList || []) {
+                        const sn = typeof item?.set === 'string' ? item.set : item?.set?.name;
+                        if (sn) charRefs.set(sn, (charRefs.get(sn) || 0) + 1);
                     }
-                    okCount++;
-                } catch (err) {
-                    console.warn(`[ST-Slimmer] 删除快捷回复 ${name} 失败:`, err);
                 }
             }
-            if (okCount) notify('success', `已删除 ${okCount} 套快捷回复集`);
+
+            // 递归追踪被活跃 QR 集作为右键/二级子菜单 (contextList / contextMenu) 或 /qr /run 命令调用的子集
+            const setByName = new Map(qrSets.filter(s => s?.name).map(s => [s.name, s]));
+            const nameMatchReMap = new Map();
+            for (const n of setByName.keys()) {
+                const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                nameMatchReMap.set(n, new RegExp(`(?:^|[\\s"'=|.,;:/])(${esc})(?=$|[\\s"'=|.,;:/])`));
+            }
+            const collectReferencedSetsInCommand = (rawMsg, curName, linkedSet) => {
+                const msg = String(rawMsg || '');
+                if (!msg || !/(?:^|[|\s])\/(?:qr(?:-[a-z0-9-]+)?|run)\b/i.test(msg)) return;
+                for (const [otherName, re] of nameMatchReMap) {
+                    if (otherName !== curName && re.test(msg)) linkedSet.add(otherName);
+                }
+            };
+
+            const chainedUsed = new Set();
+            const bfsQueue = [...activeGlobal, ...activeChat, ...charRefs.keys()];
+            const visited = new Set(bfsQueue);
+            while (bfsQueue.length > 0) {
+                if (shouldAbort()) return;
+                await yieldIfNeeded();
+                const curName = bfsQueue.shift();
+                const curSet = setByName.get(curName);
+                if (!curSet) continue;
+                const linked = new Set();
+                for (const qr of curSet.qrList || []) {
+                    for (const ctxItem of qr?.contextList || []) {
+                        const sub = typeof ctxItem?.set === 'string' ? ctxItem.set : ctxItem?.set?.name;
+                        if (sub) linked.add(sub);
+                    }
+                    collectReferencedSetsInCommand(qr?.message, curName, linked);
+                }
+                for (const slot of curSet.quickReplySlots || []) {
+                    for (const cm of slot?.contextMenu || []) {
+                        if (cm?.preset) linked.add(cm.preset);
+                    }
+                    collectReferencedSetsInCommand(slot?.mes, curName, linked);
+                }
+                for (const subName of linked) {
+                    if (!setByName.has(subName)) continue;
+                    chainedUsed.add(subName);
+                    if (!visited.has(subName)) {
+                        visited.add(subName);
+                        bfsQueue.push(subName);
+                    }
+                }
+            }
+
+            // 按去版本号系列名统计同系列重复集（排除泛化短名）
+            const skelGroups = new Map();
+            for (const s of qrSets) {
+                if (!s?.name) continue;
+                const sk = extractAssetSeriesKey(s.name) || normalizeSkeletonName(s.name);
+                if (sk && sk.length >= 2 && !GENERIC_ASSET_SKELETONS.has(sk)) {
+                    if (!skelGroups.has(sk)) skelGroups.set(sk, []);
+                    skelGroups.get(sk).push(s.name);
+                }
+            }
+
+            const validQrSets = qrSets.filter(s => s?.name);
+            const items = [];
+            for (let i = 0; i < validQrSets.length; i++) {
+                if (shouldAbort()) return;
+                const s = validQrSets[i];
+                const name = s.name;
+                const isGlobal = activeGlobal.has(name);
+                const isChat = activeChat.has(name);
+                const cCount = charRefs.get(name) || 0;
+                const isChained = !isGlobal && !isChat && cCount === 0 && chainedUsed.has(name);
+                const inUse = isGlobal || isChat || cCount > 0 || isChained;
+                const btnCount = Array.isArray(s.qrList) ? s.qrList.length : (Array.isArray(s.quickReplySlots) ? s.quickReplySlots.length : 0);
+                const bytes = byteLength(JSON.stringify(s));
+                const sk = extractAssetSeriesKey(name) || normalizeSkeletonName(name);
+                const isDup = Boolean(sk && !GENERIC_ASSET_SKELETONS.has(sk) && (skelGroups.get(sk)?.length || 0) > 1);
+
+                const badges = [{ text: `${btnCount} 个按钮` }];
+                if (isGlobal) badges.unshift({ text: '全局挂载', type: 'good' });
+                if (isChat) badges.unshift({ text: '当前会话', type: 'em' });
+                if (cCount > 0) badges.push({ text: `${cCount} 角色绑定`, type: 'good' });
+                if (isChained) badges.unshift({ text: '子菜单/脚本联动', type: 'good' });
+                if (isDup) badges.push({ text: '同系列多版本', type: 'warn' });
+
+                items.push({
+                    id: name,
+                    name,
+                    sub: inUse ? '正在使用中（默认加锁保护）' : '未挂载闲置',
+                    badges,
+                    inUse,
+                    isDup,
+                    systemLocked: name === 'Default',
+                    filterGroup: isDup ? 'dup' : (inUse ? 'used' : 'idle'),
+                    bytes,
+                    sizeBytes: bytes,
+                });
+                if ((i & 15) === 0) {
+                    progress.update(70 + Math.round(((i + 1) / Math.max(1, validQrSets.length)) * 30), 100, `测算体积与查重 (${i + 1}/${validQrSets.length})…`);
+                    await yieldIfNeeded();
+                }
+            }
+
+            items.sort((a, b) => Number(a.inUse) - Number(b.inUse) || b.bytes - a.bytes);
+            if (shouldAbort() || !hostEl.isConnected) return;
+            storageTabCache.set('qr', items);
+            renderScanned(items);
         },
     });
+    registerCleanup?.(() => standby.abort());
+    if (forceScan) standby.trigger();
 }
 
 // ============================================================================
 // 4. 闲置背景图 (/api/backgrounds/all + /delete) 批量清理
 // ============================================================================
 
-async function renderBackgroundsTab(hostEl, footerEl, { onClose }) {
-    hostEl.innerHTML = `<div class="sts-empty">正在读取背景图列表…</div>`;
+async function renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup, forceScan = false }) {
     footerEl.replaceChildren();
 
-    let bgList = [];
-    try {
-        const res = await apiPost('/api/backgrounds/all', {});
-        if (Array.isArray(res?.images)) {
-            bgList = res.images;
-        } else if (Array.isArray(res)) {
-            bgList = res.map(b => (typeof b === 'string'
-                ? { filename: b, isAnimated: /\.(?:mp4|webm|gif|webp|avif)$/i.test(b) }
-                : b));
-        }
-    } catch (err) {
-        if (hostEl.isConnected) {
-            hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">读取背景图列表失败：${escapeHtml(err?.message || err)}</div>`;
-        }
+    const renderScanned = (cached) => {
+        if (!hostEl.isConnected) return;
+        const { items, bgMod } = cached;
+        const animCount = items.filter(i => i.filterGroup === 'anim').length;
+        const rescanRow = createRescanToolbarRow(() => {
+            storageTabCache.delete('backgrounds');
+            renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+        });
+
+        renderMultiDeleteView(hostEl, footerEl, {
+            extraHeaderActions: rescanRow,
+            filters: [
+                { value: 'all', label: `全部 (${items.length})` },
+                { value: 'anim', label: `动态背景 (${animCount})` },
+                { value: 'static', label: `静态图片 (${items.length - animCount})` },
+            ],
+            items,
+            onClose,
+            onReload: () => {
+                storageTabCache.delete('backgrounds');
+                return renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+            },
+            onDelete: async (selectedFiles) => {
+                let okCount = 0;
+                for (const bg of selectedFiles) {
+                    try {
+                        await apiPost('/api/backgrounds/delete', { bg }, { rawText: true });
+                        okCount++;
+                    } catch (err) {
+                        console.warn(`[ST-Slimmer] 删除背景图 ${bg} 失败:`, err);
+                    }
+                }
+                storageTabCache.delete('backgrounds');
+                if (okCount) {
+                    try { await bgMod?.getBackgrounds?.(); } catch {}
+                    notify('success', `已删除 ${okCount} 张背景图（含对应缩略图缓存）`);
+                }
+            },
+        });
+    };
+
+    if (!forceScan && storageTabCache.has('backgrounds')) {
+        renderScanned(storageTabCache.get('backgrounds'));
         return;
     }
-    if (!hostEl.isConnected) return;
 
-    const ctx = getSTContext();
-    const bgMod = await safeImport(BACKGROUNDS_MODULE);
-    const currentBg = String(bgMod?.background_settings?.name || '').trim();
-    const chatLockedBg = String(ctx?.chatMetadata?.custom_background || '')
-        .replace(/^.*\/backgrounds\//i, '')
-        .replace(/\?.*$/, '');
+    const standby = renderManualScanStandby(hostEl, {
+        buttonText: '扫描背景图列表',
+        buttonIcon: 'fa-image',
+        onStart: async ({ progress, shouldAbort }) => {
+            progress.setIndeterminate('读取背景图列表…');
+            let bgList = [];
+            try {
+                const res = await apiPost('/api/backgrounds/all', {});
+                if (Array.isArray(res?.images)) {
+                    bgList = res.images;
+                } else if (Array.isArray(res)) {
+                    bgList = res.map(b => (typeof b === 'string'
+                        ? { filename: b, isAnimated: /\.(?:mp4|webm|gif|webp|avif)$/i.test(b) }
+                        : b));
+                }
+            } catch (err) {
+                if (hostEl.isConnected) {
+                    hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">读取背景图列表失败：${escapeHtml(err?.message || err)}</div>`;
+                }
+                return;
+            }
+            if (shouldAbort() || !hostEl.isConnected) return;
 
-    const items = bgList.filter(b => b?.filename && b.filename !== '__transparent.png').map((b) => {
-        const fn = b.filename;
-        const isCurrent = fn === currentBg || (chatLockedBg && decodeURIComponent(chatLockedBg) === fn);
-        const badges = [];
-        if (isCurrent) badges.push({ text: '当前使用', type: 'good' });
-        if (b.isAnimated) badges.push({ text: '动态图/视频', type: 'warn' });
-        return {
-            id: fn,
-            name: fn,
-            sub: b.isAnimated ? '动态背景（通常占用体积较大）' : '静态背景图',
-            badges,
-            inUse: isCurrent,
-            filterGroup: b.isAnimated ? 'anim' : 'static',
-        };
-    });
+            const yieldIfNeeded = createFrameYielder(12);
+            const ctx = getSTContext();
+            const bgMod = await safeImport(BACKGROUNDS_MODULE);
+            const currentBg = String(bgMod?.background_settings?.name || '').trim();
+            const rawCustomBg = String(ctx?.chatMetadata?.custom_background || '').trim()
+                .replace(/^url\(\s*['"]?|['"]?\s*\)$/gi, '')
+                .replace(/^(?:.*\/)?backgrounds\//i, '')
+                .replace(/[?#].*$/, '');
+            const chatLockedBg = safeDecodeURIComponent(rawCustomBg);
 
-    const animCount = items.filter(i => i.filterGroup === 'anim').length;
-
-    renderMultiDeleteView(hostEl, footerEl, {
-        subtitle: `共 <strong>${items.length}</strong> 张背景壁纸。这是你的壁纸库而非缓存，当前背景已锁定，只勾选不再需要的。`,
-        filters: [
-            { value: 'all', label: `全部 (${items.length})` },
-            { value: 'anim', label: `动态背景 (${animCount})` },
-            { value: 'static', label: `静态图片 (${items.length - animCount})` },
-        ],
-        items,
-        onClose,
-        onReload: () => renderBackgroundsTab(hostEl, footerEl, { onClose }),
-        onDelete: async (selectedFiles) => {
-            let okCount = 0;
-            for (const bg of selectedFiles) {
-                try {
-                    await apiPost('/api/backgrounds/delete', { bg }, { rawText: true });
-                    okCount++;
-                } catch (err) {
-                    console.warn(`[ST-Slimmer] 删除背景图 ${bg} 失败:`, err);
+            const filtered = bgList.filter(b => b?.filename && b.filename !== '__transparent.png');
+            const items = [];
+            for (let i = 0; i < filtered.length; i++) {
+                if (shouldAbort()) return;
+                const b = filtered[i];
+                const fn = b.filename;
+                const isCurrent = fn === currentBg || Boolean(chatLockedBg && chatLockedBg === fn);
+                const badges = [];
+                if (isCurrent) badges.push({ text: '当前使用', type: 'good' });
+                if (b.isAnimated) badges.push({ text: '动态图/视频', type: 'warn' });
+                const sizeBytes = Number(b.size) || 0;
+                items.push({
+                    id: fn,
+                    name: fn,
+                    sub: b.isAnimated ? '动态背景（通常占用体积较大）' : '静态背景图',
+                    badges,
+                    inUse: isCurrent,
+                    sizeBytes,
+                    filterGroup: b.isAnimated ? 'anim' : 'static',
+                });
+                if ((i & 63) === 0) {
+                    progress.update(i + 1, Math.max(1, filtered.length), `整理背景图 (${i + 1}/${filtered.length})…`);
+                    await yieldIfNeeded();
                 }
             }
-            if (okCount) {
-                try { await bgMod?.getBackgrounds?.(); } catch {}
-                notify('success', `已删除 ${okCount} 张背景图（含对应缩略图缓存）`);
-            }
+
+            if (shouldAbort() || !hostEl.isConnected) return;
+            const cached = { items, bgMod };
+            storageTabCache.set('backgrounds', cached);
+            renderScanned(cached);
         },
     });
+    registerCleanup?.(() => standby.abort());
+    if (forceScan) standby.trigger();
 }
 
 // ============================================================================
@@ -858,137 +1075,46 @@ const SAFE_EPHEMERAL_LS_DESC = new Map([
     ['extension_update_nag', '酒馆原生 · 扩展更新提醒时间戳缓存（清理无损）'],
 ]);
 
-// 多插件/系统共享的默认 IndexedDB 数据库名（系统锁定保护，禁止单方面整库删除）
-const SYSTEM_PROTECTED_IDB_RE = /^(?:localforage|keyval-store|sillytavern|firebase|workbox)/i;
-
 function isCoreProtectedLocalStorageKey(key) {
     const k = String(key || '');
     if (!k || k.toLowerCase().startsWith('st_slimmer_')) return false;
     return CORE_PROTECTED_LS_PATTERNS.some(re => re.test(k));
 }
 
-function deleteIndexedDbDatabase(dbName) {
-    return new Promise((resolve) => {
-        const idb = globalThis.indexedDB;
-        if (!idb || typeof idb.deleteDatabase !== 'function') {
-            resolve({ ok: false, blocked: false });
-            return;
-        }
-        let settled = false;
-        const finish = (res) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            resolve(res);
-        };
-        const timer = setTimeout(() => finish({ ok: false, blocked: true }), 3500);
-        try {
-            const req = idb.deleteDatabase(dbName);
-            req.onsuccess = () => finish({ ok: true, blocked: false });
-            req.onerror = () => finish({ ok: false, blocked: false });
-            req.onblocked = () => finish({ ok: false, blocked: true });
-        } catch {
-            finish({ ok: false, blocked: false });
-        }
-    });
-}
-
 /**
  * 扫描浏览器当前域名下的 localStorage 与 IndexedDB，结合全部现存插件（含已禁用插件）JS 源码反查精确判定归属
  */
-export async function scanBrowserStorageItems() {
-    const extReport = await scanAllInstalledExtensions().catch(() => ({ extensions: [] }));
+async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null } = {}) {
+    onProgress?.(5, 100, '读取已装扩展清单…');
+    const extReport = await scanAllInstalledExtensions({ shouldAbort }).catch(() => ({ extensions: [] }));
+    if (shouldAbort?.()) return { items: [], totalLsBytes: 0, idbCount: 0, idbSupported: false };
     const installedExts = Array.isArray(extReport?.extensions) ? extReport.extensions : [];
-    const thirdParties = installedExts.filter(e => e.isThirdParty);
-    const ownershipMap = await scanInstalledPluginStorageOwnership(installedExts).catch(() => new Map());
+    const ownershipMap = await scanInstalledPluginStorageOwnership(installedExts, {
+        concurrency: 4,
+        shouldAbort,
+        onProgress: (done, total) => {
+            const pct = 15 + (total > 0 ? Math.round((done / total) * 55) : 55);
+            onProgress?.(pct, 100, `反查插件存储归属 (${done}/${total})…`);
+        },
+    }).catch(() => new Map());
+    if (shouldAbort?.()) return { items: [], totalLsBytes: 0, idbCount: 0, idbSupported: false };
 
-    const selfExt = thirdParties.find(e => e.isSelf) || { displayName: '酒馆瘦身管家', isSelf: true, isDisabled: false };
-    const pluginMatchers = thirdParties.map((ext) => {
-        const own = ownershipMap.get(ext.rawName) || {};
-        const nkSlug = normPluginKey(ext.folderSlug);
-        const nkStripped = normPluginKey(ext.folderSlug.replace(/^(?:sillytavern|st)-/i, ''));
-        const nkDisp = normPluginKey(ext.displayName);
-        const tokens = new Set([
-            ext.folderSlug.toLowerCase(),
-            ext.folderSlug.toLowerCase().replace(/-/g, '_'),
-            nkSlug,
-            nkStripped,
-            nkDisp,
-            ...(KNOWN_PLUGIN_KEY_ALIASES[nkSlug] || []).map(s => String(s).toLowerCase()),
-            ...(KNOWN_PLUGIN_KEY_ALIASES[nkStripped] || []).map(s => String(s).toLowerCase()),
-            ...(own.settingsKeys || []).map(s => String(s).toLowerCase()),
-        ].filter(t => t && t.length >= 3));
+    const { matchLsOwner: rawMatchLs, matchIdbOwner: rawMatchIdb } = createPluginStorageOwnershipMatcher(installedExts, ownershipMap);
+    const matchLsOwner = (key) => rawMatchLs(key, { includeRuntimeFallback: true });
+    const matchIdbOwner = (dbName) => rawMatchIdb(dbName, { includeRuntimeFallback: true });
 
-        return {
-            ext,
-            exactLsLower: new Set((own.localStorageKeys || []).map(k => k.toLowerCase())),
-            lsPrefixesLower: (own.localStoragePrefixes || []).map(p => p.toLowerCase()),
-            exactIdbLower: new Set((own.indexedDbNames || []).map(n => n.toLowerCase())),
-            idbPrefixesLower: (own.indexedDbPrefixes || []).map(p => p.toLowerCase()),
-            tokens: [...tokens],
-            normTokens: [...tokens].map(normPluginKey).filter(t => t.length >= 3),
-        };
-    });
-
-    const matchLsOwner = (key) => {
-        const kLower = key.toLowerCase();
-        if (kLower.startsWith('st_slimmer_')) return selfExt;
-        for (const pm of pluginMatchers) {
-            if (pm.exactLsLower.has(kLower)) return pm.ext;
-        }
-        for (const pm of pluginMatchers) {
-            if (pm.lsPrefixesLower.some(p => kLower.startsWith(p))) return pm.ext;
-        }
-        const kNorm = normPluginKey(key);
-        for (const pm of pluginMatchers) {
-            for (const tk of pm.tokens) {
-                if (kLower === tk
-                    || kLower.startsWith(`${tk}_`)
-                    || kLower.startsWith(`${tk}:`)
-                    || kLower.startsWith(`${tk}-`)
-                    || kLower.startsWith(`${tk}.`)) {
-                    return pm.ext;
-                }
-            }
-            if (kNorm && pm.normTokens.some(nt => nt.length >= 4 && (kNorm === nt || kNorm.startsWith(nt)))) {
-                return pm.ext;
-            }
-        }
-        if (globalThis.TavernHelper && /^(?:th_|tavernhelper)/i.test(key)) {
-            return { displayName: '酒馆助手 (TavernHelper)', isDisabled: false };
-        }
-        return null;
-    };
-
-    const matchIdbOwner = (dbName) => {
-        const dLower = dbName.toLowerCase();
-        const dNorm = normPluginKey(dbName);
-        for (const pm of pluginMatchers) {
-            if (pm.exactIdbLower.has(dLower)) return pm.ext;
-            if (pm.idbPrefixesLower.some(p => dLower.startsWith(p))) return pm.ext;
-        }
-        for (const pm of pluginMatchers) {
-            if (pm.tokens.some(tk => dLower === tk || dLower.startsWith(`${tk}_`) || dLower.startsWith(`${tk}-`))) {
-                return pm.ext;
-            }
-            if (dNorm && pm.normTokens.some(nt => nt.length >= 4 && (dNorm === nt || dNorm.includes(nt)))) {
-                return pm.ext;
-            }
-        }
-        if (globalThis.TavernHelper && /^(?:th_|tavernhelper)/i.test(dbName)) {
-            return { displayName: '酒馆助手 (TavernHelper)', isDisabled: false };
-        }
-        return null;
-    };
-
+    const yieldIfNeeded = createFrameYielder(12);
     const items = [];
     let totalLsBytes = 0;
 
     // 1. 枚举 localStorage
+    onProgress?.(75, 100, '扫描 localStorage 键值…');
     try {
         const ls = globalThis.localStorage;
         if (ls && typeof ls.length === 'number') {
             for (let i = 0; i < ls.length; i++) {
+                if (shouldAbort?.()) return { items: [], totalLsBytes: 0, idbCount: 0, idbSupported: false };
+                await yieldIfNeeded();
                 const key = ls.key(i);
                 if (!key) continue;
                 const val = ls.getItem(key) ?? '';
@@ -1002,10 +1128,11 @@ export async function scanBrowserStorageItems() {
                         rawKey: key,
                         name: `[localStorage] ${key}`,
                         sub: SAFE_EPHEMERAL_LS_DESC.get(key),
-                        badges: [{ text: '安全无损缓存', type: 'good' }, { text: formatBytes(bytes) }],
+                        badges: [{ text: '安全无损缓存', type: 'good' }],
                         inUse: false,
                         filterGroup: 'safe',
                         bytes,
+                        sizeBytes: bytes,
                         remove: async () => { ls.removeItem(key); return { ok: true }; },
                     });
                     continue;
@@ -1018,18 +1145,18 @@ export async function scanBrowserStorageItems() {
                         rawKey: key,
                         name: `[localStorage] ${key}`,
                         sub: '酒馆原生偏好或基础会话状态（系统锁定保护）',
-                        badges: [{ text: '酒馆核心 · 系统锁定', type: 'good' }, { text: formatBytes(bytes) }],
+                        badges: [{ text: '酒馆核心 · 系统锁定', type: 'good' }],
                         inUse: true,
                         systemLocked: true,
                         filterGroup: 'active',
                         bytes,
+                        sizeBytes: bytes,
                     });
                     continue;
                 }
 
                 const owner = matchLsOwner(key);
                 const preview = sanitizeStorageValuePreview(key, val);
-                const sizeType = bytes >= 250 * 1024 ? 'danger' : (bytes >= 60 * 1024 ? 'warn' : '');
 
                 if (owner) {
                     const selfHint = key === 'st_slimmer_asset_baselines_v1'
@@ -1043,11 +1170,11 @@ export async function scanBrowserStorageItems() {
                         sub: selfHint,
                         badges: [
                             { text: `归属：${owner.displayName}${owner.isDisabled ? ' (已关闭)' : ''}`, type: owner.isDisabled ? 'warn' : 'good' },
-                            { text: formatBytes(bytes), type: sizeType },
                         ],
                         inUse: true,
                         filterGroup: 'active',
                         bytes,
+                        sizeBytes: bytes,
                         remove: async () => { ls.removeItem(key); return { ok: true }; },
                     });
                 } else {
@@ -1059,11 +1186,11 @@ export async function scanBrowserStorageItems() {
                         sub: `经 JS 源码反查无任何已装扩展认领 · 预览：${preview}`,
                         badges: [
                             { text: '疑似卸载残留 · 默认加锁', type: 'warn' },
-                            { text: formatBytes(bytes), type: sizeType },
                         ],
                         inUse: true,
                         filterGroup: 'orphan',
                         bytes,
+                        sizeBytes: bytes,
                         remove: async () => { ls.removeItem(key); return { ok: true }; },
                     });
                 }
@@ -1072,6 +1199,7 @@ export async function scanBrowserStorageItems() {
     } catch {}
 
     // 2. 枚举 IndexedDB 数据库（浏览器支持 indexedDB.databases() 时生效）
+    onProgress?.(92, 100, '扫描 IndexedDB 数据库…');
     let idbCount = 0;
     let idbSupported = false;
     try {
@@ -1079,6 +1207,8 @@ export async function scanBrowserStorageItems() {
             idbSupported = true;
             const dbs = await globalThis.indexedDB.databases();
             for (const db of (Array.isArray(dbs) ? dbs : [])) {
+                if (shouldAbort?.()) return { items: [], totalLsBytes: 0, idbCount: 0, idbSupported: false };
+                await yieldIfNeeded();
                 const dbName = String(db?.name || '').trim();
                 if (!dbName) continue;
                 idbCount++;
@@ -1147,82 +1277,124 @@ export async function scanBrowserStorageItems() {
         || a.name.localeCompare(b.name)
     ));
 
+    onProgress?.(100, 100, '浏览器存储扫描完成');
     return { items, totalLsBytes, idbCount, idbSupported };
 }
 
-async function renderBrowserStorageTab(hostEl, footerEl, { onClose }) {
-    hostEl.innerHTML = `<div class="sts-empty">正在扫描浏览器 localStorage / IndexedDB 配额与插件源码归属…</div>`;
+async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerCleanup, forceScan = false }) {
     footerEl.replaceChildren();
 
-    let scanRes;
-    try {
-        scanRes = await scanBrowserStorageItems();
-    } catch (err) {
-        if (hostEl.isConnected) {
-            hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">扫描浏览器本地存储失败：${escapeHtml(err?.message || err)}</div>`;
-        }
+    const renderScanned = (scanRes) => {
+        if (!hostEl.isConnected) return;
+        const { items, totalLsBytes, idbCount, idbSupported } = scanRes;
+        const quotaBytes = 5 * 1024 * 1024;
+        const pct = Math.min(100, Math.round((totalLsBytes / quotaBytes) * 1000) / 10);
+        const barColor = pct >= 85 ? 'var(--sts-danger)' : (pct >= 60 ? 'var(--sts-warn)' : 'var(--sts-accent)');
+
+        const quotaCard = document.createElement('div');
+        quotaCard.className = 'sts-card';
+        quotaCard.innerHTML = `
+            <div class="sts-row" style="justify-content:space-between;margin-bottom:6px;">
+                <span style="font-weight:600;font-size:13px;">localStorage 占用 <strong>${formatBytes(totalLsBytes)}</strong> / ~5 MB（${pct}%）</span>
+                <div class="sts-row">
+                    <span class="sts-badge">${idbSupported ? `IndexedDB 库：${idbCount} 个` : '不支持枚举 IndexedDB'}</span>
+                </div>
+            </div>
+            <div style="height:7px;border-radius:999px;background:color-mix(in srgb, var(--sts-text) 14%, transparent);overflow:hidden;">
+                <div style="height:100%;width:${Math.max(pct, totalLsBytes > 0 ? 1 : 0)}%;background:${barColor};transition:width .25s;"></div>
+            </div>
+        `;
+        const rescanBtn = document.createElement('button');
+        rescanBtn.type = 'button';
+        rescanBtn.className = 'sts-btn sts-btn-sm';
+        rescanBtn.innerHTML = '<i class="fa-solid fa-rotate"></i><span>重扫</span>';
+        rescanBtn.onclick = () => {
+            storageTabCache.delete('browser');
+            renderBrowserStorageTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+        };
+        quotaCard.querySelector('.sts-row .sts-row')?.appendChild(rescanBtn);
+
+        const safeCount = items.filter(i => i.filterGroup === 'safe').length;
+        const orphanCount = items.filter(i => i.filterGroup === 'orphan').length;
+        const activeCount = items.filter(i => i.filterGroup === 'active').length;
+
+        renderMultiDeleteView(hostEl, footerEl, {
+            extraHeaderActions: quotaCard,
+            filters: [
+                { value: 'all', label: `全部 (${items.length})` },
+                { value: 'safe', label: `安全缓存 (${safeCount})` },
+                { value: 'orphan', label: `疑似卸载残留 (${orphanCount})` },
+                { value: 'active', label: `在用/核心 (${activeCount})` },
+            ],
+            items,
+            onClose,
+            onReload: () => {
+                storageTabCache.delete('browser');
+                return renderBrowserStorageTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+            },
+            onDelete: async (selectedIds, chosenItems) => {
+                let freed = 0;
+                let okCount = 0;
+                let blockedDbs = 0;
+                let failedCount = 0;
+                for (const it of chosenItems) {
+                    if (typeof it.remove !== 'function') continue;
+                    try {
+                        const res = await it.remove();
+                        if (res?.ok) {
+                            okCount++;
+                            freed += it.bytes || 0;
+                        } else if (res?.blocked) {
+                            blockedDbs++;
+                        } else {
+                            failedCount++;
+                        }
+                    } catch {
+                        failedCount++;
+                    }
+                }
+                storageTabCache.delete('browser');
+                if (okCount > 0) {
+                    notify('success', `已清理 ${okCount} 项浏览器存储${freed > 0 ? `（释放 localStorage ${formatBytes(freed)}）` : ''}`);
+                }
+                if (blockedDbs > 0) {
+                    notify('warning', `有 ${blockedDbs} 个 IndexedDB 数据库当前仍被页面脚本持有连接，刷新网页后即可完成释放或再次清理`);
+                }
+                if (failedCount > 0) {
+                    notify('warning', `有 ${failedCount} 项存储未能成功移除`);
+                }
+            },
+        });
+    };
+
+    if (!forceScan && storageTabCache.has('browser')) {
+        renderScanned(storageTabCache.get('browser'));
         return;
     }
-    if (!hostEl.isConnected) return;
 
-    const { items, totalLsBytes, idbCount, idbSupported } = scanRes;
-    const quotaBytes = 5 * 1024 * 1024;
-    const pct = Math.min(100, Math.round((totalLsBytes / quotaBytes) * 1000) / 10);
-    const barColor = pct >= 85 ? 'var(--sts-danger, #e05252)' : (pct >= 60 ? 'var(--sts-warn, #d99b26)' : 'var(--sts-accent, #5b8def)');
-
-    const quotaCard = document.createElement('div');
-    quotaCard.className = 'sts-card';
-    quotaCard.innerHTML = `
-        <div class="sts-row" style="justify-content:space-between;margin-bottom:6px;">
-            <span style="font-weight:600;font-size:13px;">localStorage 占用 <strong>${formatBytes(totalLsBytes)}</strong> / ~5 MB（${pct}%）</span>
-            <span class="sts-badge">${idbSupported ? `IndexedDB 库：${idbCount} 个` : '当前浏览器不支持枚举 IndexedDB'}</span>
-        </div>
-        <div style="height:7px;border-radius:999px;background:rgba(128,128,128,0.2);overflow:hidden;">
-            <div style="height:100%;width:${Math.max(pct, totalLsBytes > 0 ? 1 : 0)}%;background:${barColor};transition:width .25s;"></div>
-        </div>
-        <div class="sts-hint" style="margin-top:6px;" title="浏览器为同源域名分配的 localStorage 上限通常约 5MB，写满后全馆会报 QuotaExceededError。">超过上限会导致 QuotaExceededError。疑似残留与在用插件存储均默认加锁，预览已脱敏。</div>
-    `;
-
-    const safeCount = items.filter(i => i.filterGroup === 'safe').length;
-    const orphanCount = items.filter(i => i.filterGroup === 'orphan').length;
-    const activeCount = items.filter(i => i.filterGroup === 'active').length;
-
-    renderMultiDeleteView(hostEl, footerEl, {
-        subtitle: items.length
-            ? `共 <strong>${items.length}</strong> 项：安全缓存 <strong>${safeCount}</strong> · 疑似残留 <strong>${orphanCount}</strong> · 在用/系统 <strong>${activeCount}</strong>。`
-            : '当前域名下没有 localStorage 或 IndexedDB 记录。',
-        extraHeaderActions: quotaCard,
-        filters: [
-            { value: 'all', label: `全部 (${items.length})` },
-            { value: 'safe', label: `安全缓存 (${safeCount})` },
-            { value: 'orphan', label: `疑似卸载残留 (${orphanCount})` },
-            { value: 'active', label: `在用/核心 (${activeCount})` },
-        ],
-        items,
-        onClose,
-        onReload: () => renderBrowserStorageTab(hostEl, footerEl, { onClose }),
-        onDelete: async (selectedIds, chosenItems) => {
-            let freed = 0;
-            let okCount = 0;
-            let blockedDbs = 0;
-            for (const it of chosenItems) {
-                if (typeof it.remove !== 'function') continue;
-                const res = await it.remove();
-                if (res?.ok) {
-                    okCount++;
-                    freed += it.bytes || 0;
-                } else if (res?.blocked) {
-                    blockedDbs++;
+    const standby = renderManualScanStandby(hostEl, {
+        buttonText: '扫描浏览器缓存',
+        buttonIcon: 'fa-globe',
+        onStart: async ({ progress, shouldAbort }) => {
+            let scanRes;
+            try {
+                scanRes = await scanBrowserStorageItems({
+                    shouldAbort,
+                    onProgress: (done, total, label) => progress.update(done, total, label),
+                });
+            } catch (err) {
+                if (hostEl.isConnected) {
+                    hostEl.innerHTML = `<div class="sts-alert sts-alert-danger">扫描浏览器本地存储失败：${escapeHtml(err?.message || err)}</div>`;
                 }
+                return;
             }
-            if (okCount > 0) {
-                notify('success', `已清理 ${okCount} 项浏览器存储${freed > 0 ? `（释放 localStorage ${formatBytes(freed)}）` : ''}`);
-            }
-            if (blockedDbs > 0) {
-                notify('warning', `有 ${blockedDbs} 个 IndexedDB 数据库当前仍被页面脚本持有连接，刷新网页后即可完成释放或再次清理`);
-            }
+            if (shouldAbort() || !hostEl.isConnected) return;
+            storageTabCache.set('browser', scanRes);
+            renderScanned(scanRes);
         },
     });
+    registerCleanup?.(() => standby.abort());
+    if (forceScan) standby.trigger();
 }
 
 // ============================================================================
@@ -1230,6 +1402,7 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose }) {
 // ============================================================================
 
 export async function renderStorageCleanerView(bodyEl, footerEl, { initialSubTab = 'settings', onClose } = {}) {
+    storageTabCache = new Map();
     let subTab = initialSubTab;
     let subCleanup = null;
     let renderSeq = 0;
@@ -1262,7 +1435,7 @@ export async function renderStorageCleanerView(bodyEl, footerEl, { initialSubTab
 
         const slotBody = document.createElement('div');
         const slotFooter = document.createElement('div');
-        slotFooter.style.display = 'contents';
+        slotFooter.className = 'sts-slot-contents';
         subContent.replaceChildren(slotBody);
         footerEl.replaceChildren(slotFooter);
 
@@ -1272,15 +1445,15 @@ export async function renderStorageCleanerView(bodyEl, footerEl, { initialSubTab
         };
 
         if (subTab === 'browser') {
-            await renderBrowserStorageTab(slotBody, slotFooter, { onClose });
+            await renderBrowserStorageTab(slotBody, slotFooter, { onClose, registerCleanup });
         } else if (subTab === 'maid') {
             await renderDataMaidTab(slotBody, slotFooter, { onClose, registerCleanup });
         } else if (subTab === 'qr') {
-            await renderQuickRepliesTab(slotBody, slotFooter, { onClose });
+            await renderQuickRepliesTab(slotBody, slotFooter, { onClose, registerCleanup });
         } else if (subTab === 'backgrounds') {
-            await renderBackgroundsTab(slotBody, slotFooter, { onClose });
+            await renderBackgroundsTab(slotBody, slotFooter, { onClose, registerCleanup });
         } else {
-            await renderSettingsSlimTab(slotBody, slotFooter, { onClose });
+            await renderSettingsSlimTab(slotBody, slotFooter, { onClose, registerCleanup });
         }
     };
 
@@ -1297,20 +1470,26 @@ export async function renderStorageCleanerView(bodyEl, footerEl, { initialSubTab
     await switchSubTab(subTab);
     return () => {
         renderSeq++;
+        storageTabCache.clear();
         try { subCleanup?.(); } catch {}
     };
 }
 
 export async function openStorageCleanerModal(initialSubTab = 'settings') {
+    let closed = false;
     let cleanup = null;
     const { body, footer, close } = openModal({
         id: 'sts-modal-storage',
         title: '<i class="fa-solid fa-broom"></i><span>缓存与残留清理</span>',
         size: 'wide',
         onClose: () => {
+            closed = true;
             try { cleanup?.(); } catch {}
         },
     });
     cleanup = await renderStorageCleanerView(body, footer, { initialSubTab, onClose: close });
+    if (closed) {
+        try { cleanup?.(); } catch {}
+    }
     return { close };
 }

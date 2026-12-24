@@ -187,21 +187,21 @@ export function extractExternalAssets(rawText, { includeImages = true, includeFo
         if (!found.has(u.href)) found.set(u.href, kind);
     };
 
-    // 1. @import "..." / @import url(...)
-    const importRe = /@import\s+(?:url\(\s*)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s)'";]+))\s*\)?/gi;
+    // 1. @import "..." / @import url(...)（零回溯跳过 data: Base64 大串并限制合法 URL 长度）
+    const importRe = /@import\s+(?:url\(\s*)?(?:"(?!data:)([^"\r\n]{1,2048})"|'(?!data:)([^'\r\n]{1,2048})'|(?!data:)([^\s)'";]{1,2048}))\s*\)?/gi;
     let m;
     while ((m = importRe.exec(stripped)) !== null) {
         record(m[1] || m[2] || m[3], 'font');
     }
 
-    // 2. CSS url(...)
-    const cssUrlRe = /url\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s)'"]+))\s*\)/gi;
+    // 2. CSS url(...)（直接忽略内嵌 data:image/... 百万字符 Base64，避免大字符串拷贝卡死主线程）
+    const cssUrlRe = /url\(\s*(?:"(?!data:)([^"\r\n]{1,2048})"|'(?!data:)([^'\r\n]{1,2048})'|(?!data:)([^\s)'"]{1,2048}))\s*\)/gi;
     while ((m = cssUrlRe.exec(stripped)) !== null) {
         record(m[1] || m[2] || m[3], '');
     }
 
     // 3. HTML <link href="..."> / <script src="..."> / <img src="...">
-    const tagAttrRe = /<(link|script|img|source)\b[^>]*?\b(?:href|src)\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s>"']+))/gi;
+    const tagAttrRe = /<(link|script|img|source)\b[^>]*?\b(?:href|src)\s*=\s*(?:"(?!data:)([^"\r\n]{1,2048})"|'(?!data:)([^'\r\n]{1,2048})'|(?!data:)([^\s>"']{1,2048}))/gi;
     while ((m = tagAttrRe.exec(stripped)) !== null) {
         const tag = m[1].toLowerCase();
         const url = m[2] || m[3] || m[4];
@@ -257,7 +257,19 @@ export function stripBrokenUrlsFromCode(rawCode, badUrlSet) {
         return full;
     });
 
-    // 3. 将 CSS url(坏链) 替换为 none（既不报 404/阻塞，也不破坏 CSS 语法结构）
+    // 3. 先处理 @font-face src 列表中的 url(坏链) format(...) / tech(...)，避免产出无效的 `none format(...)` 破坏后备字体
+    out = out.replace(
+        /url\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s)'"]+))\s*\)(?:\s+(?:format|tech)\([^)]*\))+/gi,
+        (full, a, b, c) => {
+            if (matchesBad(a || b || c)) {
+                strippedCount++;
+                return '';
+            }
+            return full;
+        },
+    ).replace(/(\bsrc\s*:\s*),(?:\s*,)*/gi, '$1').replace(/,(\s*,)+/g, ',').replace(/,\s*(?=[;}])/g, '');
+
+    // 3b. 将其余 CSS url(坏链) 替换为 none（既不报 404/阻塞，也不破坏 CSS 语法结构）
     out = out.replace(/url\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s)'"]+))\s*\)/gi, (full, a, b, c) => {
         if (matchesBad(a || b || c)) {
             strippedCount++;

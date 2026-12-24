@@ -125,16 +125,17 @@ export async function apiGet(url, { timeoutMs = 30000, rawText = false } = {}) {
  * 轻量消息通知（优先调用酒馆原生 toastr）
  */
 export function notify(type, message, title = EXTENSION_DISPLAY_NAME) {
+    const safeMsg = String(message ?? '');
     try {
         const t = globalThis.toastr;
         if (t && typeof t[type] === 'function') {
-            t[type](message, title);
+            t[type](safeMsg, title, { escapeHtml: true });
             return;
         }
     } catch {}
     const prefix = `[${title}]`;
-    if (type === 'error') console.error(prefix, message);
-    else console.log(prefix, message);
+    if (type === 'error') console.error(prefix, safeMsg);
+    else console.log(prefix, safeMsg);
 }
 
 /**
@@ -199,6 +200,40 @@ export function getActiveChatTarget() {
         charName,
         profileKey: isGroup ? `group:${ctx.groupId}` : `char:${avatar}`,
     };
+}
+
+/**
+ * 判断给定的存档目标是否正处于当前打开的会话中
+ */
+export function isTargetActiveChat(target) {
+    if (!target) return false;
+    const active = getActiveChatTarget();
+    if (!active) return false;
+    const targetChatId = String(target.chatId || '').replace(/\.jsonl$/i, '');
+    if (!targetChatId || active.chatId !== targetChatId) return false;
+    return target.isGroup
+        ? Boolean(active.isGroup && active.groupId === target.groupId)
+        : Boolean(!active.isGroup && active.avatar === target.avatar);
+}
+
+/**
+ * 安全转义正则元字符
+ */
+export function escapeRegExp(str) {
+    return String(str ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 安全解码 URI 组件（遇到含裸 % 的文件名时不抛 URIError）
+ */
+export function safeDecodeURIComponent(str) {
+    const raw = String(str ?? '');
+    if (!raw.includes('%')) return raw;
+    try {
+        return decodeURIComponent(raw);
+    } catch {
+        return raw;
+    }
 }
 
 /**

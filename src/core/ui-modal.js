@@ -6,7 +6,7 @@
  * 3. 修复点击穿透秒关 Bug：遮罩层仅在 pointerdown 与 click 均始于遮罩本身且打开满 160ms 后才响应关闭。
  */
 
-import { escapeHtml, getSTContext, notify } from './context.js';
+import { escapeHtml, formatBytes, getSTContext, notify } from './context.js';
 
 const parsedColorCache = new Map();
 let cachedThemeVars = null;
@@ -201,8 +201,11 @@ function computeThemeVariables() {
         '--sts-accent-line': `rgba(${a}, 0.5)`,
         '--sts-on-accent': `rgb(${onAccentRgb.join(', ')})`,
         '--sts-danger': `rgb(${dangerRgb[0]}, ${dangerRgb[1]}, ${dangerRgb[2]})`,
+        '--sts-danger-bg': `rgba(${dangerRgb[0]}, ${dangerRgb[1]}, ${dangerRgb[2]}, ${isDark ? 0.16 : 0.13})`,
         '--sts-good': `rgb(${goodRgb[0]}, ${goodRgb[1]}, ${goodRgb[2]})`,
+        '--sts-good-bg': `rgba(${goodRgb[0]}, ${goodRgb[1]}, ${goodRgb[2]}, ${isDark ? 0.16 : 0.13})`,
         '--sts-warn': `rgb(${warnRgb[0]}, ${warnRgb[1]}, ${warnRgb[2]})`,
+        '--sts-warn-bg': `rgba(${warnRgb[0]}, ${warnRgb[1]}, ${warnRgb[2]}, ${isDark ? 0.18 : 0.15})`,
     };
     cachedThemeAt = now;
     return cachedThemeVars;
@@ -359,6 +362,12 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
     const header = document.createElement('div');
     header.className = 'sts-modal-header';
 
+    const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'sts-nav-back-btn';
+    backBtn.hidden = true;
+    backBtn.innerHTML = '<i class="fa-solid fa-chevron-left"></i><span>总览</span>';
+
     const titleEl = document.createElement('h3');
     titleEl.className = 'sts-modal-title';
     titleEl.innerHTML = title;
@@ -370,7 +379,7 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
     closeBtn.title = '关闭 (Esc)';
     closeBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
 
-    header.append(titleEl, closeBtn);
+    header.append(backBtn, titleEl, closeBtn);
     modal.appendChild(header);
 
     const body = document.createElement('div');
@@ -458,6 +467,17 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
         footer,
         close,
         setTitle: (html) => { titleEl.innerHTML = html; },
+        setBackAction: (fnOrNull, label = '总览') => {
+            if (typeof fnOrNull === 'function') {
+                const sp = backBtn.querySelector('span');
+                if (sp) sp.textContent = label;
+                backBtn.onclick = fnOrNull;
+                backBtn.hidden = false;
+            } else {
+                backBtn.onclick = null;
+                backBtn.hidden = true;
+            }
+        },
     };
     if (id) activeModalsById.set(id, controller);
     return controller;
@@ -511,15 +531,101 @@ export function confirmModal({ title = '请确认操作', messageHtml = '', conf
 }
 
 /**
+ * 将体积字符串拆分为加粗数值与浅色单位（如 "6.4 MB" -> "6.4<span ...> MB</span>"）
+ */
+export function formatSizeHtml(rawSizeStr) {
+    const s = String(rawSizeStr || '').trim();
+    const m = /^([−+-]?[\d.]+)\s*([a-zA-Z]+)$/.exec(s);
+    if (!m) return escapeHtml(s);
+    return `${escapeHtml(m[1])}<span class="sts-item-size-unit"> ${escapeHtml(m[2])}</span>`;
+}
+
+/**
+ * 构建紧凑数值步进器 [-][input][+]（免弹软键盘微调，同时支持直接手输）
+ */
+export function createNumberStepper({ value = 0, min = 0, max = 999999, step = 1, onChange } = {}) {
+    const wrap = document.createElement('div');
+    wrap.className = 'sts-stepper';
+    const clamp = (n) => Math.min(max, Math.max(min, Number.isFinite(n) ? Math.round(n) : min));
+
+    const decBtn = document.createElement('button');
+    decBtn.type = 'button';
+    decBtn.className = 'sts-stepper-btn';
+    decBtn.setAttribute('aria-label', '减少');
+    decBtn.textContent = '−';
+
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = String(min);
+    if (max < 999999) input.max = String(max);
+    input.className = 'sts-stepper-input';
+    input.value = String(clamp(Number(value)));
+
+    const incBtn = document.createElement('button');
+    incBtn.type = 'button';
+    incBtn.className = 'sts-stepper-btn';
+    incBtn.setAttribute('aria-label', '增加');
+    incBtn.textContent = '＋';
+
+    const syncButtons = () => {
+        const cur = clamp(parseInt(input.value, 10));
+        decBtn.disabled = cur <= min;
+        incBtn.disabled = cur >= max;
+    };
+
+    const stepBy = (delta, e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const cur = clamp(parseInt(input.value, 10));
+        const next = clamp(cur + delta);
+        input.value = String(next);
+        syncButtons();
+        onChange?.(next, true);
+    };
+
+    decBtn.onclick = (e) => stepBy(-step, e);
+    incBtn.onclick = (e) => stepBy(step, e);
+    input.onclick = (e) => e.stopPropagation();
+    input.oninput = () => {
+        const parsed = parseInt(input.value, 10);
+        if (!Number.isFinite(parsed)) return;
+        const next = clamp(parsed);
+        syncButtons();
+        onChange?.(next, false);
+    };
+    input.onchange = () => {
+        const next = clamp(parseInt(input.value, 10));
+        input.value = String(next);
+        syncButtons();
+        onChange?.(next, true);
+    };
+
+    syncButtons();
+    wrap.append(decBtn, input, incBtn);
+    return {
+        el: wrap,
+        input,
+        setValue: (v) => {
+            input.value = String(clamp(Number(v)));
+            syncButtons();
+        },
+        getValue: () => clamp(parseInt(input.value, 10)),
+    };
+}
+
+/**
  * 在指定容器内原地渲染三重防误触「多选批量删除」视图
  */
 export function renderMultiDeleteView(bodyEl, footerEl, {
     subtitle = '',
     items = [],
     filters = [],
+    sortOptions = [],
+    defaultSort = '',
     extraHeaderActions = null,
     renderRowExtraActions = null,
     extraFooterButtons = null,
+    confirmExtraHtml = '',
     onClose = null,
     onDelete,
     onReload = null,
@@ -529,7 +635,13 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
     let unlockInUse = false;
     let searchQuery = '';
     let activeFilter = filters[0]?.value || 'all';
+    let activeSort = defaultSort || sortOptions[0]?.value || '';
     let busy = false;
+    const isCoarsePointer = Boolean(globalThis.matchMedia?.('(pointer: coarse)').matches);
+
+    const itemById = new Map();
+    for (const it of items) itemById.set(it.id, it);
+    const getItemBytes = (it) => Number(it?.sizeBytes ?? it?.bytes ?? it?.size) || 0;
 
     bodyEl.replaceChildren();
     footerEl.replaceChildren();
@@ -577,24 +689,43 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
     const searchInput = document.createElement('input');
     searchInput.type = 'search';
     searchInput.className = 'sts-input sts-search';
-    searchInput.placeholder = '搜索名称…';
+    searchInput.placeholder = '搜索…';
     searchInput.oninput = () => {
         searchQuery = searchInput.value.trim().toLowerCase();
         renderLimit = PAGE_SIZE;
         renderList();
     };
+    toolbar.appendChild(searchInput);
+
+    if (Array.isArray(sortOptions) && sortOptions.length > 1) {
+        const sortSel = document.createElement('select');
+        sortSel.className = 'sts-select';
+        for (const optDef of sortOptions) {
+            const opt = document.createElement('option');
+            opt.value = optDef.value;
+            opt.textContent = optDef.label;
+            if (optDef.value === activeSort) opt.selected = true;
+            sortSel.appendChild(opt);
+        }
+        sortSel.onchange = () => {
+            activeSort = sortSel.value;
+            renderLimit = PAGE_SIZE;
+            renderList();
+        };
+        toolbar.appendChild(sortSel);
+    }
 
     const selectVisibleBtn = document.createElement('button');
     selectVisibleBtn.type = 'button';
     selectVisibleBtn.className = 'sts-btn sts-btn-sm';
-    selectVisibleBtn.textContent = '全选当前';
+    selectVisibleBtn.textContent = '全选';
 
     const clearSelBtn = document.createElement('button');
     clearSelBtn.type = 'button';
     clearSelBtn.className = 'sts-btn sts-btn-sm';
     clearSelBtn.textContent = '清空';
 
-    toolbar.append(searchInput, selectVisibleBtn, clearSelBtn);
+    toolbar.append(selectVisibleBtn, clearSelBtn);
     stage.appendChild(toolbar);
 
     const hasInUseItems = items.some(it => (it.inUse || it.userLocked) && !it.systemLocked);
@@ -614,7 +745,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
             renderList();
         };
         const lockSpan = document.createElement('span');
-        lockSpan.textContent = '解除使用中 / 已上锁项目的勾选保护';
+        lockSpan.textContent = '解锁使用中 / 已上锁项';
         lockRow.append(lockBox, lockSpan);
         stage.appendChild(lockRow);
     }
@@ -636,15 +767,6 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
         }
     }
 
-    if (typeof onClose === 'function') {
-        const cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'sts-btn';
-        cancelBtn.textContent = '关闭';
-        cancelBtn.onclick = onClose;
-        actions.appendChild(cancelBtn);
-    }
-
     const deleteBtn = document.createElement('button');
     deleteBtn.type = 'button';
     deleteBtn.className = 'sts-btn sts-btn-danger';
@@ -655,7 +777,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
 
     function getFilteredItems() {
         const activeFilterObj = activeFilter === 'all' ? null : filters.find(f => f.value === activeFilter);
-        return items.filter(it => {
+        const filtered = items.filter(it => {
             if (activeFilter !== 'all') {
                 if (typeof activeFilterObj?.match === 'function') {
                     if (!activeFilterObj.match(it)) return false;
@@ -669,6 +791,13 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
             }
             return true;
         });
+        if (activeSort && sortOptions.length > 1) {
+            const sortObj = sortOptions.find(s => s.value === activeSort);
+            if (typeof sortObj?.compare === 'function') {
+                filtered.sort(sortObj.compare);
+            }
+        }
+        return filtered;
     }
 
     function isSelectable(it) {
@@ -678,10 +807,25 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
         return true;
     }
 
+    function calcSelectedBytes() {
+        let sum = 0;
+        for (const id of selected) {
+            sum += getItemBytes(itemById.get(id));
+        }
+        return sum;
+    }
+
     function updateFooter() {
         const count = selected.size;
-        statusSpan.textContent = `共 ${items.length} 项 · 已选 ${count} 项`;
-        deleteBtn.textContent = count > 0 ? `删除选中 (${count})` : '删除选中';
+        const selectedBytes = count > 0 ? calcSelectedBytes() : 0;
+        if (count > 0 && selectedBytes > 0) {
+            statusSpan.textContent = `已选 ${count} 项 · 约 ${formatBytes(selectedBytes)}`;
+        } else if (count > 0) {
+            statusSpan.textContent = `已选 ${count} / ${items.length} 项`;
+        } else {
+            statusSpan.textContent = `共 ${items.length} 项`;
+        }
+        deleteBtn.textContent = count > 0 ? `删除 (${count})` : '删除';
         deleteBtn.disabled = busy || count === 0;
         onSelectionChange?.([...selected]);
     }
@@ -692,7 +836,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
         if (!visible.length) {
             const empty = document.createElement('div');
             empty.className = 'sts-empty';
-            empty.textContent = items.length ? '没有匹配的项目' : '很干净，暂无可清理项目';
+            empty.textContent = items.length ? '无匹配项' : '暂无可清理项';
             listEl.appendChild(empty);
             updateFooter();
             return;
@@ -708,6 +852,10 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
             if (!canPick) row.classList.add('is-locked');
             if (selected.has(it.id)) row.classList.add('is-selected');
 
+            const checkZone = document.createElement('label');
+            checkZone.className = 'sts-check-zone';
+            checkZone.onclick = (e) => e.stopPropagation();
+
             const cb = document.createElement('input');
             cb.type = 'checkbox';
             cb.checked = selected.has(it.id);
@@ -718,15 +866,18 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
                 row.classList.toggle('is-selected', cb.checked);
                 updateFooter();
             };
+            checkZone.appendChild(cb);
 
             const main = document.createElement('div');
             main.className = 'sts-list-main';
-            main.style.cursor = canPick ? 'pointer' : 'default';
-            main.onclick = () => {
-                if (busy || !canPick) return;
-                cb.checked = !cb.checked;
-                cb.onchange();
-            };
+            if (!isCoarsePointer) {
+                main.style.cursor = canPick ? 'pointer' : 'default';
+                main.onclick = () => {
+                    if (busy || !canPick) return;
+                    cb.checked = !cb.checked;
+                    cb.onchange();
+                };
+            }
 
             const titleLine = document.createElement('div');
             titleLine.className = 'sts-list-title';
@@ -749,7 +900,26 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
                 main.appendChild(subLine);
             }
 
-            row.append(cb, main);
+            row.append(checkZone, main);
+
+            if (it.sizeText || it.sizeBytes > 0) {
+                const sizeCol = document.createElement('div');
+                sizeCol.className = 'sts-item-size';
+                const sizeMain = document.createElement('div');
+                sizeMain.className = 'sts-item-size-main';
+                if (it.sizeBytes >= 5 * 1024 * 1024) sizeMain.classList.add('is-heavy');
+                else if (it.sizeBytes >= 1024 * 1024) sizeMain.classList.add('is-medium');
+                sizeMain.innerHTML = formatSizeHtml(it.sizeText || formatBytes(it.sizeBytes));
+                sizeCol.appendChild(sizeMain);
+                if (it.sizeSub) {
+                    const sizeSub = document.createElement('div');
+                    sizeSub.className = 'sts-item-size-sub';
+                    sizeSub.textContent = it.sizeSub;
+                    sizeCol.appendChild(sizeSub);
+                }
+                row.appendChild(sizeCol);
+            }
+
             if (typeof renderRowExtraActions === 'function') {
                 const extraNode = renderRowExtraActions(it, () => {
                     if (!isSelectable(it)) selected.delete(it.id);
@@ -765,7 +935,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
             moreBtn.type = 'button';
             moreBtn.className = 'sts-btn sts-btn-sm';
             moreBtn.style.cssText = 'width:100%;justify-content:center;margin-top:4px;';
-            moreBtn.textContent = `加载更多（已显示 ${slice.length} / ${visible.length} 项）`;
+            moreBtn.textContent = `加载更多 (${slice.length}/${visible.length})`;
             moreBtn.onclick = () => {
                 renderLimit += PAGE_SIZE;
                 renderList();
@@ -794,12 +964,16 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
     deleteBtn.onclick = async () => {
         if (busy || !selected.size) return;
         const chosenItems = items.filter(it => selected.has(it.id));
+        const selectedBytes = chosenItems.reduce((s, it) => s + getItemBytes(it), 0);
         const previewNames = chosenItems.slice(0, 15).map(it => `<li>${escapeHtml(it.name)}</li>`).join('');
         const moreText = chosenItems.length > 15 ? `<li>…等共 ${chosenItems.length} 项</li>` : '';
+        const freeSpaceHtml = selectedBytes > 0
+            ? `<div style="margin-top:2px;">预计释放约 <strong>${formatBytes(selectedBytes)}</strong> 空间</div>`
+            : '';
 
         const ok = await confirmModal({
             title: '确认永久删除',
-            messageHtml: `即将彻底删除以下 <strong>${chosenItems.length}</strong> 项，不可恢复：<ul style="margin:8px 0;padding-left:20px;max-height:170px;overflow:auto;">${previewNames}${moreText}</ul>确认继续？`,
+            messageHtml: `即将彻底删除以下 <strong>${chosenItems.length}</strong> 项，不可恢复：${freeSpaceHtml}${confirmExtraHtml ? `<div class="sts-hint" style="margin-top:2px;">${confirmExtraHtml}</div>` : ''}<ul style="margin:8px 0;padding-left:20px;max-height:170px;overflow:auto;">${previewNames}${moreText}</ul>`,
             confirmText: `确认删除 (${chosenItems.length})`,
             danger: true,
         });
@@ -882,4 +1056,394 @@ export function createHelpTipToggle(helpHtml) {
     };
 
     return { btn, panel };
+}
+
+/**
+ * 帧时间片让出器：单次连续同步计算超过 budgetMs（默认 12ms）时自动让出主线程一帧，
+ * 保证大批量解析/查重期间按钮点击、滚动、停止与切页始终 60fps 丝滑响应。
+ */
+export function createFrameYielder(budgetMs = 12) {
+    const nowFn = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    let sliceStart = nowFn();
+    return async function yieldIfNeeded(force = false) {
+        if (force || nowFn() - sliceStart >= budgetMs) {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            sliceStart = nowFn();
+        }
+    };
+}
+
+/**
+ * 受控并发池 + 自动时间片让出 + 节流进度回调（彻底替代大数组全量 Promise.all 卡界面）
+ */
+export async function runBoundedPool(items, workerFn, {
+    concurrency = 5,
+    shouldAbort = null,
+    onProgress = null,
+    progressIntervalMs = 65,
+} = {}) {
+    const list = Array.isArray(items) ? items : [];
+    const total = list.length;
+    if (!total) {
+        onProgress?.(0, 0);
+        return [];
+    }
+    const results = new Array(total);
+    let cursor = 0;
+    let completed = 0;
+    let lastEmitAt = 0;
+    const yieldIfNeeded = createFrameYielder(12);
+
+    const emitProgress = (force = false) => {
+        if (typeof onProgress !== 'function') return;
+        const now = Date.now();
+        if (force || completed >= total || now - lastEmitAt >= progressIntervalMs) {
+            lastEmitAt = now;
+            onProgress(completed, total);
+        }
+    };
+
+    const workerCount = Math.max(1, Math.min(concurrency, total));
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (!shouldAbort?.() && cursor < total) {
+            const idx = cursor++;
+            if (idx >= total) break;
+            try {
+                results[idx] = await workerFn(list[idx], idx);
+            } finally {
+                completed++;
+                if (!shouldAbort?.()) emitProgress(completed === 1 || completed === total);
+            }
+            await yieldIfNeeded();
+        }
+    }));
+    return results;
+}
+
+/**
+ * 构建带可选「停止」按钮与不确定态动画的内联扫描进度条组件
+ */
+export function createScanProgressBar() {
+    const wrap = document.createElement('div');
+    wrap.className = 'sts-scan-progress';
+    wrap.hidden = true;
+
+    const topRow = document.createElement('div');
+    topRow.className = 'sts-scan-progress-head';
+
+    const textEl = document.createElement('span');
+    textEl.className = 'sts-hint sts-scan-progress-text';
+
+    const stopBtn = document.createElement('button');
+    stopBtn.type = 'button';
+    stopBtn.className = 'sts-btn sts-btn-sm';
+    stopBtn.textContent = '停止';
+    stopBtn.hidden = true;
+
+    topRow.append(textEl, stopBtn);
+
+    const bar = document.createElement('progress');
+    wrap.append(topRow, bar);
+
+    return {
+        el: wrap,
+        bar,
+        textEl,
+        stopBtn,
+        show(text = '扫描中…', onStop = null) {
+            wrap.hidden = false;
+            textEl.textContent = text;
+            bar.max = 100;
+            bar.value = 0;
+            bar.classList.remove('is-indeterminate');
+            if (typeof onStop === 'function') {
+                stopBtn.hidden = false;
+                stopBtn.disabled = false;
+                stopBtn.onclick = () => {
+                    stopBtn.disabled = true;
+                    textEl.textContent = '正在停止…';
+                    onStop();
+                };
+            } else {
+                stopBtn.hidden = true;
+                stopBtn.onclick = null;
+            }
+        },
+        update(done, total, text = '') {
+            wrap.hidden = false;
+            bar.classList.remove('is-indeterminate');
+            bar.max = Math.max(1, Number(total) || 1);
+            bar.value = Math.min(bar.max, Math.max(0, Number(done) || 0));
+            if (text) textEl.textContent = text;
+        },
+        setIndeterminate(text = '扫描中…') {
+            wrap.hidden = false;
+            bar.removeAttribute('value');
+            bar.classList.add('is-indeterminate');
+            if (text) textEl.textContent = text;
+        },
+        hide() {
+            wrap.hidden = true;
+            stopBtn.onclick = null;
+        },
+    };
+}
+
+/**
+ * 渲染与「全馆存档」一致的首次手动触发待扫卡片（0ms 秒开，点击后显示进度条与停止按钮）
+ */
+export function renderManualScanStandby(container, {
+    summaryHtml = '',
+    buttonText = '开始扫描',
+    buttonIcon = 'fa-magnifying-glass',
+    extraTopNode = null,
+    onStart,
+}) {
+    container.replaceChildren();
+    const stage = document.createElement('div');
+    stage.className = 'sts-view-stage';
+
+    if (extraTopNode instanceof HTMLElement) {
+        stage.appendChild(extraTopNode);
+    }
+
+    const prog = createScanProgressBar();
+    stage.appendChild(prog.el);
+
+    const listBox = document.createElement('div');
+    listBox.className = 'sts-list';
+
+    const emptyBox = document.createElement('div');
+    emptyBox.className = 'sts-empty';
+    emptyBox.style.cssText = 'display:flex;flex-direction:column;align-items:center;gap:12px;padding:30px 14px;';
+
+    if (summaryHtml) {
+        const sumEl = document.createElement('div');
+        sumEl.innerHTML = summaryHtml;
+        emptyBox.appendChild(sumEl);
+    }
+
+    const startBtn = document.createElement('button');
+    startBtn.type = 'button';
+    startBtn.className = 'sts-btn sts-btn-primary sts-pill-btn';
+    startBtn.innerHTML = `<i class="fa-solid ${buttonIcon}"></i><span>${escapeHtml(buttonText)}</span>`;
+
+    emptyBox.appendChild(startBtn);
+    listBox.appendChild(emptyBox);
+    stage.appendChild(listBox);
+    container.appendChild(stage);
+
+    let running = false;
+    let aborted = false;
+
+    startBtn.onclick = async () => {
+        if (running) return;
+        running = true;
+        aborted = false;
+        startBtn.disabled = true;
+        prog.show('准备扫描…', () => { aborted = true; });
+        try {
+            await onStart({
+                progress: prog,
+                shouldAbort: () => aborted || !stage.isConnected,
+            });
+        } finally {
+            running = false;
+            if (stage.isConnected) {
+                startBtn.disabled = false;
+                prog.hide();
+            }
+        }
+    };
+
+    return {
+        abort: () => { aborted = true; },
+        progress: prog,
+        trigger: () => startBtn.click(),
+    };
+}
+
+/**
+ * 渲染 iOS & Pearcleaner 风格的同源组切换条 + 组内「选 1 项保留 + 勾选其余清理/合并」列表
+ * 彻底消除“新版/旧版”主观臆测与 A-B、B-C、C-A 组合爆炸
+ */
+export function renderMergeGroupSelector(container, {
+    clusters = [],
+    activeClusterIdx = 0,
+    clusterSearch = '',
+    onClusterSearch = null,
+    onSelectCluster = null,
+    reasonText = '',
+    members = [],
+    baseId = '',
+    checkedIds = new Set(),
+    onChangeBase,
+    onToggleCheck,
+    onToggleAll = null,
+}) {
+    if (clusters.length > 1) {
+        const bar = document.createElement('div');
+        bar.className = 'sts-cluster-bar';
+
+        const strip = document.createElement('div');
+        strip.className = 'sts-cluster-strip';
+        const chipNodes = [];
+
+        clusters.forEach((cl, idx) => {
+            const hay = `${cl.title} ${(cl.members || []).map(m => m.name || m.label || '').join(' ')}`.toLowerCase();
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = `sts-cluster-chip ${idx === activeClusterIdx ? 'is-active' : ''}`;
+            chip.innerHTML = `
+                <span class="sts-cluster-chip-name">${escapeHtml(cl.title || `组 ${idx + 1}`)}</span>
+                <span class="sts-cluster-chip-count">${(cl.members || []).length}</span>
+            `;
+            chip.onclick = () => onSelectCluster?.(idx);
+            chipNodes.push({ chip, hay });
+            strip.appendChild(chip);
+        });
+
+        const applyStripFilter = (rawQ) => {
+            const q = String(rawQ || '').trim().toLowerCase();
+            for (const { chip, hay } of chipNodes) {
+                chip.hidden = Boolean(q && !hay.includes(q));
+            }
+        };
+        applyStripFilter(clusterSearch);
+
+        if (clusters.length > 5 && typeof onClusterSearch === 'function') {
+            const topRow = document.createElement('div');
+            topRow.className = 'sts-cluster-bar-top';
+            const searchIn = document.createElement('input');
+            searchIn.type = 'search';
+            searchIn.className = 'sts-input sts-search';
+            searchIn.placeholder = `筛选同源组 (${clusters.length})…`;
+            searchIn.value = clusterSearch;
+            // 原地过滤胶囊条，避免外层重绘销毁输入框导致焦点与输入法组合态丢失
+            searchIn.oninput = () => {
+                applyStripFilter(searchIn.value);
+                onClusterSearch(searchIn.value);
+            };
+            topRow.appendChild(searchIn);
+            bar.appendChild(topRow);
+        }
+
+        bar.appendChild(strip);
+        container.appendChild(bar);
+    }
+
+    const headRow = document.createElement('div');
+    headRow.className = 'sts-merge-group-head';
+    const leftMeta = document.createElement('div');
+    leftMeta.className = 'sts-row';
+    leftMeta.style.gap = '6px';
+    if (reasonText) {
+        leftMeta.innerHTML = `<span class="sts-badge sts-badge-em">${escapeHtml(reasonText)}</span>`;
+    }
+    const selectableOthers = members.filter(m => m.id !== baseId && !m.lockedSource);
+    headRow.appendChild(leftMeta);
+
+    if (selectableOthers.length >= 2) {
+        const allChecked = selectableOthers.every(m => checkedIds.has(m.id));
+        const toggleAllBtn = document.createElement('button');
+        toggleAllBtn.type = 'button';
+        toggleAllBtn.className = 'sts-btn sts-btn-sm';
+        toggleAllBtn.textContent = allChecked ? '取消全选' : '勾选其余';
+        toggleAllBtn.onclick = () => {
+            const nextState = !allChecked;
+            if (typeof onToggleAll === 'function') {
+                onToggleAll(selectableOthers.map(m => m.id), nextState);
+                return;
+            }
+            // 先批量更新前 N-1 项集合状态，仅最后一项触发一次视图与差异重算
+            for (let i = 0; i < selectableOthers.length - 1; i++) {
+                const id = selectableOthers[i].id;
+                if (nextState) checkedIds.add(id);
+                else checkedIds.delete(id);
+            }
+            onToggleCheck?.(selectableOthers[selectableOthers.length - 1].id, nextState);
+        };
+        headRow.appendChild(toggleAllBtn);
+    }
+    if (reasonText || selectableOthers.length >= 2) {
+        container.appendChild(headRow);
+    }
+
+    const listEl = document.createElement('div');
+    listEl.className = 'sts-list';
+
+    for (const m of members) {
+        const isBase = m.id === baseId;
+        const isChecked = !isBase && (m.lockedSource || checkedIds.has(m.id));
+
+        const row = document.createElement('div');
+        row.className = `sts-list-item sts-merge-member ${isBase ? 'is-keep-base' : (isChecked ? 'is-clean-target' : '')}`.trim();
+
+        const checkZone = document.createElement('label');
+        checkZone.className = 'sts-check-zone';
+        checkZone.onclick = (e) => e.stopPropagation();
+
+        if (isBase) {
+            checkZone.innerHTML = '<i class="fa-solid fa-shield-heart sts-merge-base-icon" title="保留基准"></i>';
+        } else {
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = isChecked;
+            cb.disabled = Boolean(m.lockedSource);
+            cb.title = m.lockedSource ? '合并来源' : '勾选以合并/清理此项';
+            cb.onchange = () => onToggleCheck?.(m.id, cb.checked);
+            checkZone.appendChild(cb);
+        }
+
+        const main = document.createElement('div');
+        main.className = 'sts-list-main';
+        const badgesHtml = (Array.isArray(m.badges) ? m.badges : [])
+            .map(b => `<span class="sts-badge ${b.type ? `sts-badge-${b.type}` : ''}">${escapeHtml(b.text)}</span>`)
+            .join('');
+        main.innerHTML = `
+            <div class="sts-list-title">
+                <span>${escapeHtml(m.name)}</span>
+                ${badgesHtml}
+            </div>
+            ${m.sub ? `<div class="sts-list-sub">${escapeHtml(m.sub)}</div>` : ''}
+        `;
+
+        if (!isBase && !m.lockedSource) {
+            row.style.cursor = 'pointer';
+            row.onclick = () => onToggleCheck?.(m.id, !checkedIds.has(m.id));
+        }
+
+        row.append(checkZone, main);
+
+        if (m.sizeText || m.sizeBytes > 0) {
+            const sizeCol = document.createElement('div');
+            sizeCol.className = 'sts-item-size';
+            const sizeMain = document.createElement('div');
+            sizeMain.className = 'sts-item-size-main';
+            sizeMain.innerHTML = formatSizeHtml(m.sizeText || formatBytes(m.sizeBytes));
+            sizeCol.appendChild(sizeMain);
+            row.appendChild(sizeCol);
+        }
+
+        if (isBase) {
+            const keepPill = document.createElement('span');
+            keepPill.className = 'sts-merge-keep-tag';
+            keepPill.innerHTML = '<i class="fa-solid fa-check"></i><span>保留</span>';
+            row.appendChild(keepPill);
+        } else if (!m.disableBaseSwitch) {
+            const switchBtn = document.createElement('button');
+            switchBtn.type = 'button';
+            switchBtn.className = 'sts-btn sts-btn-sm sts-keep-switch-btn';
+            switchBtn.textContent = '设为保留';
+            switchBtn.onclick = (e) => {
+                e.stopPropagation();
+                onChangeBase?.(m.id);
+            };
+            row.appendChild(switchBtn);
+        }
+
+        listEl.appendChild(row);
+    }
+
+    container.appendChild(listEl);
 }

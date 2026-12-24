@@ -109,17 +109,16 @@ function cleanupLegacyInlineDom() {
 }
 
 /**
- * 🪄 魔棒扩展菜单 (#extensionsMenu) 零开销双态同步：
- * - 进入聊天前：仅显示「🧹 酒馆瘦身总控台」
- * - 进入聊天后：显示「✂️ 当前会话瘦身」与「📖 导出纯净 TXT」（不显示总控台，避免在会话内做大范围改动卡 Bug）
+ * 🪄 输入框扩展程序菜单 (#extensionsMenu)：始终仅显示单一「酒馆瘦身总控台」按钮
  */
 let wandNodes = null;
-let lastWandState = '';
 
 export function syncMagicWandMenuEntry() {
     if (typeof document === 'undefined') return;
     const menu = document.getElementById('extensionsMenu');
     if (!menu) return;
+
+    if (wandNodes?.home?.isConnected) return;
 
     const closeWandMenu = () => {
         const $ = globalThis.jQuery;
@@ -127,40 +126,21 @@ export function syncMagicWandMenuEntry() {
         else menu.style.display = 'none';
     };
 
-    const createWandRow = (id, iconCls, text, onPick) => {
-        const el = document.createElement('div');
-        el.id = id;
-        el.className = 'list-group-item flex-container flexGap5 interactable sts-wand-item';
-        el.setAttribute('role', 'button');
-        el.tabIndex = 0;
-        el.innerHTML = `<div class="fa-solid ${iconCls} extensionsMenuExtensionButton"></div><span>${text}</span>`;
-        bindSafeButtonClick(el, () => {
-            closeWandMenu();
-            onPick();
-        }, text);
-        menu.appendChild(el);
-        return el;
-    };
+    document.getElementById('sts-wand-menu-entry')?.remove();
+    document.querySelectorAll('.sts-wand-item').forEach(el => el.remove());
 
-    if (!wandNodes || !wandNodes.home.isConnected) {
-        document.getElementById('sts-wand-menu-entry')?.remove();
-        document.querySelectorAll('.sts-wand-item').forEach(el => el.remove());
-        wandNodes = {
-            home: createWandRow('sts-wand-home', 'fa-broom', '酒馆瘦身总控台', () => registeredHandlers.openDashboard?.('chats')),
-            slim: createWandRow('sts-wand-slim', 'fa-scissors', '当前会话瘦身', () => registeredHandlers.openCurrentChatSlim?.()),
-            txt: createWandRow('sts-wand-txt', 'fa-book-open', '导出纯净 TXT', () => registeredHandlers.openNovelExport?.()),
-        };
-        lastWandState = '';
-    }
-
-    const inChat = Boolean(getActiveChatTarget());
-    const nextState = inChat ? 'chat' : 'home';
-    if (lastWandState === nextState) return;
-    lastWandState = nextState;
-
-    wandNodes.home.style.display = inChat ? 'none' : '';
-    wandNodes.slim.style.display = inChat ? '' : 'none';
-    wandNodes.txt.style.display = inChat ? '' : 'none';
+    const el = document.createElement('div');
+    el.id = 'sts-wand-home';
+    el.className = 'list-group-item flex-container flexGap5 interactable sts-wand-item';
+    el.setAttribute('role', 'button');
+    el.tabIndex = 0;
+    el.innerHTML = `<div class="fa-solid fa-broom extensionsMenuExtensionButton"></div><span>酒馆瘦身总控台</span>`;
+    bindSafeButtonClick(el, () => {
+        closeWandMenu();
+        registeredHandlers.openDashboard?.('overview');
+    }, '酒馆瘦身总控台');
+    menu.appendChild(el);
+    wandNodes = { home: el };
 }
 
 const SLIMMER_HELP_TEXT = '打开酒馆瘦身管家（/slimmer 总控台，/slimmer chat 当前会话瘦身，/slimmer txt 导出小说TXT，/slimmer storage 缓存残留清理，/slimmer doctor 插件体检，/slimmer guide 使用指南）';
@@ -193,7 +173,7 @@ const dispatchSlimmerCommand = safeAsync(async (rawInput = '') => {
     } else if (sub === 'storage' || sub === 'cache') {
         await registeredHandlers.openStorageCleaner?.();
     } else {
-        await registeredHandlers.openDashboard?.('chats');
+        await registeredHandlers.openDashboard?.('overview');
     }
     return '';
 }, '执行瘦身快捷指令异常');

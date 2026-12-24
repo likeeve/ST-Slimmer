@@ -7,7 +7,9 @@
 
 import {
     apiPost,
+    byteLength,
     escapeHtml,
+    fnv1aHash,
     getSTContext,
     notify,
     resumeNativeFileInput,
@@ -18,12 +20,21 @@ import { analyzeRegexScriptRisk } from '../core/css-merge.js';
 import { getSettings } from '../core/settings.js';
 import {
     BUILTIN_PROMPT_IDS,
+    clusterSimilarItems,
     evaluatePreparedPresetSimilarity,
+    extractSeriesDisplayName,
     isSameResourceName,
     normalizeSkeletonName,
     preparePresetFingerprint,
 } from '../core/similarity.js';
-import { createCheckItem, openModal, renderMultiDeleteView } from '../core/ui-modal.js';
+import {
+    createCheckItem,
+    createFrameYielder,
+    openModal,
+    renderManualScanStandby,
+    renderMergeGroupSelector,
+    renderMultiDeleteView,
+} from '../core/ui-modal.js';
 
 const OPENAI_MODULE = '../../../../../openai.js';
 /** 酒馆对话补全预设下拉框 */
@@ -112,13 +123,48 @@ async function syncPresetMemory(name, presetData) {
     const names = oaiMod?.openai_setting_names;
     const arr = oaiMod?.openai_settings;
     const sel = getPresetSelectEl();
-    if (!names || typeof names !== 'object' || Array.isArray(names) || !Array.isArray(arr)) return;
 
     if (presetData === null) {
-        delete names[name];
+        if (Array.isArray(names)) {
+            const idx = names.indexOf(name);
+            if (idx !== -1) names[idx] = '';
+        } else if (names && typeof names === 'object') {
+            delete names[name];
+        }
         if (sel) {
+            let wasSelected = false;
             for (const opt of [...sel.options]) {
-                if (opt.textContent?.trim() === name && !opt.selected) opt.remove();
+                if (opt.textContent?.trim() === name) {
+                    if (opt.selected) wasSelected = true;
+                    opt.remove();
+                }
+            }
+            if (wasSelected && sel.options.length > 0) {
+                const defOpt = [...sel.options].find(o => o.textContent?.trim() === 'Default') || sel.options[0];
+                sel.value = defOpt.value;
+                defOpt.selected = true;
+                const $ = globalThis.jQuery;
+                if (typeof $ === 'function') $(sel).trigger('change');
+                else sel.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+        }
+        return;
+    }
+
+    if (!names || typeof names !== 'object' || !Array.isArray(arr)) return;
+    if (Array.isArray(names)) {
+        const existingIdx = names.indexOf(name);
+        if (existingIdx !== -1) {
+            arr[existingIdx] = presetData;
+        } else {
+            const idx = arr.length;
+            arr.push(presetData);
+            names.push(name);
+            if (sel && ![...sel.options].some(o => o.textContent?.trim() === name)) {
+                const opt = document.createElement('option');
+                opt.value = String(idx);
+                opt.textContent = name;
+                sel.appendChild(opt);
             }
         }
         return;
@@ -177,35 +223,60 @@ export async function saveChatCompletionPreset(name, presetData) {
     });
     // 后端会对文件名做净化，以返回的实际名称为准
     const savedName = typeof res?.name === 'string' && res.name ? res.name : name;
+    cachedPresetScan = null;
     try { await syncPresetMemory(savedName, presetData); } catch {}
     return savedName;
 }
 
-export async function deleteChatCompletionPreset(name) {
+async function deleteChatCompletionPreset(name) {
     await apiPost('/api/presets/delete', {
         apiId: 'openai',
         name,
     });
+    cachedPresetScan = null;
     try { await syncPresetMemory(name, null); } catch {}
 }
 
+function buildUniqueSkeletonSet(prompts) {
+    const counts = new Map();
+    for (const p of (Array.isArray(prompts) ? prompts : [])) {
+        if (!p || p.marker === true) continue;
+        const sk = normalizeSkeletonName(p.name || '');
+        if (sk) counts.set(sk, (counts.get(sk) || 0) + 1);
+    }
+    const uniques = new Set();
+    for (const [sk, cnt] of counts) {
+        if (cnt === 1) uniques.add(sk);
+    }
+    return uniques;
+}
+
 /**
- * 提取预设中每个条目的开关状态映射表
+ * 提取预设中每个条目的开关状态映射表（同名多编号条目如「规则 (1)」「规则 (2)」优先按精确名匹配，仅唯一骨架名才允许跨版本模糊匹配）
  */
 function extractPromptSwitchMap(preset) {
     const byId = new Map();
+    const byExactName = new Map();
     const byName = new Map();
-    if (!preset || typeof preset !== 'object') return { byId, byName };
+    if (!preset || typeof preset !== 'object') return { byId, byExactName, byName };
 
     const prompts = Array.isArray(preset.prompts) ? preset.prompts : [];
-    const idToName = new Map();
+    const uniqueSkels = buildUniqueSkeletonSet(prompts);
+    const idToExact = new Map();
+    const idToSkel = new Map();
     for (const p of prompts) {
         if (!p) continue;
+        const exact = String(p.name || '').trim().toLowerCase();
         const skel = normalizeSkeletonName(p.name || '');
-        if (p.identifier && skel) idToName.set(p.identifier, skel);
+        const safeSkel = (skel && uniqueSkels.has(skel)) ? skel : '';
+        if (p.identifier) {
+            if (exact) idToExact.set(p.identifier, exact);
+            if (safeSkel) idToSkel.set(p.identifier, safeSkel);
+        }
         if (typeof p.enabled === 'boolean') {
             if (p.identifier) byId.set(p.identifier, p.enabled);
-            if (skel) byName.set(skel, p.enabled);
+            if (exact) byExactName.set(exact, p.enabled);
+            if (safeSkel) byName.set(safeSkel, p.enabled);
         }
     }
 
@@ -218,31 +289,42 @@ function extractPromptSwitchMap(preset) {
             for (const item of grp.order) {
                 if (!item?.identifier || typeof item.enabled !== 'boolean') continue;
                 byId.set(item.identifier, item.enabled);
-                const skel = idToName.get(item.identifier);
+                const exact = idToExact.get(item.identifier);
+                if (exact) byExactName.set(exact, item.enabled);
+                const skel = idToSkel.get(item.identifier);
                 if (skel) byName.set(skel, item.enabled);
             }
         }
     }
 
-    return { byId, byName };
+    return { byId, byExactName, byName };
 }
 
-/** 旧预设条目在「迁移勾选」中使用的唯一键 */
+/** 旧预设条目在「迁移勾选」中使用的唯一键（对无 identifier 且无标题的纯正文条目用哈希兜底） */
 function getPromptCarryKey(prompt) {
-    return String(prompt?.identifier || prompt?.name || '');
+    if (prompt?.identifier) return `id:${prompt.identifier}`;
+    const name = String(prompt?.name || '').trim();
+    if (name) return `name:${name}`;
+    const content = String(prompt?.content || '').trim();
+    return content ? `hash:${fnv1aHash(content)}` : '';
 }
 
-export function findUniqueOldPresetPrompts(newPreset, oldPreset) {
+function findUniqueOldPresetPrompts(newPreset, oldPreset) {
     const newPrompts = Array.isArray(newPreset?.prompts) ? newPreset.prompts : [];
     const oldPrompts = Array.isArray(oldPreset?.prompts) ? oldPreset.prompts : [];
+    const newUniqueSkels = buildUniqueSkeletonSet(newPrompts);
+    const oldUniqueSkels = buildUniqueSkeletonSet(oldPrompts);
 
     const newIds = new Set();
-    const newNames = new Set();
+    const newExactNames = new Set();
+    const newUniqueNames = new Set();
     for (const np of newPrompts) {
         if (!np) continue;
         if (np.identifier) newIds.add(np.identifier);
+        const exact = String(np.name || '').trim().toLowerCase();
+        if (exact) newExactNames.add(exact);
         const sk = normalizeSkeletonName(np.name || '');
-        if (sk) newNames.add(sk);
+        if (sk && newUniqueSkels.has(sk)) newUniqueNames.add(sk);
     }
 
     const oldSwitches = extractPromptSwitchMap(oldPreset);
@@ -250,9 +332,11 @@ export function findUniqueOldPresetPrompts(newPreset, oldPreset) {
     return oldPrompts.filter((op) => {
         if (!op || BUILTIN_PROMPT_IDS.has(op.identifier) || op.marker === true) return false;
         if (op.identifier && newIds.has(op.identifier)) return false;
+        const exact = String(op.name || '').trim().toLowerCase();
+        if (exact && newExactNames.has(exact)) return false;
         const sk = normalizeSkeletonName(op.name || '');
-        if (sk && newNames.has(sk)) return false;
-        return Boolean(op.name || op.content);
+        if (sk && oldUniqueSkels.has(sk) && newUniqueNames.has(sk)) return false;
+        return Boolean(op.name || String(op.content || '').trim());
     }).map(op => ({
         prompt: op,
         wasEnabled: oldSwitches.byId.get(op.identifier) ?? (op.enabled !== false),
@@ -262,34 +346,43 @@ export function findUniqueOldPresetPrompts(newPreset, oldPreset) {
 /**
  * 找出新旧预设中同名/同ID但提示词正文内容发生变化的条目（供用户勾选保留旧版手改内容）
  */
-export function findModifiedMatchingPrompts(newPreset, oldPreset) {
+function findModifiedMatchingPrompts(newPreset, oldPreset) {
     const newPrompts = Array.isArray(newPreset?.prompts) ? newPreset.prompts : [];
     const oldPrompts = Array.isArray(oldPreset?.prompts) ? oldPreset.prompts : [];
+    const newUniqueSkels = buildUniqueSkeletonSet(newPrompts);
+    const oldUniqueSkels = buildUniqueSkeletonSet(oldPrompts);
     const oldById = new Map();
+    const oldByExact = new Map();
     const oldBySkel = new Map();
     for (const op of oldPrompts) {
         if (!op || op.marker === true) continue;
         if (op.identifier) oldById.set(op.identifier, op);
+        const exact = String(op.name || '').trim().toLowerCase();
+        if (exact && !oldByExact.has(exact)) oldByExact.set(exact, op);
         const sk = normalizeSkeletonName(op.name || '');
-        if (sk && !oldBySkel.has(sk)) oldBySkel.set(sk, op);
+        if (sk && oldUniqueSkels.has(sk) && !oldBySkel.has(sk)) oldBySkel.set(sk, op);
     }
 
     const diffs = [];
     for (const np of newPrompts) {
         if (!np || np.marker === true) continue;
+        const exact = String(np.name || '').trim().toLowerCase();
         const sk = normalizeSkeletonName(np.name || '');
-        const matched = (np.identifier && oldById.get(np.identifier)) || (sk && oldBySkel.get(sk));
+        const matched = (np.identifier && oldById.get(np.identifier))
+            || (exact && oldByExact.get(exact))
+            || (sk && newUniqueSkels.has(sk) && oldBySkel.get(sk));
         if (!matched) continue;
         const newText = String(np.content || '').trim();
         const oldText = String(matched.content || '').trim();
         if (newText !== oldText && (newText || oldText)) {
-            diffs.push({ key: getPromptCarryKey(np), newPrompt: np, oldPrompt: matched });
+            const key = getPromptCarryKey(np);
+            if (key) diffs.push({ key, newPrompt: np, oldPrompt: matched });
         }
     }
     return diffs;
 }
 
-export function mergePresetData(newPreset, oldPreset, {
+function mergePresetData(newPreset, oldPreset, {
     direction = 'new_base', // 'new_base' | 'old_base'
     inheritSwitchState = true,
     keepSamplingParams = false,
@@ -326,21 +419,29 @@ export function mergePresetData(newPreset, oldPreset, {
 
     const merged = structuredClone(newPreset);
     if (!Array.isArray(merged.prompts)) merged.prompts = [];
+    const mergedUniqueSkels = buildUniqueSkeletonSet(merged.prompts);
 
     const oldSwitches = extractPromptSwitchMap(oldPreset);
-    const lookupSwitch = (identifier, skel) => {
+    const lookupSwitch = (identifier, exact, skel) => {
         if (identifier && oldSwitches.byId.has(identifier)) return oldSwitches.byId.get(identifier);
+        if (exact && oldSwitches.byExactName.has(exact)) return oldSwitches.byExactName.get(exact);
         if (skel && oldSwitches.byName.has(skel)) return oldSwitches.byName.get(skel);
         return undefined;
     };
 
     if (inheritSwitchState) {
+        const newIdToExact = new Map();
         const newIdToSkel = new Map();
         for (const np of merged.prompts) {
             if (!np) continue;
+            const exact = String(np.name || '').trim().toLowerCase();
             const sk = normalizeSkeletonName(np.name || '');
-            if (np.identifier && sk) newIdToSkel.set(np.identifier, sk);
-            const matchedSwitch = lookupSwitch(np.identifier, sk);
+            const safeSk = (sk && mergedUniqueSkels.has(sk)) ? sk : '';
+            if (np.identifier) {
+                if (exact) newIdToExact.set(np.identifier, exact);
+                if (safeSk) newIdToSkel.set(np.identifier, safeSk);
+            }
+            const matchedSwitch = lookupSwitch(np.identifier, exact, safeSk);
             if (typeof matchedSwitch === 'boolean' && typeof np.enabled === 'boolean') {
                 np.enabled = matchedSwitch;
             }
@@ -351,7 +452,11 @@ export function mergePresetData(newPreset, oldPreset, {
                 if (!Array.isArray(grp?.order)) continue;
                 for (const item of grp.order) {
                     if (!item?.identifier) continue;
-                    const matchedSwitch = lookupSwitch(item.identifier, newIdToSkel.get(item.identifier));
+                    const matchedSwitch = lookupSwitch(
+                        item.identifier,
+                        newIdToExact.get(item.identifier),
+                        newIdToSkel.get(item.identifier),
+                    );
                     if (typeof matchedSwitch === 'boolean') {
                         item.enabled = matchedSwitch;
                     }
@@ -361,18 +466,26 @@ export function mergePresetData(newPreset, oldPreset, {
     }
 
     if (keepOldContentIds && keepOldContentIds.size > 0) {
+        const oldPrompts = Array.isArray(oldPreset?.prompts) ? oldPreset.prompts : [];
+        const oldUniqueSkels = buildUniqueSkeletonSet(oldPrompts);
         const oldById = new Map();
+        const oldByExact = new Map();
         const oldBySkel = new Map();
-        for (const op of (Array.isArray(oldPreset?.prompts) ? oldPreset.prompts : [])) {
+        for (const op of oldPrompts) {
             if (!op) continue;
             if (op.identifier) oldById.set(op.identifier, op);
+            const exact = String(op.name || '').trim().toLowerCase();
+            if (exact && !oldByExact.has(exact)) oldByExact.set(exact, op);
             const sk = normalizeSkeletonName(op.name || '');
-            if (sk && !oldBySkel.has(sk)) oldBySkel.set(sk, op);
+            if (sk && oldUniqueSkels.has(sk) && !oldBySkel.has(sk)) oldBySkel.set(sk, op);
         }
         for (const np of merged.prompts) {
             if (!np || !keepOldContentIds.has(getPromptCarryKey(np))) continue;
+            const exact = String(np.name || '').trim().toLowerCase();
             const sk = normalizeSkeletonName(np.name || '');
-            const matched = (np.identifier && oldById.get(np.identifier)) || (sk && oldBySkel.get(sk));
+            const matched = (np.identifier && oldById.get(np.identifier))
+                || (exact && oldByExact.get(exact))
+                || (sk && mergedUniqueSkels.has(sk) && oldBySkel.get(sk));
             if (matched && matched.content !== undefined) {
                 np.content = matched.content;
             }
@@ -422,133 +535,231 @@ export function mergePresetData(newPreset, oldPreset, {
     return merged;
 }
 
+let cachedPresetScan = null;
+
+function readLiveActivePresetInfo() {
+    const sel = getPresetSelectEl();
+    let active = sel ? (sel.options[sel.selectedIndex]?.textContent?.trim() || '') : '';
+    if (!active) {
+        try { active = getSTContext()?.getPresetManager?.('openai')?.getSelectedPresetName?.() || ''; } catch {}
+    }
+    const names = sel
+        ? [...sel.options].filter(o => o.value !== '' && o.textContent?.trim()).map(o => o.textContent.trim())
+        : null;
+    return { active, listSig: names ? names.join('\0') : null };
+}
+
 /**
- * 原地渲染预设多选删除视图
+ * 原地渲染预设多选删除视图（首次手动触发扫描与同源查重 + 实时进度条 + 会话缓存）
  */
-export async function renderPresetCleanupView(bodyEl, footerEl, { onClose } = {}) {
-    const placeholder = document.createElement('div');
-    placeholder.className = 'sts-view-stage sts-empty';
-    placeholder.textContent = '正在读取预设列表…';
-    bodyEl.replaceChildren(placeholder);
+export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, forceScan = false } = {}) {
     footerEl.replaceChildren();
+    let activeAbort = null;
 
-    let list;
-    let activeName;
-    try {
-        ({ list, activeName } = await fetchAllChatCompletionPresets());
-    } catch (err) {
-        console.error('[ST-Slimmer] 读取预设列表失败:', err);
-        if (placeholder.isConnected) placeholder.textContent = `读取预设列表失败：${err?.message || err}`;
-        return;
-    }
-    // 读取期间用户已切换到其他视图或关闭弹窗：放弃渲染
-    if (!placeholder.isConnected) return;
+    const executeScan = async ({ progress, shouldAbort }) => {
+        const yieldIfNeeded = createFrameYielder(12);
+        progress.setIndeterminate('读取预设列表…');
+        const { list, activeName } = await fetchAllChatCompletionPresets();
+        if (shouldAbort()) return;
 
-    const items = list.map((p) => {
-        const isDefault = p.name === 'Default';
-        const isActive = p.name === activeName;
-        const d = p.data || {};
-        const prompts = Array.isArray(d.prompts) ? d.prompts.filter(pr => pr && !pr.marker) : [];
-        const switches = extractPromptSwitchMap(d);
-        let enabledCount = 0;
-        for (const pr of prompts) {
-            const sw = switches.byId.get(pr.identifier);
-            if (sw !== undefined ? sw : pr.enabled !== false) enabledCount++;
-        }
-        const boundRegexCount = Array.isArray(d?.extensions?.regex_scripts) ? d.extensions.regex_scripts.length : 0;
-
-        const badges = [];
-        if (isDefault) badges.push({ text: '默认', type: '' });
-        if (isActive) badges.push({ text: '使用中', type: 'em' });
-        if (prompts.length) badges.push({ text: `${prompts.length} 条目 (开 ${enabledCount})`, type: '' });
-        if (boundRegexCount) badges.push({ text: `绑定正则 ${boundRegexCount}`, type: 'good' });
-
-        const tempVal = d.temperature ?? d.temp ?? '-';
-        const maxCtxVal = d.openai_max_context ?? d.max_context ?? '-';
-        const maxTokVal = d.openai_max_tokens ?? d.max_tokens ?? '-';
-
-        return {
-            id: p.name,
-            name: p.name,
-            sub: `温度: ${tempVal} ｜ 最大上下文: ${maxCtxVal} ｜ 最大回复: ${maxTokVal}`,
-            badges,
-            inUse: isActive,
-            systemLocked: isDefault,
-        };
-    });
-
-    const threshold = Number(getSettings().similarityThreshold) || 0.55;
-    const similarPairs = [];
-    const nonDefault = list.filter(p => p.name && p.name !== 'Default');
-    const preparedFps = nonDefault.map(p => preparePresetFingerprint(p.data, p.name));
-    for (let i = 0; i < nonDefault.length; i++) {
-        for (let j = i + 1; j < nonDefault.length; j++) {
-            const sim = evaluatePreparedPresetSimilarity(preparedFps[j], preparedFps[i]);
-            if (sim.score >= threshold) {
-                similarPairs.push({
-                    newName: nonDefault[j].name,
-                    newPreset: nonDefault[j].data,
-                    name: nonDefault[i].name,
-                    data: nonDefault[i].data,
-                    sim,
-                });
+        const items = [];
+        const total = Math.max(1, list.length);
+        for (let i = 0; i < list.length; i++) {
+            if (shouldAbort()) return;
+            const p = list[i];
+            const isDefault = p.name === 'Default';
+            const isActive = p.name === activeName;
+            const d = p.data || {};
+            const prompts = Array.isArray(d.prompts) ? d.prompts.filter(pr => pr && !pr.marker) : [];
+            const switches = extractPromptSwitchMap(d);
+            let enabledCount = 0;
+            for (const pr of prompts) {
+                const sw = switches.byId.get(pr.identifier);
+                if (sw !== undefined ? sw : pr.enabled !== false) enabledCount++;
             }
-        }
-    }
-    similarPairs.sort((a, b) => b.sim.score - a.sim.score);
+            const boundRegexCount = Array.isArray(d?.extensions?.regex_scripts) ? d.extensions.regex_scripts.length : 0;
+            const sizeBytes = byteLength(JSON.stringify(d));
 
-    let extraHeaderActions = null;
-    if (similarPairs.length > 0) {
-        extraHeaderActions = document.createElement('div');
-        extraHeaderActions.className = 'sts-row';
-        extraHeaderActions.style.cssText = 'justify-content:space-between;margin-bottom:8px;';
-        const tipSpan = document.createElement('span');
-        tipSpan.className = 'sts-hint';
-        tipSpan.textContent = `检测到 ${similarPairs.length} 组同源/多版本预设`;
-        const mergePairBtn = document.createElement('button');
-        mergePairBtn.type = 'button';
-        mergePairBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
-        mergePairBtn.innerHTML = `<i class="fa-solid fa-layer-group"></i><span>合并同源预设 (${similarPairs.length})</span>`;
-        mergePairBtn.onclick = safeAsync(async () => {
-            const decision = await openPresetSimilarityModal({
-                newName: similarPairs[0].newName,
-                newPreset: similarPairs[0].newPreset,
-                candidates: similarPairs,
-                isImport: false,
+            const badges = [];
+            if (isDefault) badges.push({ text: '默认', type: '' });
+            if (isActive) badges.push({ text: '使用中', type: 'em' });
+            if (prompts.length) badges.push({ text: `${prompts.length} 条目 · 开 ${enabledCount}`, type: '' });
+            if (boundRegexCount) badges.push({ text: `正则 ${boundRegexCount}`, type: 'good' });
+
+            const tempVal = d.temperature ?? d.temp ?? '-';
+            const maxCtxVal = d.openai_max_context ?? d.max_context ?? '-';
+            const maxTokVal = d.openai_max_tokens ?? d.max_tokens ?? '-';
+
+            items.push({
+                id: p.name,
+                name: p.name,
+                sub: `温度 ${tempVal} · 上下文 ${maxCtxVal} · 回复 ${maxTokVal}`,
+                badges,
+                inUse: isActive,
+                systemLocked: isDefault,
+                sizeBytes,
+                promptCount: prompts.length,
+                enabledCount,
+                boundRegexCount,
+                rawData: d,
             });
-            if (decision.action === 'coexist') return;
-            await applyPresetMergeDecision(decision, activeName);
-            await renderPresetCleanupView(bodyEl, footerEl, { onClose });
-        }, '同源预设合并失败');
-        extraHeaderActions.append(tipSpan, mergePairBtn);
+            if (i % 8 === 0 || i === list.length - 1) {
+                progress.update(Math.round(((i + 1) / total) * 55), 100, `解析预设 ${i + 1}/${total}`);
+            }
+            await yieldIfNeeded();
+        }
+
+        const threshold = Math.max(0.68, Number(getSettings().similarityThreshold) || 0.68);
+        const nonDefault = items.filter(it => it.name && !it.systemLocked);
+        const similarClusters = await clusterSimilarItems(nonDefault, {
+            getFingerprint: (it) => preparePresetFingerprint(it.rawData, it.name),
+            evaluateSimilarity: (fpA, fpB) => evaluatePreparedPresetSimilarity(fpA, fpB),
+            getName: (it) => it.name,
+            isPinned: (it) => it.inUse,
+            threshold,
+            yieldIfNeeded,
+            shouldAbort,
+            onProgress: (done, tot) => {
+                progress.update(55 + Math.round((done / Math.max(1, tot)) * 45), 100, `聚类同源预设 ${done}/${tot}`);
+            },
+        });
+
+        if (!shouldAbort()) {
+            const liveInfo = readLiveActivePresetInfo();
+            cachedPresetScan = {
+                items,
+                similarClusters,
+                activeName: liveInfo.active || activeName,
+                listSig: liveInfo.listSig,
+            };
+            renderScannedList();
+        }
+    };
+
+    const renderScannedList = () => {
+        if (!bodyEl.isConnected || !cachedPresetScan) return;
+        const { items, similarClusters } = cachedPresetScan;
+        const liveInfo = readLiveActivePresetInfo();
+        const activeName = liveInfo.active || cachedPresetScan.activeName || '';
+        cachedPresetScan.activeName = activeName;
+        for (const it of items) {
+            const isAct = it.name === activeName;
+            it.inUse = isAct;
+            const hadBadge = it.badges.some(b => b.text === '使用中');
+            if (isAct && !hadBadge) {
+                const insertIdx = it.badges[0]?.text === '默认' ? 1 : 0;
+                it.badges.splice(insertIdx, 0, { text: '使用中', type: 'em' });
+            } else if (!isAct && hadBadge) {
+                it.badges = it.badges.filter(b => b.text !== '使用中');
+            }
+        }
+
+        const extraHeaderActions = document.createElement('div');
+        extraHeaderActions.className = 'sts-row';
+        extraHeaderActions.style.cssText = 'justify-content:flex-end;margin:0 0 8px;gap:6px;';
+
+        const rescanBtn = document.createElement('button');
+        rescanBtn.type = 'button';
+        rescanBtn.className = 'sts-btn sts-btn-sm';
+        rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
+        rescanBtn.onclick = () => {
+            cachedPresetScan = null;
+            renderPresetCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+        };
+        extraHeaderActions.appendChild(rescanBtn);
+
+        if (similarClusters.length > 0) {
+            const mergeGroupBtn = document.createElement('button');
+            mergeGroupBtn.type = 'button';
+            mergeGroupBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
+            mergeGroupBtn.innerHTML = `<i class="fa-solid fa-layer-group"></i><span>同源去重 (${similarClusters.length} 组)</span>`;
+            mergeGroupBtn.onclick = safeAsync(async () => {
+                const changed = await openPresetGroupMergeModal({
+                    clusters: similarClusters,
+                    activeName,
+                    isImport: false,
+                });
+                if (changed) {
+                    cachedPresetScan = null;
+                    await renderPresetCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+                }
+            }, '同源预设合并失败');
+            extraHeaderActions.appendChild(mergeGroupBtn);
+        }
+
+        renderMultiDeleteView(bodyEl, footerEl, {
+            extraHeaderActions,
+            sortOptions: [
+                { value: 'size', label: '体积 ↓', compare: (a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0) },
+                { value: 'prompts', label: '条目数 ↓', compare: (a, b) => (b.promptCount || 0) - (a.promptCount || 0) },
+                { value: 'name', label: '名称 A-Z', compare: (a, b) => a.name.localeCompare(b.name) },
+            ],
+            defaultSort: 'size',
+            items,
+            onClose,
+            onReload: () => {
+                cachedPresetScan = null;
+                return renderPresetCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+            },
+            onDelete: async (selectedNames) => {
+                let deleted = 0;
+                for (const name of selectedNames) {
+                    try {
+                        await deleteChatCompletionPreset(name);
+                        deleted++;
+                    } catch (err) {
+                        console.error(`[ST-Slimmer] 删除预设 ${name} 失败:`, err);
+                    }
+                }
+                cachedPresetScan = null;
+                const failCount = selectedNames.length - deleted;
+                if (failCount > 0) notify('warning', `已清理 ${deleted} 个预设，${failCount} 个删除失败（详见控制台）`);
+                else notify('success', `已清理 ${deleted} 个预设`);
+            },
+        });
+    };
+
+    const liveCheck = readLiveActivePresetInfo();
+    if (cachedPresetScan && liveCheck.listSig !== null && cachedPresetScan.listSig !== null && cachedPresetScan.listSig !== liveCheck.listSig) {
+        cachedPresetScan = null;
     }
 
-    renderMultiDeleteView(bodyEl, footerEl, {
-        subtitle: `共 <strong>${items.length}</strong> 个对话补全预设，当前激活的已锁定。`,
-        extraHeaderActions,
-        items,
-        onClose,
-        onReload: () => renderPresetCleanupView(bodyEl, footerEl, { onClose }),
-        onDelete: async (selectedNames) => {
-            let deleted = 0;
-            for (const name of selectedNames) {
-                try {
-                    await deleteChatCompletionPreset(name);
-                    deleted++;
-                } catch (err) {
-                    console.error(`[ST-Slimmer] 删除预设 ${name} 失败:`, err);
-                }
-            }
-            const failCount = selectedNames.length - deleted;
-            if (failCount > 0) notify('warning', `已清理 ${deleted} 个预设，${failCount} 个删除失败（详见控制台）`);
-            else notify('success', `已清理 ${deleted} 个预设`);
-        },
+    if (cachedPresetScan && !forceScan) {
+        renderScannedList();
+        return () => {};
+    }
+
+    const sel = getPresetSelectEl();
+    const domCount = sel ? [...sel.options].filter(o => o.value !== '' && o.textContent?.trim()).length : 0;
+    const ctrl = renderManualScanStandby(bodyEl, {
+        summaryHtml: domCount > 0 ? `<b>${domCount}</b> 个预设` : '',
+        buttonText: '扫描预设与查重',
+        buttonIcon: 'fa-magnifying-glass',
+        onStart: executeScan,
     });
+    activeAbort = ctrl.abort;
+    if (forceScan) ctrl.trigger();
+
+    return () => { activeAbort?.(); };
 }
 
 export async function openPresetCleanupModal() {
-    const { body, footer, close } = openModal({ id: 'sts-modal-presets', title: '<i class="fa-solid fa-sliders"></i><span>预设批量管理</span>', size: 'wide' });
-    await renderPresetCleanupView(body, footer, { onClose: close });
+    let closed = false;
+    let cleanup = null;
+    const { body, footer, close } = openModal({
+        id: 'sts-modal-presets',
+        title: '<i class="fa-solid fa-sliders"></i><span>预设批量管理</span>',
+        size: 'wide',
+        onClose: () => {
+            closed = true;
+            try { cleanup?.(); } catch {}
+        },
+    });
+    cleanup = await renderPresetCleanupView(body, footer, { onClose: close });
+    if (closed) {
+        try { cleanup?.(); } catch {}
+    }
+    return { close };
 }
 
 function countRiskyPresetRegexes(presetObj) {
@@ -563,157 +774,236 @@ function countRiskyPresetRegexes(presetObj) {
     return cnt;
 }
 
-function openPresetSimilarityModal({ newName, newPreset, candidates, isImport = true }) {
+function buildPresetClusterMemberMeta(name, data, { isActive = false, isIncoming = false, id = '' } = {}) {
+    const d = data || {};
+    const prompts = Array.isArray(d.prompts) ? d.prompts.filter(pr => pr && !pr.marker) : [];
+    const switches = extractPromptSwitchMap(d);
+    let enabledCount = 0;
+    for (const pr of prompts) {
+        const sw = switches.byId.get(pr.identifier);
+        if (sw !== undefined ? sw : pr.enabled !== false) enabledCount++;
+    }
+    const boundRegexCount = Array.isArray(d?.extensions?.regex_scripts) ? d.extensions.regex_scripts.length : 0;
+    const badges = [];
+    if (isIncoming) badges.push({ text: '本次导入', type: 'em' });
+    if (isActive) badges.push({ text: '使用中', type: 'good' });
+    if (prompts.length) badges.push({ text: `${prompts.length} 条目 · 开 ${enabledCount}`, type: '' });
+    if (boundRegexCount) badges.push({ text: `正则 ${boundRegexCount}`, type: '' });
+
+    return {
+        id: id || (isIncoming ? '__incoming__' : name),
+        name,
+        rawData: d,
+        isIncoming,
+        isActive,
+        sizeBytes: byteLength(JSON.stringify(d)),
+        badges,
+        sub: `温度 ${d.temperature ?? d.temp ?? '-'} · 上下文 ${d.openai_max_context ?? d.max_context ?? '-'}`,
+    };
+}
+
+/**
+ * 同源预设聚类去重与合并弹窗（无“新版/旧版”假设：用户直接点击任意一项作为「保留」，勾选其余项执行清理或差异并入）
+ * 返回：
+ * - isImport === false: Promise<boolean>（是否有执行过任何合并或删除）
+ * - isImport === true:  Promise<{ handled: boolean }>（handled=false 表示放行共存导入）
+ */
+function openPresetGroupMergeModal({ clusters, activeName = '', isImport = false }) {
     return new Promise((resolve) => {
         let settled = false;
-        const finish = (res) => {
+        let anyApplied = false;
+        const finish = (val) => {
             if (settled) return;
             settled = true;
-            resolve(res);
+            resolve(val);
         };
 
-        let chosenIdx = 0;
-        let swapped = false;
-        let direction = 'new_base'; // 'new_base' | 'old_base'
-        let inheritSwitch = true;
+        const workingClusters = clusters.map(cl => ({
+            ...cl,
+            members: cl.members.map(m => (m.rawData && m.badges
+                ? { ...m }
+                : buildPresetClusterMemberMeta(m.name, m.rawData || m.data, {
+                    isActive: m.inUse || m.name === activeName,
+                    isIncoming: Boolean(m.isIncoming),
+                    id: m.id,
+                }))),
+        }));
+
+        let clusterIdx = 0;
+        let clusterSearch = '';
+        let baseId = '';
+        const checkedIds = new Set();
+        let inheritSwitch = false;
         let keepParams = false;
         let disableRiskyRegex = true;
         const carryIds = new Set();
-        const keepOldContentIds = new Set();
-        const carryNewIds = new Set();
-        let newIdsSeeded = false;
-        const resetSelections = () => {
-            carryIds.clear();
-            keepOldContentIds.clear();
-            carryNewIds.clear();
-            newIdsSeeded = false;
+        const keepSourceContentIds = new Set();
+        let busy = false;
+
+        const toScopedCarryKey = (sourceId, prompt) => {
+            const rawKey = getPromptCarryKey(prompt);
+            return rawKey ? `${sourceId}@@${rawKey}` : '';
         };
+
+        const initClusterSelection = (idx) => {
+            clusterIdx = Math.max(0, Math.min(idx, workingClusters.length - 1));
+            const cl = workingClusters[clusterIdx];
+            if (!cl) return;
+            const defBase = cl.members.find(m => m.isIncoming)
+                || cl.members.find(m => m.isActive)
+                || cl.members[0];
+            baseId = defBase?.id || '';
+            syncCheckedForBase(cl);
+        };
+
+        const syncCheckedForBase = (cl) => {
+            checkedIds.clear();
+            carryIds.clear();
+            keepSourceContentIds.clear();
+            const baseMember = cl.members.find(m => m.id === baseId);
+            for (const m of cl.members) {
+                if (m.id === baseId) continue;
+                if (isImport && !baseMember?.isIncoming) {
+                    // 导入场景下若以馆内现有项为保留基准，仅默认勾选「本次导入」作为合并来源，不擅自顺带勾选其他馆内版本
+                    if (m.isIncoming) checkedIds.add(m.id);
+                } else {
+                    checkedIds.add(m.id);
+                }
+            }
+            inheritSwitch = Boolean(baseMember?.isIncoming);
+            keepParams = false;
+            // 若以馆内已有预设为保留，且勾选了本次导入文件，默认预选导入文件的新增独有条目
+            if (isImport && !baseMember?.isIncoming) {
+                const inc = cl.members.find(m => m.isIncoming);
+                if (inc && baseMember) {
+                    for (const u of findUniqueOldPresetPrompts(baseMember.rawData, inc.rawData)) {
+                        const sk = toScopedCarryKey(inc.id, u.prompt);
+                        if (sk) carryIds.add(sk);
+                    }
+                }
+            }
+        };
+
+        initClusterSelection(0);
 
         const { body, footer, close } = openModal({
             id: 'sts-modal-preset-merge',
-            title: '<i class="fa-solid fa-layer-group"></i><span>同源预设合并</span>',
+            title: '<i class="fa-solid fa-layer-group"></i><span>同源预设去重与合并</span>',
             size: 'wide',
-            onClose: () => finish({ action: 'coexist' }),
+            onClose: () => finish(isImport ? { action: 'cancel' } : anyApplied),
         });
 
         const render = () => {
             body.replaceChildren();
             footer.replaceChildren();
 
-            const cand = candidates[chosenIdx] || candidates[0];
-            const rawNewName = cand.newName || newName;
-            const rawNewData = cand.newPreset || newPreset;
-            const effNewName = swapped ? cand.name : rawNewName;
-            const effNewData = swapped ? cand.data : rawNewData;
-            const effOldName = swapped ? rawNewName : cand.name;
-            const effOldData = swapped ? rawNewData : cand.data;
-
-            const uniqueOlds = findUniqueOldPresetPrompts(effNewData, effOldData);
-            const uniqueNews = findUniqueOldPresetPrompts(effOldData, effNewData);
-            const modifiedMatches = findModifiedMatchingPrompts(effNewData, effOldData);
-            const riskyRegexCount = countRiskyPresetRegexes(effNewData);
-            if (!newIdsSeeded) {
-                newIdsSeeded = true;
-                for (const u of uniqueNews) carryNewIds.add(getPromptCarryKey(u.prompt));
+            const cl = workingClusters[clusterIdx];
+            if (!cl) {
+                close();
+                return;
             }
 
-            const matchCard = document.createElement('div');
-            matchCard.className = 'sts-card';
-            if (candidates.length > 1 || isImport) {
-                const sel = document.createElement('select');
-                sel.className = 'sts-select';
-                sel.style.cssText = 'width:100%;margin-bottom:6px;';
-                candidates.forEach((c, idx) => {
-                    const o = document.createElement('option');
-                    o.value = String(idx);
-                    const label = c.newName ? `${c.newName} ⇄ ${c.name}` : c.name;
-                    o.textContent = `${label}（${c.sim.reason}）`;
-                    if (idx === chosenIdx) o.selected = true;
-                    sel.appendChild(o);
-                });
-                sel.onchange = () => {
-                    chosenIdx = Number(sel.value) || 0;
-                    swapped = false;
-                    resetSelections();
+            const baseMember = cl.members.find(m => m.id === baseId) || cl.members[0];
+            baseId = baseMember.id;
+
+            const uiMembers = cl.members.map(m => ({
+                ...m,
+                lockedSource: Boolean(isImport && !baseMember.isIncoming && m.isIncoming),
+            }));
+
+            const stage = document.createElement('div');
+            stage.className = 'sts-view-stage';
+
+            renderMergeGroupSelector(stage, {
+                clusters: workingClusters,
+                activeClusterIdx: clusterIdx,
+                clusterSearch,
+                onClusterSearch: (q) => {
+                    clusterSearch = q;
+                },
+                onSelectCluster: (idx) => {
+                    initClusterSelection(idx);
                     render();
-                };
-                matchCard.appendChild(sel);
+                },
+                reasonText: cl.reason,
+                members: uiMembers,
+                baseId,
+                checkedIds,
+                onChangeBase: (nextBaseId) => {
+                    baseId = nextBaseId;
+                    syncCheckedForBase(cl);
+                    render();
+                },
+                onToggleCheck: (id, nextChecked) => {
+                    if (nextChecked) checkedIds.add(id);
+                    else checkedIds.delete(id);
+                    carryIds.clear();
+                    keepSourceContentIds.clear();
+                    render();
+                },
+            });
+
+            const checkedSources = uiMembers.filter(m => m.id !== baseId && (m.lockedSource || checkedIds.has(m.id)));
+            const deletableSources = checkedSources.filter(m => !m.isIncoming);
+            const riskyRegexCount = countRiskyPresetRegexes(baseMember.rawData);
+
+            // 聚合已勾选来源项中的独有条目（按来源隔离 carry key，按标题+正文指纹跨来源去重）与正文差异
+            const uniquePool = [];
+            const seenPromptSigs = new Set();
+            for (const src of checkedSources) {
+                for (const u of findUniqueOldPresetPrompts(baseMember.rawData, src.rawData)) {
+                    const rawKey = getPromptCarryKey(u.prompt);
+                    if (!rawKey) continue;
+                    const dedupSig = `${String(u.prompt.name || u.prompt.identifier || '').trim().toLowerCase()}@@${fnv1aHash(String(u.prompt.content || '').trim())}`;
+                    if (seenPromptSigs.has(dedupSig)) continue;
+                    seenPromptSigs.add(dedupSig);
+                    uniquePool.push({ ...u, key: `${src.id}@@${rawKey}`, sourceName: src.name });
+                }
             }
+            const primarySource = checkedSources[0] || null;
+            const modifiedMatches = primarySource
+                ? findModifiedMatchingPrompts(baseMember.rawData, primarySource.rawData)
+                : [];
 
-            const roleRow = document.createElement('div');
-            roleRow.className = 'sts-row';
-            roleRow.style.justifyContent = 'space-between';
-            roleRow.innerHTML = `
-                <div style="font-size:13px;">
-                    <strong>新版</strong>：${escapeHtml(effNewName)} &nbsp;｜&nbsp;
-                    <strong>旧版</strong>：${escapeHtml(effOldName)}
-                </div>
-            `;
-            if (!isImport) {
-                const swapBtn = document.createElement('button');
-                swapBtn.type = 'button';
-                swapBtn.className = 'sts-btn sts-btn-sm';
-                swapBtn.textContent = '⇄ 互换新旧';
-                swapBtn.onclick = () => { swapped = !swapped; resetSelections(); render(); };
-                roleRow.appendChild(swapBtn);
-            }
-            matchCard.appendChild(roleRow);
-            body.appendChild(matchCard);
+            if (checkedSources.length > 0) {
+                const migCard = document.createElement('div');
+                migCard.className = 'sts-card';
 
-            const dirTabs = document.createElement('div');
-            dirTabs.className = 'sts-tabs';
-            for (const [val, label] of [
-                ['new_base', '以新为主（删旧）'],
-                ['old_base', '以旧为主（删新）'],
-            ]) {
-                const b = document.createElement('button');
-                b.type = 'button';
-                b.className = `sts-tab ${direction === val ? 'active' : ''}`;
-                b.textContent = label;
-                b.onclick = () => { direction = val; render(); };
-                dirTabs.appendChild(b);
-            }
-            body.appendChild(dirTabs);
-
-            const migCard = document.createElement('div');
-            migCard.className = 'sts-card';
-
-            if (direction === 'new_base') {
                 const checkGrid = document.createElement('div');
                 checkGrid.className = 'sts-check-grid';
                 migCard.appendChild(checkGrid);
 
-                const swRow = createCheckItem('继承旧条目开关状态', inheritSwitch);
+                const swRow = createCheckItem('继承待清理项的条目开关', inheritSwitch);
                 swRow.cb.onchange = () => { inheritSwitch = swRow.cb.checked; };
                 checkGrid.appendChild(swRow.lbl);
 
-                const paramRow = createCheckItem('保留旧温度与上下文参数', keepParams);
+                const paramRow = createCheckItem('沿用待清理项的温度与上下文参数', keepParams);
                 paramRow.cb.onchange = () => { keepParams = paramRow.cb.checked; };
                 checkGrid.appendChild(paramRow.lbl);
 
-                // 导入融合：新预设含损坏或高危回溯绑定正则时直接同窗提醒处置，避免导完二次弹窗
                 if (riskyRegexCount > 0) {
-                    const rxRow = createCheckItem(`禁用异常/高危正则 (${riskyRegexCount})`, disableRiskyRegex);
+                    const rxRow = createCheckItem(`禁用保留项中的异常正则 (${riskyRegexCount})`, disableRiskyRegex);
                     rxRow.lbl.style.color = 'var(--sts-warn)';
                     rxRow.cb.onchange = () => { disableRiskyRegex = rxRow.cb.checked; };
                     checkGrid.appendChild(rxRow.lbl);
                 }
 
-                if (uniqueOlds.length > 0) {
+                if (uniquePool.length > 0) {
                     const uHead = document.createElement('div');
                     uHead.className = 'sts-section-title';
                     uHead.style.marginTop = '8px';
-                    uHead.textContent = `旧版独有条目 (${uniqueOlds.length})`;
+                    uHead.textContent = `并入其他版本独有条目 (${uniquePool.length})`;
                     migCard.appendChild(uHead);
 
                     const uList = document.createElement('div');
                     uList.className = 'sts-list';
-                    uList.style.maxHeight = '145px';
-                    for (const { prompt, wasEnabled } of uniqueOlds) {
-                        const key = getPromptCarryKey(prompt);
+                    uList.style.maxHeight = '150px';
+                    for (const { prompt, wasEnabled, key, sourceName } of uniquePool) {
                         const r = document.createElement('label');
                         r.className = 'sts-list-item';
                         r.style.cursor = 'pointer';
+                        const cz = document.createElement('span');
+                        cz.className = 'sts-check-zone';
                         const cb = document.createElement('input');
                         cb.type = 'checkbox';
                         cb.checked = carryIds.has(key);
@@ -721,17 +1011,20 @@ function openPresetSimilarityModal({ newName, newPreset, candidates, isImport = 
                             if (cb.checked) carryIds.add(key);
                             else carryIds.delete(key);
                         };
+                        cz.appendChild(cb);
+
                         const main = document.createElement('div');
                         main.className = 'sts-list-main';
-                        const snippet = String(prompt.content || '').replace(/\s+/g, ' ').slice(0, 65);
+                        const snippet = String(prompt.content || '').replace(/\s+/g, ' ').slice(0, 64);
                         main.innerHTML = `
                             <div class="sts-list-title">
                                 <span>${escapeHtml(prompt.name || prompt.identifier)}</span>
-                                <span class="sts-badge ${wasEnabled ? 'sts-badge-good' : ''}">${wasEnabled ? '原开' : '原关'}</span>
+                                <span class="sts-badge ${wasEnabled ? 'sts-badge-good' : ''}">${wasEnabled ? '开' : '关'}</span>
+                                ${checkedSources.length > 1 ? `<span class="sts-badge">${escapeHtml(sourceName)}</span>` : ''}
                             </div>
                             <div class="sts-list-sub">${escapeHtml(snippet || '(空)')}</div>
                         `;
-                        r.append(cb, main);
+                        r.append(cz, main);
                         uList.appendChild(r);
                     }
                     migCard.appendChild(uList);
@@ -740,7 +1033,7 @@ function openPresetSimilarityModal({ newName, newPreset, candidates, isImport = 
                 if (modifiedMatches.length > 0) {
                     const modFold = document.createElement('details');
                     modFold.style.marginTop = '8px';
-                    modFold.innerHTML = `<summary class="sts-hint">正文差异（${modifiedMatches.length} 条，勾选保留旧版）</summary>`;
+                    modFold.innerHTML = `<summary class="sts-hint">同名条目正文差异（${modifiedMatches.length} 条，勾选采用「${escapeHtml(primarySource.name)}」正文）</summary>`;
                     const mList = document.createElement('div');
                     mList.className = 'sts-list';
                     mList.style.cssText = 'margin-top:6px;max-height:140px;';
@@ -748,170 +1041,170 @@ function openPresetSimilarityModal({ newName, newPreset, candidates, isImport = 
                         const r = document.createElement('label');
                         r.className = 'sts-list-item';
                         r.style.cursor = 'pointer';
+                        const cz = document.createElement('span');
+                        cz.className = 'sts-check-zone';
                         const cb = document.createElement('input');
                         cb.type = 'checkbox';
-                        cb.checked = keepOldContentIds.has(m.key);
+                        cb.checked = keepSourceContentIds.has(m.key);
                         cb.onchange = () => {
-                            if (cb.checked) keepOldContentIds.add(m.key);
-                            else keepOldContentIds.delete(m.key);
+                            if (cb.checked) keepSourceContentIds.add(m.key);
+                            else keepSourceContentIds.delete(m.key);
                         };
+                        cz.appendChild(cb);
                         const main = document.createElement('div');
                         main.className = 'sts-list-main';
                         main.innerHTML = `<div class="sts-list-title"><span>${escapeHtml(m.oldPrompt.name || m.key)}</span></div>`;
-                        r.append(cb, main);
+                        r.append(cz, main);
                         mList.appendChild(r);
                     }
                     modFold.appendChild(mList);
                     migCard.appendChild(modFold);
                 }
-            } else {
-                const hint = document.createElement('div');
-                hint.className = 'sts-hint';
-                hint.textContent = '保留旧预设全部改动，仅并入勾选新增项。';
-                migCard.appendChild(hint);
 
-                if (uniqueNews.length > 0) {
-                    const nHead = document.createElement('div');
-                    nHead.className = 'sts-section-title';
-                    nHead.style.marginTop = '8px';
-                    nHead.textContent = `新版新增条目 (${uniqueNews.length})`;
-                    migCard.appendChild(nHead);
-
-                    const nList = document.createElement('div');
-                    nList.className = 'sts-list';
-                    nList.style.maxHeight = '160px';
-                    for (const { prompt, wasEnabled } of uniqueNews) {
-                        const key = getPromptCarryKey(prompt);
-                        const r = document.createElement('label');
-                        r.className = 'sts-list-item';
-                        r.style.cursor = 'pointer';
-                        const cb = document.createElement('input');
-                        cb.type = 'checkbox';
-                        cb.checked = carryNewIds.has(key);
-                        cb.onchange = () => {
-                            if (cb.checked) carryNewIds.add(key);
-                            else carryNewIds.delete(key);
-                        };
-                        const main = document.createElement('div');
-                        main.className = 'sts-list-main';
-                        const snippet = String(prompt.content || '').replace(/\s+/g, ' ').slice(0, 65);
-                        main.innerHTML = `
-                            <div class="sts-list-title">
-                                <span>${escapeHtml(prompt.name || prompt.identifier)}</span>
-                                <span class="sts-badge ${wasEnabled ? 'sts-badge-good' : ''}">${wasEnabled ? '开' : '关'}</span>
-                            </div>
-                            <div class="sts-list-sub">${escapeHtml(snippet || '(空)')}</div>
-                        `;
-                        r.append(cb, main);
-                        nList.appendChild(r);
-                    }
-                    migCard.appendChild(nList);
-                } else {
-                    const noNew = document.createElement('div');
-                    noNew.className = 'sts-hint';
-                    noNew.style.marginTop = '6px';
-                    noNew.textContent = '无新增条目，将直接保留旧版并删新。';
-                    migCard.appendChild(noNew);
-                }
+                stage.appendChild(migCard);
             }
-            body.appendChild(migCard);
+
+            body.appendChild(stage);
+
+            const statusSpan = document.createElement('span');
+            statusSpan.className = 'sts-footer-status';
+            statusSpan.textContent = checkedSources.length > 0
+                ? `保留「${baseMember.name}」${deletableSources.length > 0 ? ` · 清理 ${deletableSources.length} 项` : ''}`
+                : '请勾选至少 1 个待处理项';
 
             const actions = document.createElement('div');
             actions.className = 'sts-footer-actions';
 
-            const coexistBtn = document.createElement('button');
-            coexistBtn.type = 'button';
-            coexistBtn.className = 'sts-btn';
-            coexistBtn.textContent = isImport ? '共存导入' : '取消';
-            coexistBtn.onclick = () => { finish({ action: 'coexist' }); close(); };
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'sts-btn';
+            cancelBtn.textContent = isImport ? '取消' : '关闭';
+            cancelBtn.onclick = () => {
+                finish(isImport ? { action: 'cancel' } : anyApplied);
+                close();
+            };
+            actions.appendChild(cancelBtn);
 
-            if (direction === 'new_base') {
-                const directReplaceBtn = document.createElement('button');
-                directReplaceBtn.type = 'button';
-                directReplaceBtn.className = 'sts-btn sts-btn-danger';
-                directReplaceBtn.textContent = '纯新版删旧';
-                directReplaceBtn.onclick = () => {
-                    finish({
-                        action: 'replace_only',
-                        newName: effNewName,
-                        newData: effNewData,
-                        oldName: effOldName,
-                        disableRiskyRegexes: riskyRegexCount > 0 && disableRiskyRegex,
-                    });
+            if (isImport) {
+                const coexistBtn = document.createElement('button');
+                coexistBtn.type = 'button';
+                coexistBtn.className = 'sts-btn';
+                coexistBtn.disabled = busy;
+                coexistBtn.textContent = '共存导入';
+                coexistBtn.onclick = () => {
+                    finish({ action: 'coexist' });
                     close();
                 };
-                actions.append(coexistBtn, directReplaceBtn);
-            } else {
                 actions.appendChild(coexistBtn);
+            }
+
+            const executeGroupCommit = async ({ mergeOptions }) => {
+                if (busy || checkedSources.length === 0) return;
+                busy = true;
+                render();
+                try {
+                    let finalData = structuredClone(baseMember.rawData);
+                    if (mergeOptions) {
+                        for (let i = 0; i < checkedSources.length; i++) {
+                            const src = checkedSources[i];
+                            const srcPrefix = `${src.id}@@`;
+                            const srcCarryIds = new Set();
+                            for (const ck of carryIds) {
+                                if (ck.startsWith(srcPrefix)) srcCarryIds.add(ck.slice(srcPrefix.length));
+                            }
+                            finalData = mergePresetData(finalData, src.rawData, {
+                                direction: 'new_base',
+                                inheritSwitchState: i === 0 ? inheritSwitch : false,
+                                keepSamplingParams: i === 0 ? keepParams : false,
+                                carryPromptIds: srcCarryIds,
+                                keepOldContentIds: i === 0 ? keepSourceContentIds : new Set(),
+                                disableRiskyRegexes: riskyRegexCount > 0 && disableRiskyRegex,
+                            });
+                        }
+                    } else if (baseMember.isIncoming && riskyRegexCount > 0 && disableRiskyRegex) {
+                        finalData = mergePresetData(finalData, null, {
+                            direction: 'new_base',
+                            inheritSwitchState: false,
+                            disableRiskyRegexes: true,
+                        });
+                    }
+
+                    const needSaveBase = mergeOptions || baseMember.isIncoming;
+                    const savedName = needSaveBase
+                        ? await saveChatCompletionPreset(baseMember.name, finalData)
+                        : baseMember.name;
+
+                    let deletedCount = 0;
+                    let wasActiveDeleted = false;
+                    for (const delItem of deletableSources) {
+                        if (isSameResourceName(delItem.name, savedName)) continue;
+                        if (activeName && isSameResourceName(delItem.name, activeName)) {
+                            wasActiveDeleted = true;
+                        }
+                        await deleteChatCompletionPreset(delItem.name);
+                        deletedCount++;
+                    }
+
+                    if (wasActiveDeleted || (activeName && isSameResourceName(savedName, activeName) && needSaveBase)) {
+                        activatePresetInSelectIfNeeded(savedName, wasActiveDeleted ? activeName : '');
+                        activeName = savedName;
+                    }
+
+                    anyApplied = true;
+                    notify('success', `已保留「${savedName}」${deletedCount > 0 ? `并清理 ${deletedCount} 个同源预设` : ''}`);
+
+                    if (isImport) {
+                        finish({ action: 'merged', handled: true });
+                        close();
+                        return;
+                    }
+
+                    // 馆内多组连续清理：若当前组仍有未勾选成员且 >=2 则更新组，否则直接移除已处理组并跳到下一组
+                    const deletedIds = new Set(deletableSources.map(d => d.id));
+                    const remainingMembers = cl.members.filter(m => !deletedIds.has(m.id)).map(m => (
+                        m.id === baseMember.id ? buildPresetClusterMemberMeta(savedName, finalData, { isActive: m.isActive || wasActiveDeleted }) : m
+                    ));
+                    if (remainingMembers.length >= 2) {
+                        cl.members = remainingMembers;
+                        initClusterSelection(clusterIdx);
+                    } else {
+                        workingClusters.splice(clusterIdx, 1);
+                        if (!workingClusters.length) {
+                            finish(true);
+                            close();
+                            return;
+                        }
+                        initClusterSelection(Math.min(clusterIdx, workingClusters.length - 1));
+                    }
+                } finally {
+                    busy = false;
+                }
+                if (body.isConnected) render();
+            };
+
+            if (deletableSources.length > 0) {
+                const directCleanBtn = document.createElement('button');
+                directCleanBtn.type = 'button';
+                directCleanBtn.className = 'sts-btn sts-btn-danger';
+                directCleanBtn.disabled = busy;
+                directCleanBtn.textContent = `仅删勾选 (${deletableSources.length})`;
+                directCleanBtn.onclick = safeAsync(() => executeGroupCommit({ mergeOptions: false }), '删除重复预设失败');
+                actions.appendChild(directCleanBtn);
             }
 
             const mergeBtn = document.createElement('button');
             mergeBtn.type = 'button';
             mergeBtn.className = 'sts-btn sts-btn-primary';
-            mergeBtn.textContent = direction === 'new_base' ? '合并至新版并删旧' : '并入旧版并删新';
-            mergeBtn.onclick = () => {
-                finish({
-                    action: 'merge_and_delete',
-                    direction,
-                    newName: effNewName,
-                    newData: effNewData,
-                    oldName: effOldName,
-                    oldData: effOldData,
-                    inheritSwitchState: inheritSwitch,
-                    keepSamplingParams: keepParams,
-                    carryPromptIds: carryIds,
-                    keepOldContentIds,
-                    carryNewPromptIds: carryNewIds,
-                    disableRiskyRegexes: riskyRegexCount > 0 && disableRiskyRegex,
-                });
-                close();
-            };
-
+            mergeBtn.disabled = busy || checkedSources.length === 0;
+            mergeBtn.textContent = deletableSources.length > 0 ? '合并并清理' : '合并至保留项';
+            mergeBtn.onclick = safeAsync(() => executeGroupCommit({ mergeOptions: true }), '合并同源预设失败');
             actions.appendChild(mergeBtn);
-            footer.appendChild(actions);
+
+            footer.append(statusSpan, actions);
         };
 
         render();
     });
-}
-
-async function applyPresetMergeDecision(decision, activeName, { isImport = false } = {}) {
-    const isOldBase = decision.direction === 'old_base';
-    const targetSaveName = isOldBase ? decision.oldName : decision.newName;
-    const redundantDeleteName = isOldBase ? decision.newName : decision.oldName;
-
-    let finalPreset;
-    if (decision.action === 'replace_only') {
-        finalPreset = mergePresetData(decision.newData, null, {
-            inheritSwitchState: false,
-            disableRiskyRegexes: decision.disableRiskyRegexes,
-        });
-    } else {
-        finalPreset = mergePresetData(decision.newData, decision.oldData, {
-            direction: decision.direction || 'new_base',
-            inheritSwitchState: decision.inheritSwitchState,
-            keepSamplingParams: decision.keepSamplingParams,
-            carryPromptIds: decision.carryPromptIds,
-            keepOldContentIds: decision.keepOldContentIds,
-            carryNewPromptIds: decision.carryNewPromptIds,
-            disableRiskyRegexes: decision.disableRiskyRegexes,
-        });
-    }
-
-    const savedName = await saveChatCompletionPreset(targetSaveName, finalPreset);
-    const sameFile = isSameResourceName(redundantDeleteName, savedName) || isSameResourceName(redundantDeleteName, targetSaveName);
-    const shouldDeleteRedundant = !sameFile && !(isImport && isOldBase);
-    const wasActive = Boolean(activeName) && (
-        isSameResourceName(redundantDeleteName, activeName) || isSameResourceName(savedName, activeName)
-    );
-
-    if (shouldDeleteRedundant) {
-        await deleteChatCompletionPreset(redundantDeleteName);
-    }
-    if (wasActive) {
-        activatePresetInSelectIfNeeded(savedName, shouldDeleteRedundant ? redundantDeleteName : '');
-    }
-    notify('success', `已更新预设「${savedName}」${shouldDeleteRedundant ? `并清理「${redundantDeleteName}」` : ''}`);
 }
 
 async function scanPresetImportCandidates(file, settings) {
@@ -925,12 +1218,11 @@ async function scanPresetImportCandidates(file, settings) {
         return null;
     }
 
-    // 与酒馆原生导入保持一致：去掉最后一个扩展名作为预设名
     const newName = file.name.replace(/\.[^/.]+$/, '').trim();
     if (!newName) return null;
 
     const { list, activeName } = await fetchAllChatCompletionPresets();
-    const threshold = Number(settings.similarityThreshold) || 0.55;
+    const threshold = Math.max(0.68, Number(settings.similarityThreshold) || 0.68);
     const fpNew = preparePresetFingerprint(newPreset, newName);
     const candidates = [];
     for (const oldItem of list) {
@@ -946,6 +1238,17 @@ async function scanPresetImportCandidates(file, settings) {
 
 export async function processPresetImport(input, file) {
     const settings = getSettings();
+    let plan = null;
+    try {
+        plan = await scanPresetImportCandidates(file, settings);
+    } catch (err) {
+        console.warn('[ST-Slimmer] 预设导入查重失败，已放行原生导入:', err);
+    }
+    if (!plan || !plan.candidates.length) {
+        resumeNativeFileInput(input, ['change']);
+        return;
+    }
+
     let regexMod = null;
     try {
         regexMod = await import('./regex-theme-manager.js');
@@ -953,27 +1256,32 @@ export async function processPresetImport(input, file) {
     } catch {}
 
     try {
-        let plan = null;
-        try {
-            plan = await scanPresetImportCandidates(file, settings);
-        } catch (err) {
-            console.warn('[ST-Slimmer] 预设导入查重失败，已放行原生导入:', err);
-        }
-        if (!plan || !plan.candidates.length) {
-            resumeNativeFileInput(input);
-            return;
-        }
-
         const { newName, newPreset, candidates, activeName } = plan;
-        const decision = await openPresetSimilarityModal({ newName, newPreset, candidates, isImport: true });
-        if (decision.action === 'coexist') {
-            resumeNativeFileInput(input);
+        const cluster = {
+            id: 'import_preset_cluster',
+            title: extractSeriesDisplayName(newName),
+            reason: candidates[0].sim.reason,
+            members: [
+                buildPresetClusterMemberMeta(newName, newPreset, { isIncoming: true, id: '__incoming__' }),
+                ...candidates.map(c => buildPresetClusterMemberMeta(c.name, c.data, { isActive: c.name === activeName })),
+            ],
+        };
+
+        const res = await openPresetGroupMergeModal({
+            clusters: [cluster],
+            activeName,
+            isImport: true,
+        });
+        if (res?.action === 'coexist') {
+            resumeNativeFileInput(input, ['change']);
             return;
         }
 
         input.value = '';
-        await applyPresetMergeDecision(decision, activeName, { isImport: true });
-        await regexMod?.markCurrentRegexStateScanned?.();
+        if (res?.handled) {
+            cachedPresetScan = null;
+            await regexMod?.markCurrentRegexStateScanned?.();
+        }
     } finally {
         regexMod?.setPresetImportInProgress?.(false);
     }

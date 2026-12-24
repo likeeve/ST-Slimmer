@@ -11,11 +11,14 @@ import {
     bumpArchiveCacheEpoch,
     byteLength,
     escapeHtml,
+    escapeRegExp,
     formatBytes,
     getActiveChatTarget,
     getSTContext,
     isGenerating,
+    isTargetActiveChat,
     notify,
+    sanitizeFileName,
 } from '../core/context.js';
 import {
     DEFAULT_TRIM_OPTIONS,
@@ -24,7 +27,7 @@ import {
     saveSettings,
     updateCharacterSlimProfile,
 } from '../core/settings.js';
-import { confirmModal, createHelpTipToggle, openModal } from '../core/ui-modal.js';
+import { confirmModal, createHelpTipToggle, createNumberStepper, openModal } from '../core/ui-modal.js';
 
 // 内置常见冗余标签库（全部小写匹配）
 export const BUILTIN_STORY_TAGS = new Map([
@@ -92,6 +95,8 @@ const BRACKET_TAG_SOURCE = /\[\/?[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,24}\]|【\/?[\p
 const BASE64_BODY_SOURCE = '(?:[A-Za-z0-9+/]{4,}\\r?\\n)*[A-Za-z0-9+/]{2,}={0,2}';
 const DATA_URI_IMAGE_RE = new RegExp(`data:image\\/(png|jpe?g|webp|gif|bmp|avif);base64,(${BASE64_BODY_SOURCE})`, 'gi');
 const DATA_URI_ANY_MEDIA_RE = new RegExp(`data:(?:image|audio|video)\\/[a-z0-9.+-]+;base64,${BASE64_BODY_SOURCE}`, 'gi');
+const MD_INLINE_DATA_MEDIA_RE = new RegExp(`!\\[[^\\]]*\\]\\(\\s*(data:(?:image|audio|video)\\/[a-z0-9.+-]+;base64,${BASE64_BODY_SOURCE})(?:\\s+["'][^"']*["'])?\\s*\\)`, 'gi');
+const HTML_TAG_DATA_MEDIA_RE = new RegExp(`<(?:img|audio|video|source)\\b[^>]*?\\bsrc=(["'])(data:(?:image|audio|video)\\/[a-z0-9.+-]+;base64,${BASE64_BODY_SOURCE})\\1[^>]*>`, 'gi');
 
 function normalizeUploadImageFormat(rawFmt) {
     const lower = String(rawFmt || '').toLowerCase();
@@ -101,21 +106,30 @@ function normalizeUploadImageFormat(rawFmt) {
 
 /**
  * 在规划阶段对单楼消息中的巨型 Base64 内嵌媒体进行同步标记或剥离：
- * - mode === 'strip'：直接剥离内嵌 Base64 Data URI（保留普通外链/本地路径）
+ * - mode === 'strip'：直接剥离内嵌 Base64 Data URI（正文中连同包裹它的 Markdown/HTML 媒体标签一并移除，避免残留破损空图框）
  * - mode === 'externalize'：生成占位上传任务，实际提交落盘前调用 /api/images/upload 无损转存为本地图片文件！
  */
 function planMessageInlineMedia(nextMsg, mode, pendingUploads, floorIdx) {
     if (mode !== 'externalize' && mode !== 'strip') return false;
     let changed = false;
 
-    const processDataUriString = (str, allowExternalize = true) => {
+    const processDataUriString = (str, allowExternalize = true, isProse = false) => {
         if (typeof str !== 'string' || !str.includes('base64,')) return str;
         if (mode === 'strip' || !allowExternalize) {
+            let stripped = str;
+            if (isProse) {
+                MD_INLINE_DATA_MEDIA_RE.lastIndex = 0;
+                stripped = stripped.replace(MD_INLINE_DATA_MEDIA_RE, (full, uri) => (uri.length >= 1060 ? '' : full));
+                HTML_TAG_DATA_MEDIA_RE.lastIndex = 0;
+                stripped = stripped.replace(HTML_TAG_DATA_MEDIA_RE, (full, _q, uri) => (uri.length >= 1060 ? '' : full));
+            }
             DATA_URI_ANY_MEDIA_RE.lastIndex = 0;
-            const stripped = str.replace(DATA_URI_ANY_MEDIA_RE, full => (full.length >= 1060 ? '' : full));
+            stripped = stripped.replace(DATA_URI_ANY_MEDIA_RE, full => (full.length >= 1060 ? '' : full));
             if (stripped === str) return str;
             changed = true;
-            return stripped;
+            return isProse
+                ? stripped.replace(/(?:[ \t]*\r?\n){3,}/g, m => (m.includes('\r') ? '\r\n\r\n' : '\n\n')).trim()
+                : stripped;
         }
 
         // externalize 模式：把 data:image/...;base64,... 提取为上传令牌，提交时替换为真实 /user/images/... 路径
@@ -137,7 +151,7 @@ function planMessageInlineMedia(nextMsg, mode, pendingUploads, floorIdx) {
 
     // 1. 正文 mes（例如 Markdown ![](data:image/...) 或 HTML <img src="data:image/...">）
     if (typeof nextMsg.mes === 'string' && nextMsg.mes.includes('base64,')) {
-        const nextMes = processDataUriString(nextMsg.mes, true);
+        const nextMes = processDataUriString(nextMsg.mes, true, true);
         if (nextMes !== nextMsg.mes) nextMsg.mes = nextMes;
     }
 
@@ -146,7 +160,7 @@ function planMessageInlineMedia(nextMsg, mode, pendingUploads, floorIdx) {
         let swChanged = false;
         const nextSw = nextMsg.swipes.map((sw) => {
             if (typeof sw !== 'string' || !sw.includes('base64,')) return sw;
-            const out = processDataUriString(sw, true);
+            const out = processDataUriString(sw, true, true);
             if (out !== sw) swChanged = true;
             return out;
         });
@@ -218,7 +232,7 @@ async function materializePendingMediaUploads(plan, charName = '') {
     const edits = plan?.edits;
     if (!Array.isArray(edits) || !edits.length) return 0;
     const tokenToUrl = new Map();
-    const cleanFolder = String(charName || 'slimmer').replace(/^👥\s*/, '').trim() || 'slimmer';
+    const cleanFolder = sanitizeFileName(String(charName || 'slimmer').replace(/^👥\s*/, '').trim(), 'slimmer');
     let uploadedCount = 0;
     let failedCount = 0;
 
@@ -498,7 +512,6 @@ export function discoverXmlTagsInMessages(messages, { startFloor = 0, endFloor =
  */
 function findSingleMarkerHits(text, marker) {
     if (!marker) return [];
-    const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     // 若用户填写的分界符本身就包含反引号、波浪线围栏或注释符号，直接在原文扫描字面量
     if (/[`~]|<!--|<!––/.test(marker)) {
         const hits = [];
@@ -518,7 +531,7 @@ function findSingleMarkerHits(text, marker) {
         && marker.toLowerCase() === `<${xmlM.isClose ? '/' : ''}${xmlM.name.toLowerCase()}>`,
     );
     const brM = !isPlainXmlTag ? parseBracketTagToken(marker) : null;
-    const pattern = isPlainXmlTag ? XML_TAG_SOURCE : (brM ? BRACKET_TAG_SOURCE : escapeRe(marker));
+    const pattern = isPlainXmlTag ? XML_TAG_SOURCE : (brM ? BRACKET_TAG_SOURCE : escapeRegExp(marker));
     const targetNameLower = isPlainXmlTag ? xmlM.name.toLowerCase() : (brM ? brM.name.toLowerCase() : '');
     const hits = [];
 
@@ -605,9 +618,13 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
         ? rawText.slice(prefixCutEnd, suffixCutStart)
         : rawText;
 
-    // 收集双边成对自定义起止标记对
-    const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const ruleMarkers = new Map();
+    // 收集双边成对自定义起止标记对（使用数组桶承载共用同一闭合/起始分隔符的多条规则，如多条规则共用 "---" 结尾）
+    const ruleMarkers = new Map(); // markerStr -> Array<Descriptor>
+    const addRuleMarker = (markerStr, desc) => {
+        const bucket = ruleMarkers.get(markerStr);
+        if (bucket) bucket.push(desc);
+        else ruleMarkers.set(markerStr, [desc]);
+    };
     const xmlRuleMap = new Map(); // tagNameLower -> { ...rule, _ruleIdx }
     const bracketRuleMap = new Map(); // `${kind}:${nameLower}` -> { ...rule, _ruleIdx }
 
@@ -638,7 +655,7 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
             && end === `</${parsedEnd.name}>`
         ) {
             // 带属性的 HTML/XML 起始标签（如 <div class="status"> ... </div>）：起始按精确字面量入栈，闭合交由同名 XML 标签深度追踪
-            ruleMarkers.set(start, {
+            addRuleMarker(start, {
                 rule: taggedRule,
                 isEnd: false,
                 single: false,
@@ -646,16 +663,16 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
             });
         } else if (start === end) {
             // 前后填写相同分隔符（如 === 与 ===）：按成对开关栈匹配并裁剪两分隔符之间的内容
-            ruleMarkers.set(start, { rule: taggedRule, symmetric: true, single: false });
+            addRuleMarker(start, { rule: taggedRule, symmetric: true, single: false });
         } else {
-            ruleMarkers.set(start, { rule: taggedRule, isEnd: false, single: false });
-            ruleMarkers.set(end, { rule: taggedRule, isEnd: true, single: false });
+            addRuleMarker(start, { rule: taggedRule, isEnd: false, single: false });
+            addRuleMarker(end, { rule: taggedRule, isEnd: true, single: false });
         }
     }
 
     const literalPatterns = [...ruleMarkers.keys()]
         .sort((a, b) => b.length - a.length)
-        .map(escapeRe);
+        .map(escapeRegExp);
     const tokenPattern = [
         ...literalPatterns,
         ...(bracketRuleMap.size > 0 ? [BRACKET_TAG_SOURCE] : []),
@@ -691,13 +708,21 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
         }
         if (!tok.custom) continue;
 
-        const lit = ruleMarkers.get(tok.custom);
-        if (lit) {
-            if (lit.single) {
+        const litList = ruleMarkers.get(tok.custom);
+        if (litList) {
+            const top = stack.at(-1);
+            const closeDesc = top?.rule ? litList.find(d => (d.isEnd || d.symmetric) && d.rule === top.rule) : null;
+            if (closeDesc) {
+                stack.pop();
+                matchedBlocks.push({ ...top, innerEnd: tok.start, end: tok.end });
+                continue;
+            }
+            const singleDesc = litList.find(d => d.single);
+            if (singleDesc) {
                 matchedBlocks.push({
                     key: tok.custom,
-                    mode: lit.rule.mode || 'remove',
-                    ruleIdx: lit.rule._ruleIdx,
+                    mode: singleDesc.rule.mode || 'remove',
+                    ruleIdx: singleDesc.rule._ruleIdx,
                     start: tok.start,
                     innerStart: tok.start,
                     innerEnd: tok.end,
@@ -706,44 +731,21 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
                 });
                 continue;
             }
-            const top = stack.at(-1);
-            if (lit.symmetric) {
-                if (top?.rule === lit.rule) {
-                    stack.pop();
-                    matchedBlocks.push({ ...top, innerEnd: tok.start, end: tok.end });
-                } else {
-                    stack.push({
-                        key: lit.rule.start,
-                        rule: lit.rule,
-                        ruleIdx: lit.rule._ruleIdx,
-                        mode: lit.rule.mode || 'remove',
-                        xmlCloseTag: '',
-                        innerDepth: 0,
-                        start: tok.start,
-                        innerStart: tok.end,
-                    });
-                }
-                continue;
-            }
-            if (!lit.isEnd) {
+            const openDesc = litList.find(d => !d.isEnd || d.symmetric);
+            if (openDesc) {
                 stack.push({
-                    key: lit.rule.start,
-                    rule: lit.rule,
-                    ruleIdx: lit.rule._ruleIdx,
-                    mode: lit.rule.mode || 'remove',
-                    xmlCloseTag: lit.xmlCloseTag || '',
+                    key: openDesc.rule.start,
+                    rule: openDesc.rule,
+                    ruleIdx: openDesc.rule._ruleIdx,
+                    mode: openDesc.rule.mode || 'remove',
+                    xmlCloseTag: openDesc.xmlCloseTag || '',
                     innerDepth: 0,
                     start: tok.start,
                     innerStart: tok.end,
                 });
-            } else {
-                if (top?.rule !== lit.rule) {
-                    return { text: rawText, changed: false, skipped: true, reason: `自定义标记 ${lit.rule.start} 未成对闭合` };
-                }
-                stack.pop();
-                matchedBlocks.push({ ...top, innerEnd: tok.start, end: tok.end });
+                continue;
             }
-            continue;
+            return { text: rawText, changed: false, skipped: true, reason: `自定义标记 ${litList[0].rule.start} 未成对闭合` };
         }
 
         const br = bracketRuleMap.size > 0 ? parseBracketTagToken(tok.custom) : null;
@@ -1081,7 +1083,7 @@ export function planChatMessagesTrim(messages, {
                         let swipesUpdated = false;
                         const nextSwipes = nextMsg.swipes.map((swText, sIdx) => {
                             if (sIdx === currentActive) {
-                                if (swText !== nextMsg.mes && !mainTrim.skipped) {
+                                if (mainTrim.changed && !mainTrim.skipped && swText !== nextMsg.mes) {
                                     swipesUpdated = true;
                                     return nextMsg.mes;
                                 }
@@ -1169,12 +1171,7 @@ export async function commitTrimToActiveChat(plan) {
         if (isGenerating()) {
             throw new Error('酒馆正在生成回复，请等待回复结束后再执行裁剪');
         }
-        const currentTarget = getActiveChatTarget();
-        const chatChanged = getSTContext()?.chat !== sourceChat || (activeTarget && (
-            !currentTarget || currentTarget.chatId !== activeTarget.chatId ||
-            currentTarget.isGroup !== activeTarget.isGroup ||
-            (activeTarget.isGroup ? currentTarget.groupId !== activeTarget.groupId : currentTarget.avatar !== activeTarget.avatar)
-        ));
+        const chatChanged = getSTContext()?.chat !== sourceChat || Boolean(activeTarget && !isTargetActiveChat(activeTarget));
         for (const edit of plan.edits) {
             const targetMsg = sourceChat[edit.floor];
             const stale = chatChanged || !targetMsg ||
@@ -1206,18 +1203,6 @@ export async function commitTrimToActiveChat(plan) {
         }
     }
     return plan.edits.length;
-}
-
-/**
- * 判断目标存档是否恰好就是当前前台打开的活跃会话
- */
-function isActiveChatTarget(targetInfo, cleanFile) {
-    const active = getActiveChatTarget();
-    if (!active || active.chatId !== cleanFile || active.isGroup !== Boolean(targetInfo.isGroup)) return false;
-    if (active.isGroup) {
-        return !targetInfo.groupId || active.groupId === targetInfo.groupId;
-    }
-    return active.avatar === targetInfo.avatar;
 }
 
 /**
@@ -1261,13 +1246,14 @@ export async function trimSavedChatFile(targetInfo, trimPlanOptions) {
     }
     const cleanTarget = String(targetInfo?.chatId || '').replace(/\.jsonl$/i, '');
     const ctx = getSTContext();
-    if (isActiveChatTarget(targetInfo, cleanTarget) && Array.isArray(ctx?.chat) && typeof ctx.saveChat === 'function') {
+    if (isTargetActiveChat({ ...targetInfo, chatId: cleanTarget }) && Array.isArray(ctx?.chat) && typeof ctx.saveChat === 'function') {
         const totalFloors = ctx.chat.length;
         const plan = planChatMessagesTrim(ctx.chat, trimPlanOptions);
         if (plan.changedFloors) {
-            await commitTrimToActiveChat(plan);
+            const committed = await commitTrimToActiveChat(plan);
+            return { changedFloors: committed, savedBytes: committed ? plan.savedBytes : 0, totalFloors };
         }
-        return { changedFloors: plan.changedFloors, savedBytes: plan.savedBytes, totalFloors };
+        return { changedFloors: 0, savedBytes: 0, totalFloors };
     }
 
     const { header, messages, cleanFile } = await fetchSavedChatData(targetInfo);
@@ -1302,10 +1288,11 @@ export async function trimSavedChatFile(targetInfo, trimPlanOptions) {
             force: true,
         });
     }
+    bumpArchiveCacheEpoch();
 
     // 写盘期间用户可能切换到了该存档：若是当前活跃会话则重载，防止内存旧数据回写覆盖
     // 写盘已成功，重载失败只提示，不应让上层误报整个裁剪失败
-    if (isActiveChatTarget(targetInfo, cleanFile)) {
+    if (isTargetActiveChat({ ...targetInfo, chatId: cleanFile })) {
         const activeCtx = getSTContext();
         if (typeof activeCtx?.reloadCurrentChat === 'function') {
             try {
@@ -1447,11 +1434,13 @@ export function renderDualBoxRangeRulesList(rulesListEl, {
         rulesListEl.replaceChildren();
         rowHolders = [];
         if (!rules.length) {
-            const hint = document.createElement('div');
-            hint.className = 'sts-hint';
-            hint.style.marginTop = '4px';
-            hint.textContent = emptyHintText;
-            rulesListEl.appendChild(hint);
+            if (emptyHintText) {
+                const hint = document.createElement('div');
+                hint.className = 'sts-hint';
+                hint.style.marginTop = '4px';
+                hint.textContent = emptyHintText;
+                rulesListEl.appendChild(hint);
+            }
             return;
         }
 
@@ -1595,16 +1584,22 @@ export function renderDualBoxRangeRulesList(rulesListEl, {
 /**
  * 渲染通用标签规则与扫描配置子面板（供当前会话面板和总控台共用）
  */
-export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, messagesForScan = null, onChange }) {
+export function renderTrimRuleConfigurator(container, {
+    trimOptions,
+    tagRules,
+    messagesForScan = null,
+    compactMode = true,
+    foldTagRules = false,
+    onChange,
+}) {
     container.replaceChildren();
 
-    // 已扫描出的标签胶囊状态刷新函数（规则或内置开关变化时统一重绘）
     const chipSyncers = [];
-    // 文本输入框逐字触发预览重算开销较大，做轻量防抖
     let textChangeTimer = null;
     const debouncedTextChange = () => {
         clearTimeout(textChangeTimer);
         textChangeTimer = setTimeout(() => {
+            textChangeTimer = null;
             if (!container.isConnected) return;
             for (const sync of chipSyncers) sync();
             onChange?.();
@@ -1613,10 +1608,12 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
 
     const sec = document.createElement('div');
     sec.className = 'sts-card';
-    sec.innerHTML = `<div class="sts-section-title">裁剪项勾选</div>`;
+    if (!compactMode) {
+        sec.innerHTML = `<div class="sts-section-title">裁剪内容</div>`;
+    }
 
     const grid = document.createElement('div');
-    grid.className = 'sts-check-grid';
+    grid.className = 'sts-check-grid sts-check-grid-compact';
 
     const addToggle = (label, key, hint = '') => {
         const lbl = document.createElement('label');
@@ -1636,30 +1633,30 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
         grid.appendChild(lbl);
     };
 
-    addToggle('修剪 AI 回复', 'trimAiText');
-    addToggle('修剪 User 消息', 'trimUserText');
+    addToggle('AI 回复', 'trimAiText');
+    addToggle('User 消息', 'trimUserText');
     addToggle('内置标签规则', 'useBuiltInTags', '<think>、<summy>、状态栏、小剧场等常见冗余标签');
-    addToggle('删除 <!-- 注释 -->', 'stripComments');
-    addToggle('清理原生思维链', 'stripReasoningExtra', 'extra.reasoning 等独立思维链字段');
+    addToggle('HTML 注释', 'stripComments');
+    addToggle('原生思维链', 'stripReasoningExtra', 'extra.reasoning 等独立思维链字段');
 
     sec.appendChild(grid);
 
     const formGrid = document.createElement('div');
     formGrid.className = 'sts-form-grid';
-    formGrid.style.marginTop = '10px';
+    formGrid.style.marginTop = '8px';
 
     // Swipes 处理模式
     const swipeRow = document.createElement('label');
     swipeRow.className = 'sts-field';
     const swipeLabel = document.createElement('span');
     swipeLabel.className = 'sts-field-label';
-    swipeLabel.textContent = '未选中的 Swipes';
+    swipeLabel.textContent = '未选中 Swipes';
     const swipeSelect = document.createElement('select');
     swipeSelect.className = 'sts-select';
     for (const [val, txt] of [
-        ['keep', '保留不动'],
-        ['sync', '同步修剪正文'],
-        ['delete', '直接删除（瘦身最多）'],
+        ['keep', '保留'],
+        ['sync', '同步修剪'],
+        ['delete', '直接删除'],
     ]) {
         const opt = document.createElement('option');
         opt.value = val;
@@ -1674,18 +1671,18 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
     swipeRow.append(swipeLabel, swipeSelect);
     formGrid.appendChild(swipeRow);
 
-    // 内嵌 Base64 大图处理模式（外置落盘 vs 直接剥离）
+    // 内嵌 Base64 大图处理模式
     const mediaRow = document.createElement('label');
     mediaRow.className = 'sts-field';
     mediaRow.title = '转存：图片照常显示，存档体积大幅缩小';
     const mediaLabel = document.createElement('span');
     mediaLabel.className = 'sts-field-label';
-    mediaLabel.textContent = '内嵌 Base64 媒体';
+    mediaLabel.textContent = 'Base64 媒体';
     const mediaSelect = document.createElement('select');
     mediaSelect.className = 'sts-select';
     for (const [val, txt] of [
-        ['keep', '保留不动'],
-        ['externalize', '转存为本地图片（无损）'],
+        ['keep', '保留'],
+        ['externalize', '转存本地图片'],
         ['strip', '直接移除'],
     ]) {
         const opt = document.createElement('option');
@@ -1702,62 +1699,73 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
     formGrid.appendChild(mediaRow);
     sec.appendChild(formGrid);
 
-    // 零硬编码动态反查：仅当当前会话实际检出非原生大体积隐藏附加字段时才显示，平时 0 占位
+    // 零硬编码动态反查：延后到首帧绘制完成后扫描，避免大档打开瞬间同步遍历阻塞首屏；仅检出非原生附加大数据时才挂载
+    const dynHolder = document.createElement('div');
+    sec.appendChild(dynHolder);
     if (Array.isArray(messagesForScan) && messagesForScan.length > 0) {
-        const bloatItems = discoverNonNativeExtraBloat(messagesForScan);
-        if (bloatItems.length > 0) {
-            const dynFold = document.createElement('details');
-            dynFold.style.marginTop = '8px';
-            const dynSum = document.createElement('summary');
-            dynSum.className = 'sts-hint';
-            dynSum.title = '第三方插件写入的隐藏数据，按需勾选清理';
-            dynSum.textContent = `非原生附加数据（${bloatItems.length} 项）`;
-            dynFold.appendChild(dynSum);
+        requestAnimationFrame(() => {
+            setTimeout(() => {
+                if (!dynHolder.isConnected) return;
+                const bloatItems = discoverNonNativeExtraBloat(messagesForScan);
+                if (!bloatItems.length) return;
+                const dynFold = document.createElement('details');
+                dynFold.style.marginTop = '8px';
+                const dynSum = document.createElement('summary');
+                dynSum.className = 'sts-hint';
+                dynSum.title = '第三方插件写入的隐藏数据，按需勾选清理';
+                dynSum.textContent = `非原生附加数据 (${bloatItems.length})`;
+                dynFold.appendChild(dynSum);
 
-            const dynGrid = document.createElement('div');
-            dynGrid.className = 'sts-check-grid';
-            dynGrid.style.marginTop = '6px';
-            const pickedDyn = new Set(Array.isArray(trimOptions.dynamicExtraTargets) ? trimOptions.dynamicExtraTargets : []);
-            for (const item of bloatItems) {
-                const lbl = document.createElement('label');
-                lbl.className = 'sts-check-item';
-                lbl.style.fontSize = '12.5px';
-                const cb = document.createElement('input');
-                cb.type = 'checkbox';
-                cb.checked = pickedDyn.has(item.id);
-                cb.onchange = () => {
-                    if (cb.checked) pickedDyn.add(item.id);
-                    else pickedDyn.delete(item.id);
-                    trimOptions.dynamicExtraTargets = [...pickedDyn];
-                    onChange?.();
-                };
-                const sp = document.createElement('span');
-                sp.textContent = `${item.label} (${item.floors}楼 · ${formatBytes(item.totalBytes)})`;
-                lbl.append(cb, sp);
-                dynGrid.appendChild(lbl);
-            }
-            dynFold.appendChild(dynGrid);
-            sec.appendChild(dynFold);
-        }
+                const dynGrid = document.createElement('div');
+                dynGrid.className = 'sts-check-grid';
+                dynGrid.style.marginTop = '6px';
+                const pickedDyn = new Set(Array.isArray(trimOptions.dynamicExtraTargets) ? trimOptions.dynamicExtraTargets : []);
+                for (const item of bloatItems) {
+                    const lbl = document.createElement('label');
+                    lbl.className = 'sts-check-item';
+                    lbl.style.fontSize = '12.5px';
+                    const cb = document.createElement('input');
+                    cb.type = 'checkbox';
+                    cb.checked = pickedDyn.has(item.id);
+                    cb.onchange = () => {
+                        if (cb.checked) pickedDyn.add(item.id);
+                        else pickedDyn.delete(item.id);
+                        trimOptions.dynamicExtraTargets = [...pickedDyn];
+                        onChange?.();
+                    };
+                    const sp = document.createElement('span');
+                    sp.textContent = `${item.label} (${item.floors}楼 · ${formatBytes(item.totalBytes)})`;
+                    lbl.append(cb, sp);
+                    dynGrid.appendChild(lbl);
+                }
+                dynFold.appendChild(dynGrid);
+                dynHolder.replaceChildren(dynFold);
+            }, 0);
+        });
     }
 
-    container.appendChild(sec);
+    // 高级标签扫描与自定义规则折叠区（已有规则时在单会话下默认展开，平时收起以保一屏紧凑）
+    const tagFold = document.createElement('details');
+    tagFold.style.marginTop = '8px';
+    if (!foldTagRules && Array.isArray(tagRules) && tagRules.length > 0) {
+        tagFold.open = true;
+    }
+    const tagSummary = document.createElement('summary');
+    const syncTagSummaryText = () => {
+        const activeRuleCnt = (Array.isArray(tagRules) ? tagRules : []).filter(r => r && r.enabled !== false && (r.start || r.end)).length;
+        tagSummary.textContent = activeRuleCnt > 0 ? `高级标签规则 (${activeRuleCnt})` : '高级标签规则';
+    };
+    syncTagSummaryText();
+    tagFold.appendChild(tagSummary);
 
-    // 标签扫描与自定义规则卡
-    const tagCard = document.createElement('div');
-    tagCard.className = 'sts-card';
+    const tagInner = document.createElement('div');
+    tagInner.style.marginTop = '8px';
+
     const tagHeader = document.createElement('div');
     tagHeader.className = 'sts-row';
-    tagHeader.style.justifyContent = 'space-between';
+    tagHeader.style.cssText = 'justify-content:space-between;margin:0 0 6px;';
 
-    const titleWrap = document.createElement('span');
-    titleWrap.className = 'sts-section-title';
-    titleWrap.style.margin = '0';
-    titleWrap.textContent = '标签与区间规则';
     const { btn: helpBtn, panel: helpPanel } = createHelpTipToggle(RANGE_TRIM_HELP_HTML);
-    titleWrap.appendChild(helpBtn);
-    tagHeader.appendChild(titleWrap);
-
     const btnGroup = document.createElement('div');
     btnGroup.className = 'sts-row';
     btnGroup.style.margin = '0';
@@ -1769,23 +1777,33 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
         scanBtn.type = 'button';
         scanBtn.className = 'sts-btn sts-btn-sm';
         scanBtn.textContent = '扫描标签';
-        scanBtn.title = '扫描当前聊天前 300 楼中出现的标签';
+        scanBtn.title = '抽样扫描当前聊天前段与近期楼层中出现的成对标签';
         btnGroup.appendChild(scanBtn);
 
         const chipsWrap = document.createElement('div');
         chipsWrap.className = 'sts-chips';
 
         scanBtn.onclick = () => {
+            const len = messagesForScan.length;
+            const headEnd = Math.min(len - 1, 149);
             const found = discoverXmlTagsInMessages(messagesForScan, {
                 startFloor: 0,
-                endFloor: Math.min(messagesForScan.length - 1, 299),
+                endFloor: headEnd,
             });
+            const tailStart = Math.max(headEnd + 1, len - 200);
+            if (tailStart <= len - 1) {
+                const tailFound = discoverXmlTagsInMessages(messagesForScan, {
+                    startFloor: tailStart,
+                    endFloor: len - 1,
+                });
+                for (const [k, v] of tailFound) found.set(k, v);
+            }
             chipsWrap.replaceChildren();
             chipSyncers.length = 0;
             if (!found.size) {
                 const empty = document.createElement('span');
                 empty.className = 'sts-hint';
-                empty.textContent = '前 300 楼内未发现成对标签。';
+                empty.textContent = '抽样楼层内未发现成对标签';
                 chipsWrap.appendChild(empty);
                 return;
             }
@@ -1828,6 +1846,7 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
                         tagRules.push({ enabled: true, start: info.start, end: info.end, mode: nextMode });
                     }
                     rangeListCtrl?.rerender();
+                    syncTagSummaryText();
                     for (const sync of chipSyncers) sync();
                     onChange?.();
                 };
@@ -1837,27 +1856,31 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
                 chipsWrap.appendChild(chip);
             }
         };
-        tagCard.append(tagHeader, helpPanel, chipsWrap);
+        tagInner.append(tagHeader, helpPanel, chipsWrap);
     } else {
-        tagCard.append(tagHeader, helpPanel);
+        tagInner.append(tagHeader, helpPanel);
     }
 
     const addRuleBtn = document.createElement('button');
     addRuleBtn.type = 'button';
     addRuleBtn.className = 'sts-btn sts-btn-sm';
-    addRuleBtn.textContent = '＋ 添加匹配区间';
-    btnGroup.appendChild(addRuleBtn);
+    addRuleBtn.textContent = '＋ 添加区间';
+    btnGroup.append(addRuleBtn, helpBtn);
     tagHeader.appendChild(btnGroup);
 
     const rulesListEl = document.createElement('div');
-    tagCard.appendChild(rulesListEl);
+    tagInner.appendChild(rulesListEl);
 
     rangeListCtrl = renderDualBoxRangeRulesList(rulesListEl, {
         rules: tagRules,
         allowModeSelect: true,
-        emptyHintText: '暂无自定义区间，点 ? 查看用法。',
-        onTextDebounced: debouncedTextChange,
+        emptyHintText: '',
+        onTextDebounced: () => {
+            syncTagSummaryText();
+            debouncedTextChange();
+        },
         onImmediateChange: () => {
+            syncTagSummaryText();
             for (const sync of chipSyncers) sync();
             onChange?.();
         },
@@ -1866,11 +1889,26 @@ export function renderTrimRuleConfigurator(container, { trimOptions, tagRules, m
     addRuleBtn.onclick = () => {
         tagRules.push({ enabled: true, start: '', end: '', mode: 'remove', anchor: 'auto' });
         rangeListCtrl.rerender();
+        syncTagSummaryText();
     };
 
-    container.appendChild(tagCard);
+    tagFold.appendChild(tagInner);
+    sec.appendChild(tagFold);
+    container.appendChild(sec);
+
     return {
-        setEmptyBlockedRules: (map) => rangeListCtrl?.setEmptyBlockedRules(map),
+        setEmptyBlockedRules: (map) => {
+            if (map instanceof Map && map.size > 0) tagFold.open = true;
+            rangeListCtrl?.setEmptyBlockedRules(map);
+        },
+        flush: () => {
+            if (!textChangeTimer) return;
+            clearTimeout(textChangeTimer);
+            textChangeTimer = null;
+            syncTagSummaryText();
+            for (const sync of chipSyncers) sync();
+            onChange?.();
+        },
     };
 }
 
@@ -2010,14 +2048,14 @@ const jumpHighlightTimers = new WeakMap();
 /**
  * 原地渲染「当前会话瘦身 & 单卡自动滑动裁剪」视图（支持总控台单窗口平滑切换）
  */
-export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateChanged } = {}) {
+export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClose = onClose, onStateChanged, setModalTitle = null } = {}) {
     const active = getActiveChatTarget();
     const ctx = getSTContext();
     body.replaceChildren();
     footer.replaceChildren();
 
     if (!active || !Array.isArray(ctx?.chat)) {
-        body.innerHTML = `<div class="sts-view-stage"><div class="sts-empty">请先进入一个聊天会话，或切换到「全馆存档」清理历史记录。</div></div>`;
+        body.innerHTML = `<div class="sts-view-stage"><div class="sts-empty">未进入聊天会话</div></div>`;
         return;
     }
 
@@ -2031,8 +2069,34 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
     let customRangeText = `0-${Math.max(0, ctx.chat.length - 2)}`;
     let currentPlan = null;
 
+    const refreshHeaderMeta = () => {
+        const floorLen = Array.isArray(ctx?.chat) ? ctx.chat.length : 0;
+        if (typeof setModalTitle === 'function') {
+            setModalTitle(`<i class="fa-solid fa-scissors"></i><span>${escapeHtml(active.charName)}</span><span class="sts-badge">${floorLen} 楼</span>`);
+        } else if (headFloorBadge) {
+            headFloorBadge.textContent = `${floorLen} 楼`;
+        }
+    };
+
     const stage = document.createElement('div');
     stage.className = 'sts-view-stage sts-chat-slimmer';
+    let headFloorBadge = null;
+
+    // 嵌入总控台时，顶栏显示模块名，此处以单行紧凑条显示角色名与总楼层
+    if (typeof setModalTitle !== 'function') {
+        const headRow = document.createElement('div');
+        headRow.className = 'sts-chat-head-row';
+        headRow.innerHTML = `
+            <span class="sts-chat-head-name">
+                <span class="sts-dot sts-dot-on"></span>
+                <span>${escapeHtml(active.charName)}</span>
+                <span class="sts-badge">${ctx.chat.length} 楼</span>
+            </span>
+        `;
+        headFloorBadge = headRow.querySelector('.sts-badge');
+        stage.appendChild(headRow);
+    }
+    refreshHeaderMeta();
 
     const tabs = document.createElement('div');
     tabs.className = 'sts-tabs sts-chat-tabs';
@@ -2043,37 +2107,29 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
     const tabAuto = document.createElement('button');
     tabAuto.type = 'button';
     tabAuto.className = 'sts-tab';
-    tabAuto.textContent = '自动裁剪';
-    const contextCard = document.createElement('div');
-    contextCard.className = 'sts-chat-context';
-    const contextName = document.createElement('span');
-    contextName.className = 'sts-chat-context-name';
-    contextName.textContent = active.charName;
-    const contextDetails = document.createElement('div');
-    contextDetails.className = 'sts-chat-context-details';
-    const contextFloors = document.createElement('span');
-    contextFloors.className = 'sts-badge';
-    contextFloors.textContent = `${ctx.chat.length} 楼`;
-    const contextAuto = document.createElement('span');
-    contextAuto.className = 'sts-chat-auto-status';
-    contextDetails.append(contextFloors, contextAuto);
-    contextCard.append(contextName, contextDetails);
+
     const refreshAutoTabLabel = () => {
         const cur = getEffectiveChatSlimConfig(active.profileKey);
-        contextAuto.textContent = `自动裁剪 · ${cur.autoEnabled ? '已开启' : '未开启'}`;
+        tabAuto.innerHTML = `<span>自动裁剪</span><span class="sts-badge ${cur.autoEnabled ? 'sts-badge-good' : ''}">${cur.autoEnabled ? '开启' : '未开启'}</span>`;
     };
     refreshAutoTabLabel();
     tabs.append(tabManual, tabAuto);
 
     const contentWrap = document.createElement('div');
-    stage.append(tabs, contextCard, contentWrap);
+    stage.append(tabs, contentWrap);
     body.appendChild(stage);
 
-    const footerStatus = document.createElement('span');
-    footerStatus.className = 'sts-footer-status';
+    const footerMeta = document.createElement('div');
+    footerMeta.className = 'sts-footer-meta';
+    const footerMain = document.createElement('span');
+    footerMain.className = 'sts-footer-meta-main';
+    const footerSub = document.createElement('span');
+    footerSub.className = 'sts-footer-meta-sub';
+    footerMeta.append(footerMain, footerSub);
+
     const footerActions = document.createElement('div');
     footerActions.className = 'sts-footer-actions';
-    footer.append(footerStatus, footerActions);
+    footer.append(footerMeta, footerActions);
 
     function persistWorkingRules() {
         const cleanOpts = structuredClone(workingTrimOptions);
@@ -2090,7 +2146,6 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         }
     }
 
-    // 切换「本卡独立规则 / 全局规则」后，从新的有效配置原地重载工作副本（保持对象引用，供各闭包继续使用）
     function reloadWorkingRulesFromEffective() {
         const fresh = getEffectiveChatSlimConfig(active.profileKey);
         for (const k of Object.keys(workingTrimOptions)) delete workingTrimOptions[k];
@@ -2102,58 +2157,64 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         contentWrap.replaceChildren();
         footerActions.replaceChildren();
 
-        const warn = document.createElement('div');
-        warn.className = 'sts-alert sts-alert-warn';
-        warn.innerHTML = '<strong>直接修改聊天记录</strong>：移除选中的冗余内容，不生成备份，无法恢复。';
-        contentWrap.appendChild(warn);
-
-        // 范围设置卡片
+        // 范围与保护楼层步进器
         const rangeCard = document.createElement('div');
         rangeCard.className = 'sts-card sts-chat-range-card';
-        rangeCard.innerHTML = `<div class="sts-section-title">裁剪范围 <span class="sts-hint" style="font-weight:400;">0 ~ ${Math.max(0, ctx.chat.length - 1)} 楼</span></div>`;
 
         const rRow = document.createElement('div');
         rRow.className = 'sts-row sts-chat-range-controls';
 
+        const maxFloor = Math.max(0, ctx.chat.length - 1);
         const scopeSel = document.createElement('select');
         scopeSel.className = 'sts-select';
-        scopeSel.innerHTML = `<option value="all">全部楼层</option><option value="custom">指定区间</option>`;
+        scopeSel.innerHTML = `<option value="all">全部楼层 (0~${maxFloor})</option><option value="custom">指定楼层区间</option>`;
         scopeSel.value = scopeMode;
+
+        const protWrap = document.createElement('div');
+        protWrap.className = 'sts-chat-protection';
+        protWrap.title = '0 为不保护末尾楼层';
+        protWrap.style.display = scopeMode === 'custom' ? 'none' : '';
+        const protLead = document.createElement('span');
+        protLead.textContent = '保护最近';
+        const protStepper = createNumberStepper({
+            value: protectFloors,
+            min: 0,
+            step: 1,
+            onChange: (val, immediate) => {
+                protectFloors = val;
+                settings.protectRecentFloorsManual = protectFloors;
+                saveSettings();
+                if (immediate) recomputePreview();
+                else schedulePreview();
+            },
+        });
+        const protTail = document.createElement('span');
+        protTail.textContent = '楼';
+        protWrap.append(protLead, protStepper.el, protTail);
 
         const rangeIn = document.createElement('input');
         rangeIn.type = 'text';
         rangeIn.className = 'sts-input sts-chat-range-input';
-        rangeIn.placeholder = '例如 0-50, 80-100';
+        rangeIn.placeholder = '0-50, 80-100';
         rangeIn.value = customRangeText;
         rangeIn.style.display = scopeMode === 'custom' ? '' : 'none';
 
-        const protLbl = document.createElement('label');
-        protLbl.className = 'sts-chat-protection';
-        protLbl.title = '填 0 则全部裁剪';
-        protLbl.innerHTML = `<span>保护最近</span>`;
-        const protIn = document.createElement('input');
-        protIn.type = 'number';
-        protIn.min = '0';
-        protIn.className = 'sts-input';
-        protIn.value = String(protectFloors);
-        const protTail = document.createElement('span');
-        protTail.textContent = '楼';
-        protLbl.append(protIn, protTail);
-
-        rRow.append(scopeSel, rangeIn, protLbl);
+        rRow.append(scopeSel, protWrap, rangeIn);
         rangeCard.appendChild(rRow);
 
-        // 重灾巨无霸楼层占位容器：延后到弹窗首帧绘制完成后再扫描挂载，避免百/千楼长对话点击瞬间卡顿
         const heavyHolder = document.createElement('div');
         rangeCard.appendChild(heavyHolder);
 
         const mountHeavyFloors = () => {
             if (!heavyHolder.isConnected) return;
             const heavyFloors = findHeaviestChatFloors(ctx.chat, 8);
-            if (!heavyFloors.length) return;
+            if (!heavyFloors.length) {
+                heavyHolder.replaceChildren();
+                return;
+            }
             const heavyFold = document.createElement('details');
-            heavyFold.style.marginTop = '8px';
-            heavyFold.innerHTML = `<summary class="sts-hint">体积最大的楼层 Top ${heavyFloors.length}</summary>`;
+            heavyFold.style.marginTop = '6px';
+            heavyFold.innerHTML = `<summary class="sts-hint">大体积楼层 Top ${heavyFloors.length}</summary>`;
             const hList = document.createElement('div');
             hList.className = 'sts-list';
             hList.style.marginTop = '6px';
@@ -2165,25 +2226,24 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
                 main.className = 'sts-list-main';
                 main.innerHTML = `
                     <div class="sts-list-title">
-                        <span>#${hf.floor} 楼 · ${escapeHtml(hf.sender)}</span>
+                        <span>#${hf.floor} · ${escapeHtml(hf.sender)}</span>
                         <span class="sts-badge sts-badge-warn">${formatBytes(hf.totalBytes)}</span>
-                        ${hf.swipeCount > 1 ? `<span class="sts-badge">${hf.swipeCount} 个重roll</span>` : ''}
-                        ${hf.hasReasoning ? `<span class="sts-badge">含原生思考</span>` : ''}
+                        ${hf.swipeCount > 1 ? `<span class="sts-badge">${hf.swipeCount} 重roll</span>` : ''}
+                        ${hf.hasReasoning ? `<span class="sts-badge">思维链</span>` : ''}
                     </div>
                     <div class="sts-list-sub">${escapeHtml(hf.snippet || '(无可见正文)')}</div>
                 `;
                 const pickOneBtn = document.createElement('button');
                 pickOneBtn.type = 'button';
                 pickOneBtn.className = 'sts-btn sts-btn-sm';
-                pickOneBtn.textContent = '仅选此楼';
+                pickOneBtn.textContent = '单选';
                 pickOneBtn.onclick = () => {
                     scopeMode = 'custom';
                     customRangeText = String(hf.floor);
-                    protectFloors = 0;
                     scopeSel.value = 'custom';
+                    protWrap.style.display = 'none';
                     rangeIn.value = customRangeText;
                     rangeIn.style.display = '';
-                    protIn.value = '0';
                     recomputePreview(false);
                 };
                 const jumpBtn = document.createElement('button');
@@ -2192,7 +2252,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
                 jumpBtn.textContent = '跳转';
                 jumpBtn.onclick = () => {
                     if (jumpToChatFloorAndHighlight(hf.floor)) {
-                        onClose?.();
+                        onJumpClose?.();
                     }
                 };
                 item.append(main, pickOneBtn, jumpBtn);
@@ -2208,24 +2268,17 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         contentWrap.appendChild(ruleHolder);
 
         const previewBox = document.createElement('div');
-        previewBox.className = 'sts-card';
-        previewBox.innerHTML = `<div class="sts-hint" style="font-size:13px;">正在分析当前会话可释放空间…</div>`;
         contentWrap.appendChild(previewBox);
-
-        // 执行按钮需在预览计算前创建，避免 recomputePreview 引用尚未初始化的常量
-        const closeBtn = document.createElement('button');
-        closeBtn.type = 'button';
-        closeBtn.className = 'sts-btn';
-        closeBtn.textContent = '关闭';
-        closeBtn.onclick = () => onClose?.();
 
         const execBtn = document.createElement('button');
         execBtn.type = 'button';
-        execBtn.className = 'sts-btn sts-btn-danger';
-        const EXEC_LABEL = '立即裁剪（无备份）';
+        execBtn.className = 'sts-btn sts-btn-primary';
+        const EXEC_LABEL = '立即裁剪';
         execBtn.textContent = EXEC_LABEL;
         execBtn.disabled = true;
-        footerStatus.textContent = '正在分析会话…';
+
+        footerMain.textContent = '分析中…';
+        footerSub.textContent = '直接覆盖原记录 · 无备份';
 
         let previewTimer = null;
         let ruleConfigCtrl = null;
@@ -2238,7 +2291,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
                 currentPlan = planChatMessagesTrim(ctx.chat, {
                     scope: scopeMode,
                     rangeText: customRangeText,
-                    protectRecentFloors: protectFloors,
+                    protectRecentFloors: scopeMode === 'custom' ? 0 : protectFloors,
                     trimOptions: workingTrimOptions,
                     tagRules: workingTagRules,
                 });
@@ -2248,33 +2301,29 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
                 const emptyFloors = currentPlan.emptyBlockedFloors || [];
                 const emptyAlertHtml = emptyFloors.length ? `
                     <div class="sts-alert sts-alert-danger" style="margin-bottom:8px;">
-                        <strong>已拦截 ${emptyFloors.length} 楼</strong>：第 ${emptyFloors.slice(0, 8).map(e => '#' + e.floor).join('、')}${emptyFloors.length > 8 ? ' 等' : ''} 楼裁剪后正文为空，已保留原文。请检查标红规则。
+                        <strong>已拦截 ${emptyFloors.length} 楼</strong>：${emptyFloors.slice(0, 8).map(e => '#' + e.floor).join('、')}${emptyFloors.length > 8 ? ' 等' : ''} 裁剪后正文为空，已保留原文。
                     </div>` : '';
 
-                // 安全跳过明细（最多列出 30 条，致空拦截项显著标红）
                 const skippedHtml = skipped.length ? `
-                    <details style="margin-top:8px;" ${emptyFloors.length ? 'open' : ''}>
-                        <summary class="sts-hint" style="${emptyFloors.length ? 'color:var(--sts-danger);font-weight:600;' : ''}">跳过与拦截明细（${skipped.length} 条）</summary>
+                    <details style="margin-top:4px;" ${emptyFloors.length ? 'open' : ''}>
+                        <summary class="sts-hint" style="${emptyFloors.length ? 'color:var(--sts-danger);font-weight:600;' : ''}">跳过与拦截明细 (${skipped.length})</summary>
                         <div class="sts-list" style="margin-top:6px;max-height:150px;">
-                            ${skipped.slice(0, 30).map(s => `<div class="sts-kv" style="${s.emptyBlocked ? 'color:var(--sts-danger);font-weight:600;' : ''}"><span>#${s.floor} 楼</span><span style="${s.emptyBlocked ? 'color:var(--sts-danger);' : ''}">${escapeHtml(s.reason)}</span></div>`).join('')}
-                            ${skipped.length > 30 ? `<div class="sts-hint">… 其余 ${skipped.length - 30} 条省略</div>` : ''}
+                            ${skipped.slice(0, 30).map(s => `<div class="sts-kv" style="padding:4px 10px;${s.emptyBlocked ? 'color:var(--sts-danger);font-weight:600;' : ''}"><span>#${s.floor} 楼</span><span style="${s.emptyBlocked ? 'color:var(--sts-danger);' : ''}">${escapeHtml(s.reason)}</span></div>`).join('')}
+                            ${skipped.length > 30 ? `<div class="sts-hint" style="padding:4px 10px;">… 其余 ${skipped.length - 30} 条省略</div>` : ''}
                         </div>
                     </details>` : '';
+
                 if (!currentPlan.changedFloors) {
-                    previewBox.innerHTML = `${emptyAlertHtml}<div class="sts-hint" style="font-size:13px;">当前范围内没有可执行裁剪的楼层。${skipped.length ? `（已拦截/跳过 ${skipped.length} 楼）` : ''}</div>${skippedHtml}`;
-                    footerStatus.textContent = emptyFloors.length ? `${emptyFloors.length} 楼裁剪后为空，已拦截` : '无可裁剪楼层';
+                    previewBox.innerHTML = (emptyAlertHtml || skippedHtml) ? `${emptyAlertHtml}${skippedHtml}` : '';
+                    footerMain.textContent = emptyFloors.length ? `拦截 ${emptyFloors.length} 楼（正文将空）` : '无可裁剪楼层';
                     execBtn.disabled = true;
                 } else {
                     const sample = currentPlan.edits.find(e => e.beforeMes !== e.afterMes) || currentPlan.edits[0];
                     const clip = s => String(s || '').length > 260 ? String(s || '').slice(0, 260) + '…' : String(s || '');
                     previewBox.innerHTML = `
                         ${emptyAlertHtml}
-                        <div style="font-weight:600;color:var(--sts-good);">
-                            预计清理 ${currentPlan.changedFloors} 个楼层 · 释放体积约 ${formatBytes(currentPlan.savedBytes)}
-                            ${skipped.length ? `<span class="sts-badge ${emptyFloors.length ? 'sts-badge-danger' : 'sts-badge-warn'}" style="margin-left:6px;">${emptyFloors.length ? `含致空拦截 ${emptyFloors.length} 楼` : `安全跳过 ${skipped.length} 楼`}</span>` : ''}
-                        </div>
-                        <details style="margin-top:8px;">
-                            <summary class="sts-hint">查看差异（第 ${sample.floor} 楼）</summary>
+                        <details style="margin-top:4px;">
+                            <summary class="sts-hint">差异预览（#${sample.floor} 楼）</summary>
                             <div class="sts-diff-grid">
                                 <div><small style="color:var(--sts-danger);">裁剪前</small><pre class="sts-pre">${escapeHtml(clip(sample.beforeMes))}</pre></div>
                                 <div><small style="color:var(--sts-good);">裁剪后</small><pre class="sts-pre">${escapeHtml(clip(sample.afterMes))}</pre></div>
@@ -2282,23 +2331,24 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
                         </details>
                         ${skippedHtml}
                     `;
-                    footerStatus.textContent = `命中 ${currentPlan.changedFloors} 楼 · 预计瘦身 ${formatBytes(currentPlan.savedBytes)}`;
+                    footerMain.textContent = `命中 ${currentPlan.changedFloors} 楼 · 预计瘦身 ${formatBytes(currentPlan.savedBytes)}`;
                     execBtn.disabled = false;
                 }
             } catch (err) {
                 currentPlan = null;
                 ruleConfigCtrl?.setEmptyBlockedRules(new Map());
-                previewBox.innerHTML = `<div style="color:var(--sts-danger);font-size:13px;">${escapeHtml(err.message)}</div>`;
-                footerStatus.textContent = err.message;
+                previewBox.innerHTML = `<div class="sts-alert sts-alert-danger">${escapeHtml(err.message)}</div>`;
+                footerMain.textContent = err.message;
                 execBtn.disabled = true;
             }
         };
-        // 文本输入逐字重算整档计划开销较大，做轻量防抖
+
         const schedulePreview = () => {
             clearTimeout(previewTimer);
             previewTimer = setTimeout(recomputePreview, 250);
         };
         activePreviewFlush = () => {
+            ruleConfigCtrl?.flush?.();
             if (previewTimer) {
                 clearTimeout(previewTimer);
                 previewTimer = null;
@@ -2308,6 +2358,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
 
         scopeSel.onchange = () => {
             scopeMode = scopeSel.value;
+            protWrap.style.display = scopeMode === 'custom' ? 'none' : '';
             rangeIn.style.display = scopeMode === 'custom' ? '' : 'none';
             recomputePreview();
         };
@@ -2315,29 +2366,24 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
             customRangeText = rangeIn.value;
             schedulePreview();
         };
-        protIn.oninput = () => {
-            protectFloors = Math.max(0, parseInt(protIn.value, 10) || 0);
-            settings.protectRecentFloorsManual = protectFloors;
-            saveSettings();
-            schedulePreview();
-        };
 
         ruleConfigCtrl = renderTrimRuleConfigurator(ruleHolder, {
             trimOptions: workingTrimOptions,
             tagRules: workingTagRules,
             messagesForScan: ctx.chat,
+            compactMode: true,
             onChange: recomputePreview,
         });
 
         execBtn.onclick = async () => {
-            // 若仍有待执行的防抖预览，先同步刷新，确保按最新输入生成计划
+            ruleConfigCtrl?.flush?.();
             if (previewTimer) recomputePreview();
             if (!currentPlan?.changedFloors) return;
             const plan = currentPlan;
-            execBtn.disabled = true; // 确认框打开期间防止重复点击叠加多个确认框
+            execBtn.disabled = true;
             const ok = await confirmModal({
                 title: '确认执行裁剪',
-                messageHtml: `即将裁剪当前会话的 <strong>${plan.changedFloors}</strong> 个楼层（预计释放 <strong>${formatBytes(plan.savedBytes)}</strong>）。<br><br>本次操作<strong>不会创建备份且无法恢复</strong>，确认执行吗？`,
+                messageHtml: `即将裁剪当前会话的 <strong>${plan.changedFloors}</strong> 个楼层（预计释放 <strong>${formatBytes(plan.savedBytes)}</strong>）。<br><span class="sts-hint">直接覆盖原记录，无备份且不可恢复。</span>`,
                 confirmText: '确认裁剪',
                 danger: true,
             });
@@ -2345,11 +2391,24 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
                 execBtn.disabled = false;
                 return;
             }
-            execBtn.textContent = '正在裁剪保存…';
+            execBtn.textContent = '裁剪中…';
             try {
                 const count = await commitTrimToActiveChat(plan);
+                if (!count) {
+                    execBtn.textContent = EXEC_LABEL;
+                    if (stage.isConnected) recomputePreview(false);
+                    return;
+                }
                 notify('success', `成功瘦身 ${count} 个楼层，释放约 ${formatBytes(plan.savedBytes)}`);
-                onClose?.();
+                onStateChanged?.();
+                if (typeof onClose === 'function') {
+                    onClose();
+                } else if (stage.isConnected) {
+                    execBtn.textContent = EXEC_LABEL;
+                    refreshHeaderMeta();
+                    mountHeavyFloors();
+                    recomputePreview(false);
+                }
             } catch (err) {
                 notify('error', err.message);
                 execBtn.disabled = false;
@@ -2357,8 +2416,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
             }
         };
 
-        footerActions.append(closeBtn, execBtn);
-        // 首帧先立即把弹窗绘制出来，下一宏任务再执行全楼层扫描与预计体积计算，彻底消除打开卡顿
+        footerActions.appendChild(execBtn);
         requestAnimationFrame(() => {
             setTimeout(() => {
                 mountHeavyFloors();
@@ -2374,25 +2432,19 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         const curEff = getEffectiveChatSlimConfig(active.profileKey);
         const card = document.createElement('div');
         card.className = 'sts-card';
-        card.innerHTML = `
-            <div class="sts-section-title">自动滑动裁剪</div>
-            <div class="sts-hint" style="margin-bottom:10px;">
-                超过保留楼层数后，每次新回复自动裁剪更早楼层的冗余内容，最近楼层保持完整。默认关闭。
-            </div>
-        `;
 
         const formGrid = document.createElement('div');
         formGrid.className = 'sts-form-grid';
 
         const modeRow = document.createElement('label');
         modeRow.className = 'sts-field';
-        modeRow.innerHTML = `<span class="sts-field-label">本卡自动裁剪</span>`;
+        modeRow.innerHTML = `<span class="sts-field-label">本卡状态</span>`;
         const modeSel = document.createElement('select');
         modeSel.className = 'sts-select';
         for (const [val, label] of [
-            ['inherit', `跟随全局（当前：${settings.autoTrimGlobalEnabled ? '开启' : '关闭'}）`],
+            ['inherit', `跟随全局 (${settings.autoTrimGlobalEnabled ? '开' : '关'})`],
             ['on', '本卡开启'],
-            ['off', '本卡关闭（豁免）'],
+            ['off', '本卡豁免'],
         ]) {
             const opt = document.createElement('option');
             opt.value = val;
@@ -2402,38 +2454,45 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         }
         modeRow.appendChild(modeSel);
 
-        const floorRow = document.createElement('label');
+        const floorRow = document.createElement('div');
         floorRow.className = 'sts-field';
-        floorRow.title = '超过此楼层数后，自动裁剪更早楼层的冗余内容';
-        floorRow.innerHTML = `<span class="sts-field-label">保留最近楼层数</span>`;
-        const keepIn = document.createElement('input');
-        keepIn.type = 'number';
-        keepIn.min = '5';
-        keepIn.className = 'sts-input';
-        keepIn.value = String(curEff.keepFloors);
-        floorRow.append(keepIn);
+        floorRow.title = '超过此楼层数后，每次回复结束自动裁剪更早楼层的冗余内容';
+        floorRow.innerHTML = `<span class="sts-field-label">保留最近楼层</span>`;
+        const keepStepper = createNumberStepper({
+            value: curEff.keepFloors,
+            min: 5,
+            step: 10,
+            onChange: (val) => {
+                updateCharacterSlimProfile(active.profileKey, { keepFloors: val });
+                if (modeSel.value === 'inherit') {
+                    settings.autoTrimKeepFloors = val;
+                    saveSettings();
+                }
+                refreshAutoStatus();
+                onStateChanged?.();
+            },
+        });
+        floorRow.appendChild(keepStepper.el);
         formGrid.append(modeRow, floorRow);
 
         const customRuleRow = document.createElement('label');
         customRuleRow.className = 'sts-row';
         customRuleRow.style.cssText = 'cursor:pointer;margin-top:10px;';
-        customRuleRow.title = '不与其他角色卡共用全局规则';
         const customRuleCb = document.createElement('input');
         customRuleCb.type = 'checkbox';
         customRuleCb.checked = curEff.customRulesEnabled;
         const customRuleText = document.createElement('span');
-        customRuleText.textContent = '本卡使用独立的裁剪规则';
+        customRuleText.textContent = '本卡使用独立裁剪规则';
         customRuleRow.append(customRuleCb, customRuleText);
 
-        // 全局默认快捷开关
         const globalRow = document.createElement('label');
         globalRow.className = 'sts-row';
-        globalRow.style.cssText = 'margin-top:10px;padding-top:10px;border-top:1px solid var(--sts-border);cursor:pointer;font-size:13px;';
+        globalRow.style.cssText = 'margin-top:10px;padding-top:10px;border-top:1px solid var(--sts-border-soft);cursor:pointer;font-size:13px;';
         const globalCb = document.createElement('input');
         globalCb.type = 'checkbox';
         globalCb.checked = settings.autoTrimGlobalEnabled === true;
         const globalSp = document.createElement('span');
-        globalSp.textContent = '全局默认开启（对所有未豁免的角色卡生效，谨慎）';
+        globalSp.textContent = '全局默认开启（未豁免角色均生效）';
         globalRow.append(globalCb, globalSp);
 
         card.append(formGrid, customRuleRow, globalRow);
@@ -2441,19 +2500,19 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
 
         const refreshAutoStatus = () => {
             const cur = getEffectiveChatSlimConfig(active.profileKey);
-            footerStatus.textContent = cur.autoEnabled
-                ? `自动裁剪已启用 · 保留最近 ${cur.keepFloors} 楼`
-                : '当前会话未启用自动裁剪';
+            footerMain.textContent = cur.autoEnabled
+                ? `自动裁剪已开启 · 保留最近 ${cur.keepFloors} 楼`
+                : '自动裁剪未开启';
+            footerSub.textContent = '新回复超出保留楼层时自动修剪早期楼层';
             refreshAutoTabLabel();
         };
 
-        // 记录最近一次成功保存的模式，取消确认时回退到它（而非首次渲染时的旧值）
         let lastSavedMode = curEff.autoMode;
         modeSel.onchange = async () => {
             if (modeSel.value === 'on') {
                 const ok = await confirmModal({
                     title: '开启本卡自动滑动裁剪？',
-                    messageHtml: `开启后，每次回复结束若总楼层超过保留楼层数，会自动裁剪早期旧楼层中的冗余标签与数据（不可恢复）。确认对 <strong>${escapeHtml(active.charName)}</strong> 开启吗？`,
+                    messageHtml: `开启后，每次回复结束若总楼层超过保留楼层数，会自动裁剪早期旧楼层中的冗余内容（不可恢复）。确认对 <strong>${escapeHtml(active.charName)}</strong> 开启？`,
                     confirmText: '确认开启',
                     danger: true,
                 });
@@ -2464,30 +2523,22 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
             }
             updateCharacterSlimProfile(active.profileKey, {
                 autoMode: modeSel.value,
-                keepFloors: Math.max(5, parseInt(keepIn.value, 10) || 100),
+                keepFloors: keepStepper.getValue(),
             });
             lastSavedMode = modeSel.value;
             refreshAutoStatus();
             onStateChanged?.();
         };
 
-        keepIn.onchange = () => {
-            const val = Math.max(5, parseInt(keepIn.value, 10) || 100);
-            keepIn.value = String(val);
-            updateCharacterSlimProfile(active.profileKey, { keepFloors: val });
-            settings.autoTrimKeepFloors = val;
-            saveSettings();
-            refreshAutoStatus();
-        };
-
         customRuleCb.onchange = () => {
             eff.customRulesEnabled = customRuleCb.checked;
+            const cleanOpts = structuredClone(workingTrimOptions);
+            delete cleanOpts.dynamicExtraTargets;
             updateCharacterSlimProfile(active.profileKey, {
                 customRulesEnabled: customRuleCb.checked,
-                trimOptions: structuredClone(workingTrimOptions),
+                trimOptions: cleanOpts,
                 tagRules: structuredClone(workingTagRules),
             });
-            // 关闭独立规则后必须改用全局规则作为工作副本，否则后续预览会把本卡规则误写进全局配置
             reloadWorkingRulesFromEffective();
             notify('info', customRuleCb.checked ? '已切换为本卡独立裁剪规则' : '已恢复使用全局裁剪规则');
         };
@@ -2512,13 +2563,6 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
         };
 
         refreshAutoStatus();
-
-        const doneBtn = document.createElement('button');
-        doneBtn.type = 'button';
-        doneBtn.className = 'sts-btn';
-        doneBtn.textContent = '关闭';
-        doneBtn.onclick = () => onClose?.();
-        footerActions.appendChild(doneBtn);
     }
 
     let activePreviewFlush = null;
@@ -2542,11 +2586,15 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onStateCha
 
 export function openCurrentChatSlimmerModal({ onStateChanged } = {}) {
     let cleanup = null;
-    const { body, footer, close } = openModal({
+    const { body, footer, close, setTitle } = openModal({
         id: 'sts-modal-chat-slim',
         title: '<i class="fa-solid fa-scissors"></i><span>会话瘦身</span>',
         size: 'wide',
         onClose: () => { try { cleanup?.(); } catch {} },
     });
-    cleanup = renderCurrentChatSlimmerView(body, footer, { onClose: close, onStateChanged });
+    cleanup = renderCurrentChatSlimmerView(body, footer, {
+        onClose: close,
+        onStateChanged,
+        setModalTitle: setTitle,
+    });
 }

@@ -18,12 +18,21 @@ import {
     getSTContext,
     isGenerating,
     notify,
+    safeDecodeURIComponent,
     safeImport,
 } from '../core/context.js';
 import { slashCommandRegistrations } from '../core/interceptors.js';
 import { getSettings } from '../core/settings.js';
 import { normalizeSkeletonName } from '../core/similarity.js';
-import { confirmModal, createCheckboxRow, openModal } from '../core/ui-modal.js';
+import {
+    confirmModal,
+    createCheckboxRow,
+    createFrameYielder,
+    createScanProgressBar,
+    openModal,
+    renderManualScanStandby,
+    runBoundedPool,
+} from '../core/ui-modal.js';
 
 const EXTENSIONS_CORE_MODULE = '../../../../../extensions.js';
 
@@ -54,7 +63,36 @@ export function normPluginKey(s) {
     return String(s || '').trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]/g, '');
 }
 
-export const KNOWN_CONFLICT_RULES = [
+// 多插件/系统共享的默认 IndexedDB 数据库名（系统锁定保护，禁止单方面整库删除）
+export const SYSTEM_PROTECTED_IDB_RE = /^(?:localforage|keyval-store|sillytavern|firebase|workbox)/i;
+
+export function deleteIndexedDbDatabase(dbName) {
+    return new Promise((resolve) => {
+        const idb = globalThis.indexedDB;
+        if (!idb || typeof idb.deleteDatabase !== 'function') {
+            resolve({ ok: false, blocked: false });
+            return;
+        }
+        let settled = false;
+        const finish = (res) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(res);
+        };
+        const timer = setTimeout(() => finish({ ok: false, blocked: true }), 3500);
+        try {
+            const req = idb.deleteDatabase(dbName);
+            req.onsuccess = () => finish({ ok: true, blocked: false });
+            req.onerror = () => finish({ ok: false, blocked: false });
+            req.onblocked = () => finish({ ok: false, blocked: true });
+        } catch {
+            finish({ ok: false, blocked: false });
+        }
+    });
+}
+
+const KNOWN_CONFLICT_RULES = [
     {
         id: 'self_world_cleanup',
         withSelf: true,
@@ -99,15 +137,19 @@ function cleanFolderSlug(extName) {
 }
 
 // 本插件实际安装目录名（用户可能以 ST-Slimmer-main 等其他目录名克隆安装，仅比对 EXTENSION_ID 会把自身误判为冲突插件）
-const SELF_FOLDER_SLUG = (() => {
+const SELF_FOLDER_NAME = (() => {
     try {
-        const path = decodeURIComponent(new URL(import.meta.url).pathname);
+        const path = safeDecodeURIComponent(new URL(import.meta.url).pathname);
         const m = path.match(/\/scripts\/extensions\/third-party\/([^/]+)\//i);
-        return m ? m[1].toLowerCase() : '';
+        return m ? m[1] : '';
     } catch {
         return '';
     }
 })();
+const SELF_FOLDER_SLUG = SELF_FOLDER_NAME.toLowerCase();
+
+// 记录本次会话已通过本插件卸载但页面尚未刷新的扩展名，防止内存 extensionNames 残留导致后续扫描误判仍已安装
+const uninstalledRawNames = new Set();
 
 function isSelfFolder(folderSlug) {
     const lower = String(folderSlug || '').toLowerCase();
@@ -135,7 +177,7 @@ function getTavernHelper() {
 /**
  * 若用户安装了酒馆助手 (TavernHelper)，扫描其中的脚本树，识别重复脚本及功能重叠脚本
  */
-export function scanTavernHelperScripts() {
+function scanTavernHelperScripts() {
     const th = getTavernHelper();
     if (typeof th?.getScriptTrees !== 'function') {
         return { available: false, scripts: [], findings: [] };
@@ -214,7 +256,7 @@ export function scanTavernHelperScripts() {
 /**
  * 原地切换酒馆助手某个脚本的启用/关闭状态
  */
-export async function setTavernHelperScriptEnabled(scope, scriptId, nextEnabled) {
+async function setTavernHelperScriptEnabled(scope, scriptId, nextEnabled) {
     const th = getTavernHelper();
     const mutate = (trees) => (Array.isArray(trees) ? trees : []).map((node) => {
         if (node?.type === 'folder') {
@@ -244,6 +286,8 @@ export async function scanAllInstalledExtensions({
     includeDeepCodeAudit = false,
     includeFootprint = false,
     preferFreshDiscover = false,
+    onProgress = null,
+    shouldAbort = null,
 } = {}) {
     const ctx = getSTContext();
     const disabledList = Array.isArray(ctx?.extensionSettings?.disabledExtensions)
@@ -251,33 +295,42 @@ export async function scanAllInstalledExtensions({
         : [];
     const disabledSet = new Set(disabledList);
 
+    onProgress?.(0, 100, '发现已装扩展…');
     const extMod = await safeImport(EXTENSIONS_CORE_MODULE);
     const getMemoryManifest = extMod?.getExtensionManifest || ctx?.getExtensionManifest;
     const hasMemoryList = Array.isArray(extMod?.extensionNames) && extMod.extensionNames.length > 0;
 
     let discovered = [];
     if (!preferFreshDiscover && hasMemoryList) {
-        discovered = extMod.extensionNames.map(name => ({
-            name,
-            type: extMod.extensionTypes?.[name] || (String(name).startsWith('third-party/') ? 'local' : 'system'),
-        }));
+        discovered = extMod.extensionNames
+            .filter(name => !uninstalledRawNames.has(String(name || '').trim()))
+            .map(name => ({
+                name,
+                type: extMod.extensionTypes?.[name] || (String(name).startsWith('third-party/') ? 'local' : 'system'),
+            }));
     } else {
         try {
             const res = await apiGet('/api/extensions/discover');
             if (Array.isArray(res)) discovered = res;
         } catch (err) {
             if (hasMemoryList) {
-                discovered = extMod.extensionNames.map(name => ({
-                    name,
-                    type: extMod.extensionTypes?.[name] || (String(name).startsWith('third-party/') ? 'local' : 'system'),
-                }));
+                discovered = extMod.extensionNames
+                    .filter(name => !uninstalledRawNames.has(String(name || '').trim()))
+                    .map(name => ({
+                        name,
+                        type: extMod.extensionTypes?.[name] || (String(name).startsWith('third-party/') ? 'local' : 'system'),
+                    }));
             } else {
                 throw new Error(`无法读取扩展列表 (/api/extensions/discover)：${err.message}`);
             }
         }
     }
 
-    const extensions = await Promise.all(discovered.map(async (item) => {
+    const hasHeavyStage = includeDeepCodeAudit || includeFootprint;
+    const manifestProgressCap = hasHeavyStage ? 25 : 100;
+
+    const extensions = await runBoundedPool(discovered, async (item) => {
+        if (shouldAbort?.()) return null;
         const rawName = String((typeof item === 'string' ? item : item?.name) || '').trim();
         if (!rawName) return null;
         const itemType = item?.type || extMod?.extensionTypes?.[rawName] || (rawName.startsWith('third-party/') ? 'local' : 'system');
@@ -328,23 +381,45 @@ export async function scanAllInstalledExtensions({
             dependencies,
             footprint: null,
         };
-    }));
+    }, {
+        concurrency: 6,
+        shouldAbort,
+        onProgress: (done, total) => {
+            const pct = total > 0 ? Math.round((done / total) * manifestProgressCap) : manifestProgressCap;
+            onProgress?.(pct, 100, `读取扩展清单 (${done}/${total})…`);
+        },
+    });
+
+    if (shouldAbort?.()) {
+        return { extensions: [], findings: [] };
+    }
 
     const validExts = extensions.filter(Boolean);
     const baseReport = analyzePluginConflicts(validExts);
 
     let ownershipMap = null;
     if (includeDeepCodeAudit || includeFootprint) {
-        ownershipMap = await scanInstalledPluginStorageOwnership(validExts);
+        ownershipMap = await scanInstalledPluginStorageOwnership(validExts, {
+            concurrency: 4,
+            shouldAbort,
+            onProgress: (done, total) => {
+                const pct = 25 + (total > 0 ? Math.round((done / total) * 65) : 65);
+                onProgress?.(pct, 100, `解析源码与存储归属 (${done}/${total})…`);
+            },
+        });
+        if (shouldAbort?.()) return baseReport;
     }
     if (includeFootprint) {
+        onProgress?.(92, 100, '汇总资源与存储占用…');
         collectPluginFootprintMetrics(validExts, ownershipMap);
     }
     if (includeDeepCodeAudit) {
+        onProgress?.(96, 100, '审计命令冲突与拦截器…');
         const deepFindings = await runDeepRuntimeAndCodeAudit(validExts, ownershipMap);
         baseReport.findings.push(...deepFindings);
     }
 
+    onProgress?.(100, 100, '插件体检完成');
     return baseReport;
 }
 
@@ -355,7 +430,7 @@ function matchRule(rule, ext) {
         rule.matchDisplayNames.some(n => dispLower.includes(n.toLowerCase()));
 }
 
-export function analyzePluginConflicts(extensions) {
+function analyzePluginConflicts(extensions) {
     const findings = [];
 
     for (const ext of extensions) {
@@ -448,13 +523,24 @@ export function analyzePluginConflicts(extensions) {
 // ============================================================================
 
 /**
- * 从扩展 JS 源码中静态提取其注册的斜杠命令与别名（跳过注释）
+ * 安全剥离 JS 源码中的块注释与行注释（完整保留字符串与模板字面量中的 `/*` / `//`，杜绝误吞中间代码）
  */
-export function extractSlashCommandsFromJsSource(jsCode) {
+function stripJsCommentsPreserveStrings(jsCode) {
+    if (typeof jsCode !== 'string' || !jsCode) return '';
+    // 限制单文件静态正则扫描窗口上限 360KB，杜绝数 MB 压缩第三方打包库拖慢主线程
+    const capped = jsCode.length > 360000 ? jsCode.slice(0, 360000) : jsCode;
+    return capped.replace(
+        /"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|`(?:\\[\s\S]|[^`\\])*`|(\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)/g,
+        (m, comment) => (comment ? ' ' : m),
+    );
+}
+
+/**
+ * 从已去注释的扩展 JS 源码中静态提取其注册的斜杠命令与别名
+ */
+function extractSlashCommandsFromJsSource(jsCode, preStripped = false) {
     if (typeof jsCode !== 'string' || !jsCode) return [];
-    const stripped = jsCode
-        .replace(/\/\*[\s\S]*?\*\//g, ' ')
-        .replace(/(^|[^:\\])\/\/[^\r\n]*/g, '$1 ');
+    const stripped = preStripped ? jsCode : stripJsCommentsPreserveStrings(jsCode);
 
     const cmds = new Set();
     const addCmd = (raw) => {
@@ -491,7 +577,7 @@ export function extractSlashCommandsFromJsSource(jsCode) {
 /**
  * 给定 cmdLower -> Set<folderSlugLower> 映射表，检测多个启用中扩展争抢同一斜杠命令的冲突
  */
-export function detectSlashCommandConflicts(extensions, commandOwnersMap) {
+function detectSlashCommandConflicts(extensions, commandOwnersMap) {
     if (!commandOwnersMap || !commandOwnersMap.size) return [];
     const activeBySlug = new Map();
     for (const ext of extensions) {
@@ -533,7 +619,7 @@ export function detectSlashCommandConflicts(extensions, commandOwnersMap) {
 /**
  * 检测页面已挂载 DOM 中的重复 ID 碰撞（排除 template 与酒馆原生 _template 原型容器）
  */
-export function auditDomIdCollisions(doc, extensions = []) {
+function auditDomIdCollisions(doc, extensions = []) {
     if (!doc || typeof doc.querySelectorAll !== 'function') return [];
     const activeThirdParty = extensions.filter(e => e.isThirdParty && !e.isDisabled);
     const byId = new Map();
@@ -597,7 +683,7 @@ const CRITICAL_LAYOUT_PROP_RE = /^(?:display|position|visibility|opacity|pointer
 /**
  * 检测启用中第三方扩展 style.css 的全局越界 `!important` 篡改与多插件同选择器属性互抢
  */
-export function auditExtensionCssConflicts(styleSheets, extensions = []) {
+function auditExtensionCssConflicts(styleSheets, extensions = []) {
     if (!styleSheets) return [];
     const activeBySlug = new Map();
     for (const ext of extensions) {
@@ -613,7 +699,7 @@ export function auditExtensionCssConflicts(styleSheets, extensions = []) {
         const href = String(sheet?.href || '');
         const m = href.match(/\/extensions\/third-party\/([^/?#]+)\//i);
         if (!m?.[1]) continue;
-        const slug = decodeURIComponent(m[1]).toLowerCase();
+        const slug = safeDecodeURIComponent(m[1]).toLowerCase();
         const ext = activeBySlug.get(slug);
         if (!ext) continue;
 
@@ -715,7 +801,7 @@ const IGNORED_LOCALSTORAGE_PROPS = new Set([
  * 从扩展 JS 源码中静态提取其访问的 extension_settings / localStorage / IndexedDB 键名与前缀
  * 支持解析同文件内 `const KEY = '...'` 常量引用，精准识别「目录名 ≠ 配置键名」的插件。
  */
-export function extractStorageKeysFromJsSource(jsCode) {
+function extractStorageKeysFromJsSource(jsCode, preStripped = false) {
     const empty = {
         settingsKeys: [],
         localStorageKeys: [],
@@ -725,9 +811,7 @@ export function extractStorageKeysFromJsSource(jsCode) {
     };
     if (typeof jsCode !== 'string' || !jsCode) return empty;
 
-    const stripped = jsCode
-        .replace(/\/\*[\s\S]*?\*\//g, ' ')
-        .replace(/(^|[^:\\])\/\/[^\r\n]*/g, '$1 ');
+    const stripped = preStripped ? jsCode : stripJsCommentsPreserveStrings(jsCode);
 
     const constMap = new Map();
     let m;
@@ -760,7 +844,7 @@ export function extractStorageKeysFromJsSource(jsCode) {
     };
     const addIdbName = (n) => {
         const clean = String(n || '').trim();
-        if (clean.length >= 2 && clean.length <= 100 && clean !== 'localforage') idbNames.add(clean);
+        if (clean.length >= 2 && clean.length <= 100 && !SYSTEM_PROTECTED_IDB_RE.test(clean)) idbNames.add(clean);
     };
 
     // 1. extension_settings / extensionSettings
@@ -900,14 +984,13 @@ async function analyzeSingleExtensionSourceCached(ext) {
         }
         if (subPaths.size > 0) {
             const entryDir = entryClean.includes('/') ? entryClean.slice(0, entryClean.lastIndexOf('/') + 1) : '';
-            const subCodes = await Promise.all(
-                [...subPaths].map(sp => apiGet(`${baseUrl}/${entryDir}${sp}`, { rawText: true, timeoutMs: 4000 }).catch(() => '')),
-            );
-            for (const sc of subCodes) {
+            await runBoundedPool([...subPaths], async (sp) => {
+                const sc = await apiGet(`${baseUrl}/${entryDir}${sp}`, { rawText: true, timeoutMs: 4000 }).catch(() => '');
                 if (sc) codes.push(sc);
-            }
+            }, { concurrency: 3 });
         }
 
+        const yieldIfNeeded = createFrameYielder(12);
         const cmds = new Set();
         const sKeys = new Set();
         const lsKeys = new Set();
@@ -918,13 +1001,15 @@ async function analyzeSingleExtensionSourceCached(ext) {
 
         for (const src of codes) {
             totalCodeBytes += byteLength(src);
-            for (const c of extractSlashCommandsFromJsSource(src)) cmds.add(c);
-            const storage = extractStorageKeysFromJsSource(src);
+            const strippedSrc = stripJsCommentsPreserveStrings(src);
+            for (const c of extractSlashCommandsFromJsSource(strippedSrc, true)) cmds.add(c);
+            const storage = extractStorageKeysFromJsSource(strippedSrc, true);
             for (const k of storage.settingsKeys) sKeys.add(k);
             for (const k of storage.localStorageKeys) lsKeys.add(k);
             for (const p of storage.localStoragePrefixes) lsPfx.add(p);
             for (const n of storage.indexedDbNames) idbNames.add(n);
             for (const p of storage.indexedDbPrefixes) idbPfx.add(p);
+            await yieldIfNeeded();
         }
 
         summary.slashCommands = [...cmds];
@@ -949,19 +1034,145 @@ async function analyzeSingleExtensionSourceCached(ext) {
  * 扫描全部已安装第三方扩展（包含当前已关闭的扩展！）的存储键归属摘要，
  * 供「插件负载排行」与「深度存储残留瘦身」共享调用，确保已安装但暂时禁用的插件数据绝不被误判为卸载残留。
  */
-export async function scanInstalledPluginStorageOwnership(extensions = null) {
+export async function scanInstalledPluginStorageOwnership(extensions = null, {
+    concurrency = 4,
+    onProgress = null,
+    shouldAbort = null,
+} = {}) {
     let list = extensions;
     if (!Array.isArray(list)) {
-        const rep = await scanAllInstalledExtensions({ thirdPartyOnly: true });
+        const rep = await scanAllInstalledExtensions({ thirdPartyOnly: true, shouldAbort });
         list = rep.extensions;
     }
     const thirdParties = list.filter(e => e.isThirdParty);
     const ownershipMap = new Map();
-    await Promise.all(thirdParties.map(async (ext) => {
+    await runBoundedPool(thirdParties, async (ext) => {
+        if (shouldAbort?.()) return;
         const summary = await analyzeSingleExtensionSourceCached(ext);
         ownershipMap.set(ext.rawName, { ext, ...summary });
-    }));
+    }, { concurrency, shouldAbort, onProgress });
     return ownershipMap;
+}
+
+/**
+ * 构建插件配置 / localStorage / IndexedDB 统一归属匹配器（供插件负载排行与浏览器缓存残留清理共用）
+ */
+export function createPluginStorageOwnershipMatcher(extensions, ownershipMap = new Map()) {
+    const thirdParties = (Array.isArray(extensions) ? extensions : []).filter(e => e?.isThirdParty);
+    const selfExt = thirdParties.find(e => e.isSelf) || { displayName: '酒馆瘦身管家', isSelf: true, isDisabled: false };
+
+    const exactSettingMap = new Map();
+    const normSettingMap = new Map();
+
+    const pluginMatchers = thirdParties.map((ext) => {
+        const own = ownershipMap?.get(ext.rawName) || {};
+        const nkSlug = normPluginKey(ext.folderSlug);
+        const nkStripped = normPluginKey(ext.folderSlug.replace(/^(?:sillytavern|st)-/i, ''));
+        const nkDisp = normPluginKey(ext.displayName);
+
+        for (const sk of own.settingsKeys || []) {
+            if (!CORE_EXTENSION_SETTING_KEYS.has(sk) && !exactSettingMap.has(sk)) {
+                exactSettingMap.set(sk, ext);
+            }
+        }
+
+        const settingCandidates = [
+            nkSlug,
+            nkStripped,
+            nkDisp,
+            ...(KNOWN_PLUGIN_KEY_ALIASES[nkSlug] || []).map(normPluginKey),
+            ...(KNOWN_PLUGIN_KEY_ALIASES[nkStripped] || []).map(normPluginKey),
+            ...(own.settingsKeys || []).map(normPluginKey),
+        ].filter(Boolean);
+        if (ext.isSelf) settingCandidates.push(normPluginKey(EXTENSION_ID));
+        for (const c of settingCandidates) {
+            if (!normSettingMap.has(c)) normSettingMap.set(c, ext);
+        }
+
+        const tokens = new Set([
+            ext.folderSlug.toLowerCase(),
+            ext.folderSlug.toLowerCase().replace(/-/g, '_'),
+            nkSlug,
+            nkStripped,
+            nkDisp,
+            ...(KNOWN_PLUGIN_KEY_ALIASES[nkSlug] || []).map(s => String(s).toLowerCase()),
+            ...(KNOWN_PLUGIN_KEY_ALIASES[nkStripped] || []).map(s => String(s).toLowerCase()),
+            ...(own.settingsKeys || []).map(s => String(s).toLowerCase()),
+        ].filter(t => t && t.length >= 3));
+
+        return {
+            ext,
+            exactLsLower: new Set((own.localStorageKeys || []).map(k => k.toLowerCase())),
+            lsPrefixesLower: (own.localStoragePrefixes || []).map(p => p.toLowerCase()),
+            exactIdbLower: new Set((own.indexedDbNames || []).map(n => n.toLowerCase())),
+            idbPrefixesLower: (own.indexedDbPrefixes || []).map(p => p.toLowerCase()),
+            tokens: [...tokens],
+            normTokens: [...tokens].map(normPluginKey).filter(t => t.length >= 3),
+        };
+    });
+
+    const matchSettingOwner = (key) => {
+        if (!key || CORE_EXTENSION_SETTING_KEYS.has(key)) return null;
+        if (exactSettingMap.has(key)) return exactSettingMap.get(key);
+        const nk = normPluginKey(key);
+        const nkStripped = normPluginKey(String(key).replace(/^(?:sillytavern|st)[-_]/i, ''));
+        return normSettingMap.get(nk) || (nkStripped ? normSettingMap.get(nkStripped) : null) || null;
+    };
+
+    const matchLsOwner = (key, { includeRuntimeFallback = false } = {}) => {
+        const kStr = String(key || '');
+        const kLower = kStr.toLowerCase();
+        if (kLower.startsWith('st_slimmer_')) return selfExt;
+        for (const pm of pluginMatchers) {
+            if (pm.exactLsLower.has(kLower)) return pm.ext;
+        }
+        for (const pm of pluginMatchers) {
+            if (pm.lsPrefixesLower.some(p => kLower.startsWith(p))) return pm.ext;
+        }
+        const kNorm = normPluginKey(kStr);
+        for (const pm of pluginMatchers) {
+            for (const tk of pm.tokens) {
+                if (kLower === tk
+                    || kLower.startsWith(`${tk}_`)
+                    || kLower.startsWith(`${tk}:`)
+                    || kLower.startsWith(`${tk}-`)
+                    || kLower.startsWith(`${tk}.`)) {
+                    return pm.ext;
+                }
+            }
+            if (kNorm && pm.normTokens.some(nt => nt.length >= 4 && (kNorm === nt || kNorm.startsWith(nt)))) {
+                return pm.ext;
+            }
+        }
+        if (includeRuntimeFallback && globalThis.TavernHelper && /^(?:th_|tavernhelper)/i.test(kStr)) {
+            return { displayName: '酒馆助手 (TavernHelper)', isDisabled: false };
+        }
+        return null;
+    };
+
+    const matchIdbOwner = (dbName, { includeRuntimeFallback = false } = {}) => {
+        const dStr = String(dbName || '');
+        const dLower = dStr.toLowerCase();
+        const dNorm = normPluginKey(dStr);
+        for (const pm of pluginMatchers) {
+            if (pm.exactIdbLower.has(dLower)) return pm.ext;
+            if (pm.idbPrefixesLower.some(p => dLower.startsWith(p))) return pm.ext;
+        }
+        for (const pm of pluginMatchers) {
+            if (pm.tokens.some(tk => dLower === tk || dLower.startsWith(`${tk}_`) || dLower.startsWith(`${tk}-`))) {
+                return pm.ext;
+            }
+            if (dNorm && pm.normTokens.some(nt => nt.length >= 4 && (dNorm === nt || dNorm.includes(nt)))) {
+                return pm.ext;
+            }
+        }
+        if (includeRuntimeFallback && globalThis.TavernHelper && /^(?:th_|tavernhelper)/i.test(dStr)) {
+            return { displayName: '酒馆助手 (TavernHelper)', isDisabled: false };
+        }
+        return null;
+    };
+
+    return { matchSettingOwner, matchLsOwner, matchIdbOwner };
 }
 
 /**
@@ -970,7 +1181,7 @@ export async function scanInstalledPluginStorageOwnership(extensions = null) {
  * 2. settings.json (extension_settings) 配置占用与关联键；
  * 3. localStorage 浏览器本地存储占用与关联键。
  */
-export function collectPluginFootprintMetrics(extensions, ownershipMap = new Map()) {
+function collectPluginFootprintMetrics(extensions, ownershipMap = new Map()) {
     const ctx = getSTContext();
     const extSettings = (ctx?.extensionSettings && typeof ctx.extensionSettings === 'object')
         ? ctx.extensionSettings
@@ -985,7 +1196,7 @@ export function collectPluginFootprintMetrics(extensions, ownershipMap = new Map
                 const urlStr = String(entry?.name || '');
                 const m = urlStr.match(/\/scripts\/extensions\/(?:third-party\/)?([^/?#]+)\/([^?#]*)/i);
                 if (!m?.[1]) continue;
-                const slugLower = decodeURIComponent(m[1]).toLowerCase();
+                const slugLower = safeDecodeURIComponent(m[1]).toLowerCase();
                 let rec = perfBySlugLower.get(slugLower);
                 if (!rec) {
                     rec = { bytes: 0, durationMs: 0, files: new Set() };
@@ -1002,47 +1213,12 @@ export function collectPluginFootprintMetrics(extensions, ownershipMap = new Map
         } catch {}
     }
 
-    // 2. 构建 extension_settings 键 -> 扩展归属映射（源码精确提取优先，归一化名称+别名兜底）
+    const { matchSettingOwner, matchLsOwner } = createPluginStorageOwnershipMatcher(extensions, ownershipMap);
+
+    // 2. 构建 extension_settings 键 -> 扩展归属映射
     const settingOwnerByKey = new Map();
-    const thirdParties = extensions.filter(e => e.isThirdParty);
-
-    for (const ext of thirdParties) {
-        const own = ownershipMap?.get(ext.rawName);
-        for (const sk of own?.settingsKeys || []) {
-            if (!CORE_EXTENSION_SETTING_KEYS.has(sk) && Object.hasOwn(extSettings, sk) && !settingOwnerByKey.has(sk)) {
-                settingOwnerByKey.set(sk, ext);
-            }
-        }
-    }
-
-    const normToExt = new Map();
-    for (const ext of thirdParties) {
-        const nkSlug = normPluginKey(ext.folderSlug);
-        const nkStripped = normPluginKey(ext.folderSlug.replace(/^(?:sillytavern|st)-/i, ''));
-        const nkDisp = normPluginKey(ext.displayName);
-        const candidates = [
-            nkSlug,
-            nkStripped,
-            nkDisp,
-            ...(KNOWN_PLUGIN_KEY_ALIASES[nkSlug] || []).map(normPluginKey),
-            ...(KNOWN_PLUGIN_KEY_ALIASES[nkStripped] || []).map(normPluginKey),
-        ].filter(Boolean);
-        if (ext.isSelf) candidates.push(normPluginKey(EXTENSION_ID));
-        for (const c of candidates) {
-            if (!normToExt.has(c)) normToExt.set(c, ext);
-        }
-        const own = ownershipMap?.get(ext.rawName);
-        for (const sk of own?.settingsKeys || []) {
-            const nk = normPluginKey(sk);
-            if (nk && !normToExt.has(nk)) normToExt.set(nk, ext);
-        }
-    }
-
     for (const key of Object.keys(extSettings)) {
-        if (!key || CORE_EXTENSION_SETTING_KEYS.has(key) || settingOwnerByKey.has(key)) continue;
-        const nk = normPluginKey(key);
-        const nkStripped = normPluginKey(key.replace(/^(?:sillytavern|st)[-_]/i, ''));
-        const owner = normToExt.get(nk) || (nkStripped ? normToExt.get(nkStripped) : null);
+        const owner = matchSettingOwner(key);
         if (owner) settingOwnerByKey.set(key, owner);
     }
 
@@ -1062,34 +1238,8 @@ export function collectPluginFootprintMetrics(extensions, ownershipMap = new Map
 
     const lsOwnerByKey = new Map();
     for (const { key } of lsEntries) {
-        const keyLower = key.toLowerCase();
-        for (const ext of thirdParties) {
-            if (ext.isSelf && keyLower.startsWith('st_slimmer_')) {
-                lsOwnerByKey.set(key, ext);
-                break;
-            }
-            const own = ownershipMap?.get(ext.rawName);
-            if (own?.localStorageKeys?.some(k => k === key || k.toLowerCase() === keyLower)) {
-                lsOwnerByKey.set(key, ext);
-                break;
-            }
-            if (own?.localStoragePrefixes?.some(p => key.startsWith(p) || keyLower.startsWith(p.toLowerCase()))) {
-                lsOwnerByKey.set(key, ext);
-                break;
-            }
-            const slugLower = ext.folderSlug.toLowerCase();
-            const slugUnderscore = slugLower.replace(/-/g, '_');
-            if (slugLower.length >= 4 && (
-                keyLower.startsWith(`${slugLower}_`)
-                || keyLower.startsWith(`${slugLower}:`)
-                || keyLower.startsWith(`${slugLower}-`)
-                || keyLower.startsWith(`${slugUnderscore}_`)
-                || keyLower.startsWith(`${slugUnderscore}:`)
-            )) {
-                lsOwnerByKey.set(key, ext);
-                break;
-            }
-        }
+        const owner = matchLsOwner(key);
+        if (owner) lsOwnerByKey.set(key, owner);
     }
 
     // 4. 汇总挂载到各扩展对象
@@ -1173,7 +1323,7 @@ async function runDeepRuntimeAndCodeAudit(extensions, precomputedOwnership = nul
     return out;
 }
 
-export function setExtensionDisabledState(rawName, shouldDisable, isThirdParty = true) {
+function setExtensionDisabledState(rawName, shouldDisable, isThirdParty = true) {
     const ctx = getSTContext();
     if (!ctx?.extensionSettings) throw new Error('无法读取 extensionSettings');
     if (!Array.isArray(ctx.extensionSettings.disabledExtensions)) {
@@ -1233,24 +1383,33 @@ function findReverseDependencyWarnings(targetExts, allExtensions) {
 }
 
 /**
- * 卸载插件时按用户勾选，一并执行其官方 hooks.clean 钩子并清除已识别的 extension_settings / localStorage / 私有 IndexedDB
+ * 卸载插件时按用户勾选，一并执行其官方 hooks.clean 钩子（仅限当前已启用加载的插件，避免动态加载已禁用插件触发顶层副作用）
+ * 并清除已识别的 extension_settings / localStorage / 私有 IndexedDB
  */
-export async function purgeExtensionAssociatedStorage(ext) {
+async function purgeExtensionAssociatedStorage(ext) {
     if (!ext?.isThirdParty || ext.isSelf) return 0;
     let freedBytes = 0;
 
-    if (ext.cleanHook && ext.jsEntry) {
+    const raceWithTimeout = async (promise, ms) => {
+        let timer = null;
+        try {
+            return await Promise.race([
+                promise,
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('timeout')), ms);
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    };
+
+    if (!ext.isDisabled && ext.cleanHook && ext.jsEntry) {
         try {
             const entryClean = ext.jsEntry.replace(/^\.?\//, '');
-            const mod = await Promise.race([
-                import(`/scripts/extensions/${ext.manifestPath}/${entryClean}`),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 4000)),
-            ]);
+            const mod = await raceWithTimeout(import(`/scripts/extensions/${ext.manifestPath}/${entryClean}`), 4000);
             if (typeof mod?.[ext.cleanHook] === 'function') {
-                await Promise.race([
-                    Promise.resolve(mod[ext.cleanHook]()),
-                    new Promise(resolve => setTimeout(resolve, 4000)),
-                ]);
+                await raceWithTimeout(Promise.resolve(mod[ext.cleanHook]()), 4000);
             }
         } catch (err) {
             console.warn(`[${EXTENSION_ID}] 调用 ${ext.displayName} 清理钩子异常:`, err);
@@ -1283,19 +1442,16 @@ export async function purgeExtensionAssociatedStorage(ext) {
     } catch {}
 
     try {
-        const idb = globalThis.indexedDB;
-        if (idb && typeof idb.deleteDatabase === 'function') {
-            for (const dbName of fp?.indexedDbNames || []) {
-                if (!dbName || dbName === 'localforage') continue;
-                try { idb.deleteDatabase(dbName); } catch {}
-            }
+        for (const dbName of fp?.indexedDbNames || []) {
+            if (!dbName || SYSTEM_PROTECTED_IDB_RE.test(dbName)) continue;
+            await deleteIndexedDbDatabase(dbName);
         }
     } catch {}
 
     return freedBytes;
 }
 
-export async function uninstallThirdPartyExtension(ext, { cleanAssociatedData = false } = {}) {
+async function uninstallThirdPartyExtension(ext, { cleanAssociatedData = false } = {}) {
     if (!ext.isThirdParty || ext.isSelf) {
         throw new Error('内置核心扩展或本插件自身不支持直接卸载');
     }
@@ -1306,6 +1462,9 @@ export async function uninstallThirdPartyExtension(ext, { cleanAssociatedData = 
         extensionName: ext.folderSlug,
         global: ext.type === 'global',
     });
+    uninstalledRawNames.add(ext.rawName);
+    uninstalledRawNames.add(`third-party/${ext.folderSlug}`);
+    uninstalledRawNames.add(ext.folderSlug);
     try { setExtensionDisabledState(ext.rawName, false); } catch {}
 }
 
@@ -1313,13 +1472,8 @@ export async function uninstallThirdPartyExtension(ext, { cleanAssociatedData = 
  * 检查本插件是否有 Git 远端更新，有更新时询问并一键调用酒馆原生 /api/extensions/update 拉取
  */
 export async function checkAndUpdateSelfExtension() {
-    let folderName = EXTENSION_ID;
+    let folderName = SELF_FOLDER_NAME || EXTENSION_ID;
     let isGlobal = false;
-    try {
-        const rawUrl = decodeURIComponent(new URL(import.meta.url).pathname);
-        const m = rawUrl.match(/\/scripts\/extensions\/third-party\/([^/]+)\//i);
-        if (m?.[1]) folderName = m[1];
-    } catch {}
 
     try {
         const extMod = await safeImport(EXTENSIONS_CORE_MODULE);
@@ -1485,44 +1639,38 @@ function confirmUninstallModalWithDataOption(toDelete, depWarnings = []) {
     });
 }
 
-/**
- * 原地渲染「插件冲突体检与负载排行」视图
- */
-export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
-    body.innerHTML = `<div class="sts-view-stage sts-empty">正在扫描已安装扩展负载、源码归属与酒馆助手脚本…</div>`;
-    footer.replaceChildren();
+let cachedDoctorState = null;
 
-    let report;
-    let thReport = { available: false, scripts: [], findings: [] };
-    try {
-        report = await scanAllInstalledExtensions({ includeDeepCodeAudit: true, includeFootprint: true });
-        thReport = scanTavernHelperScripts();
-    } catch (err) {
-        if (body.isConnected) {
-            body.innerHTML = `<div class="sts-alert sts-alert-danger">${escapeHtml(err?.message || err)}</div>`;
-        }
-        return;
-    }
-    if (!body.isConnected) return;
+/**
+ * 原地渲染「插件冲突体检与负载排行」视图（首次手动点击体检 + 实时进度条 + 会话缓存）
+ */
+export async function renderPluginDoctorView(body, footer, { onClose, forceScan = false } = {}) {
+    footer.replaceChildren();
+    let activeAbort = null;
 
     const actionMap = new Map();
     let viewTab = 'findings';
-    let sortMode = 'total_desc'; // 'total_desc' | 'data_desc' | 'resource_desc' | 'name_asc'
-    let filterMode = 'all';      // 'all' | 'active' | 'disabled' | 'heavy'
+    let sortMode = 'total_desc';
+    let filterMode = 'all';
     let busy = false;
+    let report = cachedDoctorState?.report || null;
+    let thReport = cachedDoctorState?.thReport || { available: false, scripts: [], findings: [] };
 
-    // 重新扫描（手动点重扫时走新鲜 discover 接口感知刚装/刚删目录，仍优先复用内存 manifest）
-    async function rescan(preferFreshDiscover = true) {
-        try {
-            report = await scanAllInstalledExtensions({
-                includeDeepCodeAudit: true,
-                includeFootprint: true,
-                preferFreshDiscover,
-            });
-        } catch (err) {
-            notify('error', err?.message || String(err));
-        }
+    async function rescan(preferFreshDiscover = true, { progress = null, shouldAbort = null } = {}) {
+        const nextReport = await scanAllInstalledExtensions({
+            includeDeepCodeAudit: true,
+            includeFootprint: true,
+            preferFreshDiscover,
+            shouldAbort,
+            onProgress: (done, total, label) => {
+                progress?.update(done, total, label);
+            },
+        });
+        if (shouldAbort?.()) return false;
+        report = nextReport;
         thReport = scanTavernHelperScripts();
+        cachedDoctorState = { report, thReport };
+        return true;
     }
 
     function makeFindingCard(category, badgeType, reason, extraLines = []) {
@@ -1593,7 +1741,8 @@ export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
         t1.onclick = () => { viewTab = 'findings'; render(); };
         t2.onclick = () => { viewTab = 'all'; render(); };
         tabs.append(t1, t2);
-        stage.appendChild(tabs);
+        const inlineRescanProg = createScanProgressBar();
+        stage.append(tabs, inlineRescanProg.el);
 
         const renderPluginActionRow = (ext) => {
             const row = document.createElement('div');
@@ -1683,6 +1832,7 @@ export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
                     await setTavernHelperScriptEnabled(sc.scope, sc.id, !sc.enabled);
                     notify('success', `酒馆助手脚本「${sc.name}」已${!sc.enabled ? '开启' : '关闭'}`);
                     thReport = scanTavernHelperScripts();
+                    if (cachedDoctorState) cachedDoctorState.thReport = thReport;
                     if (stage.isConnected) render();
                 } catch (err) {
                     toggleBtn.disabled = false;
@@ -1820,23 +1970,27 @@ export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
         rescanBtn.onclick = async () => {
             if (busy) return;
             busy = true;
+            let abortRescan = false;
+            activeAbort = () => { abortRescan = true; };
             rescanBtn.disabled = true;
             applyBtn.disabled = true;
             rescanBtn.textContent = '扫描中…';
+            inlineRescanProg.show('准备重新扫描…', () => { abortRescan = true; });
             try {
                 actionMap.clear();
-                await rescan(true);
+                await rescan(true, {
+                    progress: inlineRescanProg,
+                    shouldAbort: () => abortRescan || !stage.isConnected,
+                });
+            } catch (err) {
+                notify('error', err?.message || String(err));
             } finally {
                 busy = false;
+                activeAbort = null;
+                inlineRescanProg.hide();
                 if (stage.isConnected) render();
             }
         };
-
-        const closeBtn = document.createElement('button');
-        closeBtn.type = 'button';
-        closeBtn.className = 'sts-btn';
-        closeBtn.textContent = '关闭';
-        closeBtn.onclick = () => onClose?.();
 
         const applyBtn = document.createElement('button');
         applyBtn.type = 'button';
@@ -1936,16 +2090,52 @@ export async function renderPluginDoctorView(body, footer, { onClose } = {}) {
         };
 
         updateFooterState();
-        actions.append(rescanBtn, closeBtn, applyBtn);
+        actions.append(rescanBtn, applyBtn);
         footer.append(statusSpan, actions);
     }
 
-    render();
+    if (report && !forceScan) {
+        render();
+        return () => { activeAbort?.(); };
+    }
+
+    let domPluginCnt = 0;
+    if (typeof document !== 'undefined') {
+        domPluginCnt = document.querySelectorAll('#extensions_settings .inline-drawer, #extensions_settings2 .inline-drawer').length;
+    }
+
+    const ctrl = renderManualScanStandby(body, {
+        summaryHtml: domPluginCnt > 0 ? `<b>${domPluginCnt}</b> 个已装扩展面板` : '',
+        buttonText: '开始插件体检',
+        buttonIcon: 'fa-stethoscope',
+        onStart: async ({ progress, shouldAbort }) => {
+            const ok = await rescan(false, { progress, shouldAbort });
+            if (ok && body.isConnected) render();
+        },
+    });
+    activeAbort = ctrl.abort;
+    if (forceScan) ctrl.trigger();
+
+    return () => { activeAbort?.(); };
 }
 
 export async function openPluginDoctorModal() {
-    const { body, footer, close } = openModal({ id: 'sts-modal-doctor', title: '<i class="fa-solid fa-stethoscope"></i><span>插件体检</span>', size: 'wide' });
-    await renderPluginDoctorView(body, footer, { onClose: close });
+    let closed = false;
+    let cleanup = null;
+    const { body, footer, close } = openModal({
+        id: 'sts-modal-doctor',
+        title: '<i class="fa-solid fa-stethoscope"></i><span>插件体检</span>',
+        size: 'wide',
+        onClose: () => {
+            closed = true;
+            try { cleanup?.(); } catch {}
+        },
+    });
+    cleanup = await renderPluginDoctorView(body, footer, { onClose: close });
+    if (closed) {
+        try { cleanup?.(); } catch {}
+    }
+    return { close };
 }
 
 export async function runStartupPluginSelfCheck() {
