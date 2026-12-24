@@ -21,13 +21,14 @@ import {
     safeDecodeURIComponent,
     safeImport,
 } from '../core/context.js';
-import { slashCommandRegistrations } from '../core/interceptors.js';
 import { getSettings } from '../core/settings.js';
 import { normalizeSkeletonName } from '../core/similarity.js';
 import {
     confirmModal,
     createCheckboxRow,
+    createCustomSelect,
     createFrameYielder,
+    createHelpTipToggle,
     createScanProgressBar,
     openModal,
     renderManualScanStandby,
@@ -96,10 +97,10 @@ const KNOWN_CONFLICT_RULES = [
     {
         id: 'self_world_cleanup',
         withSelf: true,
-        severity: 'high',
+        severity: 'medium',
         matchSlugs: ['st-extension-cleanup-world-lorebook', 'world-info-cleanup', 'cleanup-world-lorebook'],
         matchDisplayNames: ['世界书大扫除'],
-        reason: '与【酒馆瘦身管家】的世界书分栏清理及“删除角色连带删除绑定世界书”功能重叠，同时开启会在删卡时弹出双份询问窗口。',
+        reason: '它的世界书清理和「删角色顺带删世界书」功能本管家已经自带啦。两边都开着的话，删角色时会弹两次询问框；平时留你顺手的一个就行，不管也不影响聊天。',
     },
     {
         id: 'self_chat_cleaner',
@@ -107,25 +108,25 @@ const KNOWN_CONFLICT_RULES = [
         severity: 'medium',
         matchSlugs: ['st-chat-cleaner', 'sillytavern-chat-slimmer', 'chat-prune'],
         matchDisplayNames: ['会话瘦身', '聊天记录清理', '聊天瘦身'],
-        reason: '与【酒馆瘦身管家】的会话瘦身功能重叠，建议只保留其一以避免同时写入同一份聊天存档。',
+        reason: '它的聊天瘦身功能本管家已经自带啦。平时建议只用一个来裁剪聊天，避免同时改同一份存档；如果没开自动裁剪，放着不管也没事。',
     },
     {
         id: 'group_memory_summarizers',
         withSelf: false,
         severity: 'medium',
-        groupTitle: '多重聊天总结/记忆接管类扩展并存',
+        groupTitle: '同时开了多个自动总结/记忆插件',
         matchSlugs: ['memorybooks', 'st-memory-books', 'qvink-memory', 'sillytavern-summarize-plus', 'auto-summarize'],
         matchDisplayNames: ['记忆书', '自动总结增强'],
-        reason: '同时开启多个自动总结注入类插件可能在每轮回复后重复触发总结请求并互相污染上下文。',
+        reason: '这几个插件都会在聊天后帮你自动写总结。如果两边总结开关都开着，可能会写两遍总结、多花额度；如果你只启用了其中一个的总结功能，就不用管。',
     },
     {
         id: 'group_preset_managers',
         withSelf: false,
         severity: 'low',
-        groupTitle: '多个预设切换管理器并存',
+        groupTitle: '同时开了多个预设切换工具',
         matchSlugs: ['st-preset-manager', 'preset-switcher-plus'],
         matchDisplayNames: ['预设管理器'],
-        reason: '功能重叠，同时挂载预设栏 DOM 可能导致按钮错位。',
+        reason: '这几个插件都在预设栏加了管理按钮。只要预设栏看着没挤歪、切换正常，就不用处理。',
     },
 ];
 
@@ -223,9 +224,9 @@ function scanTavernHelperScripts() {
     if (overlapScripts.length) {
         findings.push({
             id: 'th_self_overlap',
-            category: '酒馆助手内功能重叠脚本',
+            category: '酒馆助手里有功能重复的脚本',
             severity: 'medium',
-            reason: '检测到酒馆助手中装有同类会话瘦身或美化清理脚本，本插件已原生集成对应核心能力，可按需关闭旧脚本减少重复挂载。',
+            reason: '酒馆助手里装了同类的瘦身或清理脚本，本管家已经自带这些功能啦。平时用着没异常可以不管，想省点内存可以把旧脚本关掉。',
             thScripts: overlapScripts,
         });
     }
@@ -242,9 +243,9 @@ function scanTavernHelperScripts() {
         if (group.length >= 2) {
             findings.push({
                 id: `th_dup_${sk}`,
-                category: '酒馆助手内重复脚本',
+                category: '酒馆助手里装了重名脚本',
                 severity: 'warn',
-                reason: `同一作用域下重复导入了多份「${group[0].name}」脚本副本。`,
+                reason: `同一个分类下导入了多份叫「${group[0].name}」的脚本。如果都开着可能会重复运行两次，只留一份开启就行。`,
                 thScripts: group,
             });
         }
@@ -441,8 +442,9 @@ function analyzePluginConflicts(extensions) {
         if (rule) {
             findings.push({
                 id: `self_${ext.rawName}`,
-                category: '与本瘦身插件重复/冲突',
-                severity: rule.severity,
+                isSelfOverlap: true,
+                category: '和本管家功能重复的插件',
+                severity: 'warn',
                 reason: rule.reason,
                 plugins: [ext],
             });
@@ -473,17 +475,20 @@ function analyzePluginConflicts(extensions) {
         reportedPairKeys.add(key);
         const plugins = group.filter(g => !g.isSelf);
         if (!plugins.length) return;
+        const bothActive = plugins.filter(p => !p.isDisabled).length >= 2;
         findings.push({
             id: `dup_${key}`,
-            category: '重复安装的扩展',
-            severity: 'high',
-            reason: `${label}：检测到安装了多份同名或同源仓库的扩展副本。`,
+            category: '同一个插件装了两份',
+            severity: 'warn',
+            reason: bothActive
+                ? `${label}。两份同时开着容易打架或占双倍内存，建议留你常用的那一版，把另一份关掉或卸载。`
+                : `${label}。其中一份目前是关闭状态，平时不会打架；如果想省地方，可以把不用的旧版卸载掉。`,
             plugins,
         });
     };
 
-    for (const [, grp] of byDisplaySkel) addDupGroup(grp, `显示名称重复 (${grp[0].displayName})`);
-    for (const [, grp] of byRepoUrl) addDupGroup(grp, 'Git 仓库来源相同');
+    for (const [, grp] of byDisplaySkel) addDupGroup(grp, `发现多份名字相同的「${grp[0].displayName}」`);
+    for (const [, grp] of byRepoUrl) addDupGroup(grp, `发现多份来源相同的「${grp[0].displayName}」`);
 
     for (const rule of KNOWN_CONFLICT_RULES) {
         if (rule.withSelf) continue;
@@ -492,26 +497,25 @@ function analyzePluginConflicts(extensions) {
         if (matched.filter(ext => !ext.isDisabled).length >= 2) {
             findings.push({
                 id: `grp_${rule.id}`,
-                category: rule.groupTitle || '已知功能重叠组',
-                severity: rule.severity,
+                category: rule.groupTitle || '功能相近的插件同时开启',
+                severity: 'warn',
                 reason: rule.reason,
                 plugins: matched,
             });
         }
     }
 
-    // 实锤机制冲突 1：多个启用中的第三方扩展同时声明了 generate_interceptor 生成前拦截器
+    // 多个启用中的第三方扩展都在发消息前加工聊天内容（酒馆原生会按顺序依次执行，属常见提醒而非必定故障）
     const activeInterceptors = extensions.filter(
         ext => ext.isThirdParty && !ext.isDisabled && Boolean(ext.generateInterceptor),
     );
     if (activeInterceptors.length >= 2) {
         findings.push({
             id: 'code_generate_interceptors',
-            category: '生成拦截器抢占 (generate_interceptor)',
-            severity: 'high',
-            reason: '以下启用扩展均接管了消息生成前钩子，同时开启易互相覆盖上下文或双发请求。',
+            category: '多个插件都在发消息前自动加工内容',
+            severity: 'warn',
+            reason: '这几个插件都会在你点发送时先处理一遍聊天（比如自动记忆总结、状态栏、重roll管理）。酒馆会按顺序运行它们，平时聊天正常就完全不用管；只有遇到「一句话发了两次」或「总结/状态栏互相顶掉」时，再试着关掉其中一个排查。',
             plugins: activeInterceptors.filter(e => !e.isSelf),
-            extraLines: activeInterceptors.map(e => `${e.displayName} → ${e.generateInterceptor}()`),
         });
     }
 
@@ -606,32 +610,39 @@ function detectSlashCommandConflicts(extensions, commandOwnersMap) {
         const names = grp.exts.map(e => e.displayName).join('、');
         findings.push({
             id: `code_slash_${key}`,
-            category: '同名斜杠命令覆盖冲突',
-            severity: 'high',
-            reason: '多个启用扩展注册了同名斜杠命令，后加载的会直接覆盖前一个导致命令失效。',
+            category: '快捷指令重名（/指令）',
+            severity: 'warn',
+            reason: '这几个插件用了同一个「/指令」名字，在输入框打这个指令时只有后加载的那个会生效。如果你平时根本不用打斜杠指令，完全可以不管。',
             plugins: actionable,
-            extraLines: [`冲突命令：${grp.cmds.slice(0, 8).join('、')}（涉及：${names}）`],
+            extraLines: [`重名指令：${grp.cmds.slice(0, 8).join('、')}（涉及：${names}）`],
         });
     }
     return findings;
 }
 
+const EXT_MOUNT_ZONE_SELECTOR = '#extensions_settings, #extensions_settings2, #extensionsMenu, #top-settings-holder, #form_sheld';
+
 /**
- * 检测页面已挂载 DOM 中的重复 ID 碰撞（排除 template 与酒馆原生 _template 原型容器）
+ * 检测页面扩展挂载区中的重复按钮/面板编号（仅扫描扩展挂载区，彻底跳过 #chat 千楼消息树以保 0 卡顿）
  */
 function auditDomIdCollisions(doc, extensions = []) {
     if (!doc || typeof doc.querySelectorAll !== 'function') return [];
     const activeThirdParty = extensions.filter(e => e.isThirdParty && !e.isDisabled);
     const byId = new Map();
+    const seenNodes = new Set();
 
-    for (const el of doc.querySelectorAll('[id]')) {
-        const id = String(el.id || '').trim();
-        if (!id) continue;
-        if (typeof el.closest === 'function' && el.closest('template, #templates, [id$="_template"], svg defs')) {
-            continue;
+    for (const zone of doc.querySelectorAll(EXT_MOUNT_ZONE_SELECTOR)) {
+        for (const el of zone.querySelectorAll('[id]')) {
+            if (seenNodes.has(el)) continue;
+            seenNodes.add(el);
+            const id = String(el.id || '').trim();
+            if (!id) continue;
+            if (typeof el.closest === 'function' && el.closest('template, #templates, [id$="_template"], svg defs')) {
+                continue;
+            }
+            if (!byId.has(id)) byId.set(id, []);
+            byId.get(id).push(el);
         }
-        if (!byId.has(id)) byId.set(id, []);
-        byId.get(id).push(el);
     }
 
     const matchedPlugins = new Map();
@@ -644,9 +655,6 @@ function auditDomIdCollisions(doc, extensions = []) {
 
     for (const [id, els] of byId.entries()) {
         if (els.length < 2) continue;
-        // 仅关注扩展高频挂载容器或命中第三方扩展特征的重复 ID，避免酒馆旧面板无关小控件误报
-        const inExtZone = els.some(el => typeof el.closest === 'function'
-            && el.closest('#extensions_settings, #extensions_settings2, #extensionsMenu, #top-settings-holder, #form_sheld'));
         const idNorm = id.toLowerCase().replace(/[^a-z0-9]/g, '');
         const hitExts = [];
         for (const st of slugTokens) {
@@ -654,37 +662,62 @@ function auditDomIdCollisions(doc, extensions = []) {
                 hitExts.push(st.ext);
             }
         }
-        if (!inExtZone && !hitExts.length) continue;
+        // 仅报告确实命中已启用第三方扩展特征的重名控件，避免酒馆原生面板内部小控件误报吓到用户
+        if (!hitExts.length) continue;
 
         for (const ext of hitExts) {
             if (!ext.isSelf) matchedPlugins.set(ext.rawName, ext);
         }
-        collisionLines.push(`#${id}（页面重复 ${els.length} 处）`);
+        collisionLines.push(`按钮/面板编号「${id}」重复出现了 ${els.length} 次`);
     }
 
     if (!collisionLines.length) return [];
     return [{
         id: 'runtime_dom_duplicate_ids',
-        category: '页面重复 DOM ID 碰撞',
-        severity: 'medium',
-        reason: '页面扩展挂载区存在相同 ID 的重复节点，可能导致点击失灵或事件绑错对象。',
+        category: '插件按钮或面板编号重名',
+        severity: 'warn',
+        reason: '有插件在页面上放了重名的按钮或设置框，偶尔会导致点某个按钮没反应。只要你平时点插件按钮都能正常打开，就完全不用管。',
         plugins: [...matchedPlugins.values()],
-        extraLines: collisionLines.slice(0, 10),
+        extraLines: collisionLines.slice(0, 8),
     }];
 }
 
-const CORE_ST_SELECTORS = new Set([
-    'body', 'html', '#sheld', '#chat', '#form_sheld', '#send_form', '#send_textarea',
-    '#leftsendform', '#rightsendform', '.mes', '.mes_text', '#top-bar',
-    '#top-settings-holder', '#extensionsmenu',
+const CORE_ST_SELECTOR_LABELS = new Map([
+    ['body', '整页背景'],
+    ['html', '整页背景'],
+    ['#sheld', '聊天主窗口'],
+    ['#chat', '聊天消息区'],
+    ['#form_sheld', '底部输入区'],
+    ['#send_form', '底部输入栏'],
+    ['#send_textarea', '打字输入框'],
+    ['#leftsendform', '输入栏左侧按钮区'],
+    ['#rightsendform', '输入栏右侧发送区'],
+    ['.mes', '聊天消息气泡'],
+    ['.mes_text', '消息文字排版'],
+    ['#top-bar', '顶部菜单栏'],
+    ['#top-settings-holder', '顶部设置抽屉'],
+    ['#extensionsmenu', '输入框旁魔棒菜单'],
 ]);
 const CRITICAL_LAYOUT_PROP_RE = /^(?:display|position|visibility|opacity|pointer-events|z-index|width|max-width|min-width|height|max-height|overflow|overflow-y|transform|inset|top|bottom|left|right)$/i;
 
+function describeCssTargetPlainly(selLower) {
+    if (CORE_ST_SELECTOR_LABELS.has(selLower)) {
+        return CORE_ST_SELECTOR_LABELS.get(selLower);
+    }
+    if (selLower.includes('qr--')) return '快捷回复按钮栏';
+    if (selLower.includes('drawer')) return '顶部折叠抽屉';
+    if (selLower.includes('popup') || selLower.includes('modal')) return '弹窗外观';
+    if (selLower.includes('mes')) return '聊天消息气泡';
+    if (selLower.includes('send')) return '底部输入栏';
+    return `界面样式 (${selLower.slice(0, 28)})`;
+}
+
 /**
- * 检测启用中第三方扩展 style.css 的全局越界 `!important` 篡改与多插件同选择器属性互抢
+ * 检测启用中第三方扩展样式表对酒馆主界面的外观改动与多插件同位置排版交叉（分帧让出主线程，0 卡顿）
  */
-function auditExtensionCssConflicts(styleSheets, extensions = []) {
+async function auditExtensionCssConflicts(styleSheets, extensions = []) {
     if (!styleSheets) return [];
+    const yieldIfNeeded = createFrameYielder(10);
     const activeBySlug = new Map();
     for (const ext of extensions) {
         if (ext.isThirdParty && !ext.isDisabled) {
@@ -692,7 +725,7 @@ function auditExtensionCssConflicts(styleSheets, extensions = []) {
         }
     }
 
-    const hijackByExt = new Map(); // rawName -> { ext, details: Set<string> }
+    const hijackByExt = new Map(); // rawName -> { ext, areas: Set<string> }
     const sharedSelectorProps = new Map(); // `${sel}@@${prop}` -> Map<rawName, ext>
 
     for (const sheet of Array.from(styleSheets)) {
@@ -708,7 +741,10 @@ function auditExtensionCssConflicts(styleSheets, extensions = []) {
         if (!rules) continue;
 
         const slugNorm = slug.replace(/[^a-z0-9]/g, '');
-        for (const rule of Array.from(rules)) {
+        const ruleArr = Array.from(rules);
+        for (let rIdx = 0; rIdx < ruleArr.length; rIdx++) {
+            const rule = ruleArr[rIdx];
+            if ((rIdx & 127) === 0) await yieldIfNeeded();
             if (!rule?.selectorText || !rule?.style) continue;
             const selectors = String(rule.selectorText).split(',').map(s => s.trim().replace(/\s+/g, ' ')).filter(Boolean);
             const props = Array.from(rule.style);
@@ -720,62 +756,68 @@ function auditExtensionCssConflicts(styleSheets, extensions = []) {
                 // 跳过带有插件自身命名空间前缀的安全选择器（如 .sts-xxx 或 #my-plugin-xxx）
                 if ((slugNorm.length >= 3 && selNorm.includes(slugNorm)) || /\bsts-/.test(selLower)) continue;
 
-                const isBareCore = CORE_ST_SELECTORS.has(selLower);
+                const coreAreaLabel = CORE_ST_SELECTOR_LABELS.get(selLower);
                 for (const prop of props) {
                     const pLower = String(prop || '').toLowerCase();
                     if (!CRITICAL_LAYOUT_PROP_RE.test(pLower)) continue;
 
-                    if (isBareCore && !ext.isSelf) {
+                    if (coreAreaLabel && !ext.isSelf) {
                         const prio = typeof rule.style.getPropertyPriority === 'function'
                             ? rule.style.getPropertyPriority(prop)
                             : '';
                         if (prio === 'important') {
-                            if (!hijackByExt.has(ext.rawName)) hijackByExt.set(ext.rawName, { ext, details: new Set() });
-                            hijackByExt.get(ext.rawName).details.add(`${ext.displayName}：${sel} { ${pLower}: !important }`);
+                            if (!hijackByExt.has(ext.rawName)) hijackByExt.set(ext.rawName, { ext, areas: new Set() });
+                            hijackByExt.get(ext.rawName).areas.add(coreAreaLabel);
                         }
                     }
 
-                    // 记录多个第三方插件同时对同一非私有选择器改写同一关键布局属性
                     const spKey = `${selLower}@@${pLower}`;
                     if (!sharedSelectorProps.has(spKey)) sharedSelectorProps.set(spKey, new Map());
                     sharedSelectorProps.get(spKey).set(ext.rawName, ext);
                 }
             }
         }
+        await yieldIfNeeded();
     }
 
     const findings = [];
 
     const clashPlugins = new Map();
-    const clashLines = [];
+    const clashAreaMap = new Map(); // areaLabel -> Set<displayName>
     for (const [spKey, extMap] of sharedSelectorProps.entries()) {
         if (extMap.size < 2) continue;
         const exts = [...extMap.values()];
         const actionable = exts.filter(e => !e.isSelf);
         if (!actionable.length) continue;
         for (const e of actionable) clashPlugins.set(e.rawName, e);
-        const [sel, prop] = spKey.split('@@');
-        clashLines.push(`${sel} → ${prop}（${exts.map(e => e.displayName).join(' vs ')}）`);
+        const [sel] = spKey.split('@@');
+        const area = describeCssTargetPlainly(sel);
+        if (!clashAreaMap.has(area)) clashAreaMap.set(area, new Set());
+        for (const e of exts) clashAreaMap.get(area).add(e.displayName);
     }
-    if (clashLines.length > 0) {
+    if (clashAreaMap.size > 0) {
+        const clashLines = [...clashAreaMap.entries()]
+            .slice(0, 6)
+            .map(([area, nameSet]) => `同改位置：${area}（${[...nameSet].join('、')}）`);
         findings.push({
             id: 'runtime_css_multi_clash',
-            category: '多插件 CSS 样式互抢',
-            severity: 'medium',
-            reason: '多个启用扩展的 CSS 同时改写了同一界面节点的相同布局属性，易引发排版错位或按钮被遮挡。',
+            category: '多个插件同时调整了同一处界面外观',
+            severity: 'warn',
+            reason: '这几个插件都在调整酒馆同一个地方的排版或大小。只要现在界面看着没歪、按钮没被挡住，就不用管；遇到界面错位时再试着关掉其中一个看看。',
             plugins: [...clashPlugins.values()],
-            extraLines: clashLines.slice(0, 8),
+            extraLines: clashLines,
         });
     }
 
     if (hijackByExt.size > 0) {
         const plugins = [...hijackByExt.values()].map(x => x.ext);
-        const lines = [...hijackByExt.values()].flatMap(x => [...x.details]);
+        const lines = [...hijackByExt.values()]
+            .map(x => `${x.ext.displayName}：调整了${[...x.areas].join('、')}`);
         findings.push({
             id: 'runtime_css_core_hijack',
-            category: '插件 CSS 强改酒馆核心容器 (!important)',
-            severity: 'medium',
-            reason: '检测到扩展样式表未加自身前缀，直接用 !important 强改酒馆核心节点布局。',
+            category: '插件修改了酒馆主界面外观',
+            severity: 'warn',
+            reason: '以下插件修改了酒馆主界面的大小或位置（常见于顶栏、美化增强类插件，通常是它为了改界面故意这么设计的）。平时画面正常就完全不用处理；只有遇到聊天框错位或按钮点不到时再排查它。',
             plugins,
             extraLines: lines.slice(0, 8),
         });
@@ -1296,12 +1338,8 @@ async function runDeepRuntimeAndCodeAudit(extensions, precomputedOwnership = nul
     const out = [];
     const ownershipMap = precomputedOwnership || await scanInstalledPluginStorageOwnership(extensions);
 
-    // 1. 合并运行期捕获 + 缓存的源码提取斜杠命令表（仅比对当前启用中的第三方扩展）
+    // 1. 基于缓存的源码提取斜杠命令表（仅比对当前启用中的第三方扩展，零启动期 Error.stack 开销）
     const cmdMap = new Map();
-    for (const [cmd, set] of slashCommandRegistrations.entries()) {
-        cmdMap.set(cmd, new Set(set));
-    }
-
     for (const ext of extensions) {
         if (!ext.isThirdParty || ext.isDisabled) continue;
         const own = ownershipMap.get(ext.rawName);
@@ -1314,10 +1352,10 @@ async function runDeepRuntimeAndCodeAudit(extensions, precomputedOwnership = nul
 
     out.push(...detectSlashCommandConflicts(extensions, cmdMap));
 
-    // 2. 页面重复 DOM ID 碰撞与 CSS 越界互抢
+    // 2. 页面重复控件编号与界面样式交叉
     if (typeof document !== 'undefined') {
         out.push(...auditDomIdCollisions(document, extensions));
-        out.push(...auditExtensionCssConflicts(document.styleSheets, extensions));
+        out.push(...(await auditExtensionCssConflicts(document.styleSheets, extensions)));
     }
 
     return out;
@@ -1466,80 +1504,6 @@ async function uninstallThirdPartyExtension(ext, { cleanAssociatedData = false }
     uninstalledRawNames.add(`third-party/${ext.folderSlug}`);
     uninstalledRawNames.add(ext.folderSlug);
     try { setExtensionDisabledState(ext.rawName, false); } catch {}
-}
-
-/**
- * 检查本插件是否有 Git 远端更新，有更新时询问并一键调用酒馆原生 /api/extensions/update 拉取
- */
-export async function checkAndUpdateSelfExtension() {
-    let folderName = SELF_FOLDER_NAME || EXTENSION_ID;
-    let isGlobal = false;
-
-    try {
-        const extMod = await safeImport(EXTENSIONS_CORE_MODULE);
-        if (Array.isArray(extMod?.extensionNames) && extMod.extensionNames.length > 0) {
-            const hitName = extMod.extensionNames.find(n => isSelfFolder(cleanFolderSlug(n)));
-            if (hitName) {
-                folderName = cleanFolderSlug(hitName) || folderName;
-                isGlobal = extMod.extensionTypes?.[hitName] === 'global';
-            }
-        } else {
-            const discovered = await apiGet('/api/extensions/discover');
-            if (Array.isArray(discovered)) {
-                const hit = discovered.find((item) => {
-                    const rawName = String((typeof item === 'string' ? item : item?.name) || '').trim();
-                    return isSelfFolder(cleanFolderSlug(rawName));
-                });
-                if (hit) {
-                    const rawName = String((typeof hit === 'string' ? hit : hit.name) || '').trim();
-                    folderName = cleanFolderSlug(rawName) || folderName;
-                    isGlobal = hit.type === 'global';
-                }
-            }
-        }
-    } catch {}
-
-    const ver = await apiPost('/api/extensions/version', {
-        extensionName: folderName,
-        global: isGlobal,
-    }, { timeoutMs: 45000 });
-
-    if (!ver || (!ver.currentCommitHash && !ver.remoteUrl)) {
-        notify('warning', '插件目录不是 Git 克隆安装的，无法在线检查更新。请在「管理扩展 → 安装扩展」通过 Git 地址重新安装，或手动覆盖文件夹。');
-        return;
-    }
-
-    const shortHash = String(ver.currentCommitHash || '').slice(0, 7);
-    const branchInfo = ver.currentBranchName ? ` (${ver.currentBranchName}${shortHash ? ' @ ' + shortHash : ''})` : '';
-
-    if (ver.isUpToDate) {
-        notify('success', `已是最新版本${branchInfo}`);
-        return;
-    }
-
-    const ok = await confirmModal({
-        title: '发现新版本',
-        messageHtml: `远端仓库有新提交${escapeHtml(branchInfo)}。<br>立即拉取更新？完成后刷新网页生效。`,
-        confirmText: '立即更新',
-        cancelText: '稍后再说',
-    });
-    if (!ok) return;
-
-    const updated = await apiPost('/api/extensions/update', {
-        extensionName: folderName,
-        global: isGlobal,
-    }, { timeoutMs: 90000 });
-
-    const newHash = updated?.shortCommitHash || '';
-    const reloadNow = await confirmModal({
-        title: '插件更新完成',
-        messageHtml: `已更新至最新提交${newHash ? ` (<code>${escapeHtml(newHash)}</code>)` : ''}。<br>立即刷新页面使新版生效？`,
-        confirmText: '立即刷新页面',
-        cancelText: '稍后手动刷新',
-    });
-    if (reloadNow && typeof location !== 'undefined') {
-        location.reload();
-    }
 }
 
 /**
@@ -1695,25 +1659,24 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
         if (!fp) return '';
         const badges = [];
         if (!ext.isDisabled && fp.resourceCount > 0) {
-            const cls = fp.resourceBytes >= 1024 * 1024 ? 'sts-badge-danger' : (fp.resourceBytes >= 300 * 1024 ? 'sts-badge-warn' : '');
-            const timeHint = fp.durationMs >= 80 ? ` · ${fp.durationMs}ms` : '';
-            badges.push(`<span class="sts-badge ${cls}" title="本次页面会话实际加载的该插件静态资源总大小与文件数">资源 ${formatBytes(fp.resourceBytes)} (${fp.resourceCount}文件${timeHint})</span>`);
+            const cls = fp.resourceBytes >= 1536 * 1024 ? 'sts-badge-warn' : '';
+            badges.push(`<span class="sts-badge ${cls}" title="打开酒馆时该插件加载的代码与文件大小（共 ${fp.resourceCount} 个文件）">运行加载 ${formatBytes(fp.resourceBytes)}</span>`);
         } else if (fp.sourceCodeBytes > 0) {
-            badges.push(`<span class="sts-badge" title="入口及一级本地模块 JS 源码体积${ext.isDisabled ? '（已关闭，当前未加载运行）' : ''}">脚本 ${formatBytes(fp.sourceCodeBytes)}</span>`);
+            badges.push(`<span class="sts-badge" title="该插件代码文件大小${ext.isDisabled ? '（目前已关闭，不占运行内存）' : ''}">代码 ${formatBytes(fp.sourceCodeBytes)}</span>`);
         }
         if (fp.settingsBytes > 0) {
-            const cls = fp.settingsBytes >= 500 * 1024 ? 'sts-badge-danger' : (fp.settingsBytes >= 100 * 1024 ? 'sts-badge-warn' : '');
-            badges.push(`<span class="sts-badge ${cls}" title="settings.json 配置键：${escapeHtml(fp.matchedSettingKeys.join(', '))}">配置 ${formatBytes(fp.settingsBytes)}</span>`);
+            const cls = fp.settingsBytes >= 300 * 1024 ? 'sts-badge-warn' : '';
+            badges.push(`<span class="sts-badge ${cls}" title="保存在酒馆设置里的插件数据：${escapeHtml(fp.matchedSettingKeys.join(', '))}">设置数据 ${formatBytes(fp.settingsBytes)}</span>`);
         }
         if (fp.localStorageBytes > 0) {
-            const cls = fp.localStorageBytes >= 500 * 1024 ? 'sts-badge-danger' : (fp.localStorageBytes >= 100 * 1024 ? 'sts-badge-warn' : '');
-            badges.push(`<span class="sts-badge ${cls}" title="浏览器 localStorage 键：${escapeHtml(fp.matchedLsKeys.slice(0, 6).join(', '))}">本地缓存 ${formatBytes(fp.localStorageBytes)}</span>`);
+            const cls = fp.localStorageBytes >= 300 * 1024 ? 'sts-badge-warn' : '';
+            badges.push(`<span class="sts-badge ${cls}" title="保存在浏览器里的插件缓存：${escapeHtml(fp.matchedLsKeys.slice(0, 6).join(', '))}">浏览器缓存 ${formatBytes(fp.localStorageBytes)}</span>`);
         }
         if (fp.indexedDbNames?.length > 0) {
-            badges.push(`<span class="sts-badge" title="源码声明使用的 IndexedDB 数据库：${escapeHtml(fp.indexedDbNames.join(', '))}">IndexedDB×${fp.indexedDbNames.length}</span>`);
+            badges.push(`<span class="sts-badge" title="该插件在浏览器里建立的独立数据库：${escapeHtml(fp.indexedDbNames.join(', '))}">独立数据库×${fp.indexedDbNames.length}</span>`);
         }
         if (ext.cleanHook) {
-            badges.push(`<span class="sts-badge sts-badge-good" title="该插件提供官方 manifest.hooks.clean 数据清理钩子">含清理钩子</span>`);
+            badges.push(`<span class="sts-badge sts-badge-good" title="卸载时可调用插件自带的一键清理功能">自带清理</span>`);
         }
         return badges.join('');
     }
@@ -1733,11 +1696,11 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
         const t1 = document.createElement('button');
         t1.type = 'button';
         t1.className = `sts-tab ${viewTab === 'findings' ? 'active' : ''}`;
-        t1.textContent = `冲突诊断 (${totalFindings})`;
+        t1.textContent = `交叉提醒 (${totalFindings})`;
         const t2 = document.createElement('button');
         t2.type = 'button';
         t2.className = `sts-tab ${viewTab === 'all' ? 'active' : ''}`;
-        t2.textContent = `扩展与负载 (${thirdParties.length})`;
+        t2.textContent = `全部插件 (${thirdParties.length})`;
         t1.onclick = () => { viewTab = 'findings'; render(); };
         t2.onclick = () => { viewTab = 'all'; render(); };
         tabs.append(t1, t2);
@@ -1760,45 +1723,44 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
                 <div class="sts-list-sub">${escapeHtml(ext.folderSlug)}${ext.author ? ` ｜ ${escapeHtml(ext.author)}` : ''}</div>
             `;
 
-            const actSel = document.createElement('select');
-            actSel.className = 'sts-select sts-action-select';
-            actSel.dataset.rawName = ext.rawName;
-            actSel.title = '点击选择对该扩展的操作，选好后点底部「执行操作」生效';
             const curVal = actionMap.get(ext.rawName) || 'keep';
-            const options = [['keep', '选择操作']];
-            if (!ext.isDisabled) options.push(['disable', '仅关闭']);
-            else options.push(['enable', '重新开启']);
-            if (ext.isThirdParty && !ext.isSelf) options.push(['delete', '直接卸载']);
+            const options = [
+                {
+                    value: 'keep',
+                    label: '选择操作',
+                    menuLabel: v => (v === 'keep' ? '选择操作' : '取消选择（不处理）'),
+                },
+            ];
+            if (!ext.isDisabled) options.push({ value: 'disable', label: '仅关闭', tone: 'warn' });
+            else options.push({ value: 'enable', label: '重新开启', tone: 'good' });
+            if (ext.isThirdParty && !ext.isSelf) options.push({ value: 'delete', label: '直接卸载', tone: 'danger' });
 
-            for (const [v, l] of options) {
-                const o = document.createElement('option');
-                o.value = v;
-                o.textContent = l;
-                if (curVal === v) o.selected = true;
-                actSel.appendChild(o);
-            }
             const syncSelectVisual = (sel) => {
                 const v = sel.value;
                 sel.classList.toggle('is-warn', v === 'disable');
                 sel.classList.toggle('is-good', v === 'enable');
                 sel.classList.toggle('is-danger', v === 'delete');
-                if (sel.options[0]) {
-                    sel.options[0].textContent = v === 'keep' ? '选择操作' : '取消选择（不处理）';
-                }
             };
-            syncSelectVisual(actSel);
-            actSel.onchange = () => {
-                if (actSel.value === 'keep') actionMap.delete(ext.rawName);
-                else actionMap.set(ext.rawName, actSel.value);
-                syncSelectVisual(actSel);
-                for (const other of stage.querySelectorAll('select[data-raw-name]')) {
-                    if (other !== actSel && other.dataset.rawName === ext.rawName) {
-                        other.value = actSel.value;
-                        syncSelectVisual(other);
+            const actSel = createCustomSelect({
+                options,
+                value: curVal,
+                className: 'sts-action-select',
+                title: '点击选择对该扩展的操作，选好后点底部「执行操作」生效',
+                onChange: (val) => {
+                    if (val === 'keep') actionMap.delete(ext.rawName);
+                    else actionMap.set(ext.rawName, val);
+                    syncSelectVisual(actSel);
+                    for (const other of stage.querySelectorAll('[data-raw-name]')) {
+                        if (other !== actSel && other.dataset.rawName === ext.rawName) {
+                            other.value = val;
+                            syncSelectVisual(other);
+                        }
                     }
-                }
-                updateFooterState();
-            };
+                    updateFooterState();
+                },
+            });
+            actSel.dataset.rawName = ext.rawName;
+            syncSelectVisual(actSel);
 
             row.append(main, actSel);
             return row;
@@ -1847,11 +1809,16 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
             if (!totalFindings) {
                 const okCard = document.createElement('div');
                 okCard.className = 'sts-card sts-empty';
-                okCard.textContent = '未发现冲突或重复安装。可在「扩展与负载」查看各插件占用。';
+                okCard.textContent = '未发现重复安装或功能交叉的插件。可在「全部插件」查看各个插件占了多少空间。';
                 stage.appendChild(okCard);
             } else {
+                const calmNotice = document.createElement('div');
+                calmNotice.className = 'sts-alert';
+                calmNotice.innerHTML = '<b>放宽心，不是报错：</b>这里只是列出「功能有交叉」的排查参考，<b>不代表真的坏了，也不是一定要处理</b>。平时聊天正常就不用管；只有遇到卡顿、吞回复或按钮失灵时，再试着关掉其中一个看看。';
+                stage.appendChild(calmNotice);
+
                 for (const f of report.findings) {
-                    const { card, list } = makeFindingCard(f.category, f.severity === 'high' ? 'danger' : 'warn', f.reason, f.extraLines);
+                    const { card, list } = makeFindingCard(f.category, 'warn', f.reason, f.extraLines);
                     for (const ext of (f.plugins || [])) list.appendChild(renderPluginActionRow(ext));
                     if (!f.plugins?.length) list.remove();
                     stage.appendChild(card);
@@ -1872,18 +1839,28 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
 
             const selfFp = selfExt?.footprint;
             const selfNote = selfFp
-                ? ` ｜ 本管家自身：资源 ${formatBytes(selfFp.resourceBytes || selfFp.sourceCodeBytes)} (${selfFp.resourceCount || 1}文件, 按需懒加载) · 配置 ${formatBytes(selfFp.settingsBytes)}${selfFp.localStorageBytes ? ` · 缓存 ${formatBytes(selfFp.localStorageBytes)}` : ''}`
+                ? ` ｜ 本管家自身：加载 ${formatBytes(selfFp.resourceBytes || selfFp.sourceCodeBytes)} (按需懒加载) · 设置 ${formatBytes(selfFp.settingsBytes)}${selfFp.localStorageBytes ? ` · 缓存 ${formatBytes(selfFp.localStorageBytes)}` : ''}`
                 : '';
 
             const summaryCard = document.createElement('div');
             summaryCard.className = 'sts-card';
-            summaryCard.innerHTML = `
-                <div style="font-size:13px;font-weight:600;margin-bottom:4px;">
-                    第三方扩展总负载：已加载 <strong>${formatBytes(sumResBytes)}</strong>（${sumResFiles} 个文件） · 配置 <strong>${formatBytes(sumSetBytes)}</strong> · 本地缓存 <strong>${formatBytes(sumLsBytes)}</strong>
-                </div>
-                <div class="sts-hint">其他扩展：启用 ${activeCnt} / 已关闭 ${thirdParties.length - activeCnt}${escapeHtml(selfNote)}</div>
-                <div class="sts-hint" style="margin-top:3px;font-size:11.5px;opacity:0.82;">注：此处统计的是网页当前加载的前端资源、配置与浏览器缓存，非插件文件夹磁盘大小。</div>
-            `;
+            const sumHead = document.createElement('div');
+            sumHead.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;';
+            const sumTitle = document.createElement('div');
+            sumTitle.style.cssText = 'font-size:13px;font-weight:600;';
+            sumTitle.innerHTML = `已装插件总占用：运行加载 <strong>${formatBytes(sumResBytes)}</strong>（${sumResFiles} 个文件） · 设置数据 <strong>${formatBytes(sumSetBytes)}</strong> · 浏览器缓存 <strong>${formatBytes(sumLsBytes)}</strong>`;
+            const { btn: fpHelpBtn, panel: fpHelpPanel } = createHelpTipToggle(`
+                <ul>
+                    <li><b>运行加载</b>：每次打开酒馆网页时插件要加载的代码大小。关掉不用的大插件能让酒馆打开更快。</li>
+                    <li><b>设置数据 / 浏览器缓存 / 独立数据库</b>：插件平时存下来的设置、总结或记忆。</li>
+                    <li><b>怎么操作</b>：点插件右边的「选择操作」选好关闭或卸载，再点最下面的「执行操作」并刷新网页即可。</li>
+                </ul>
+            `);
+            sumHead.append(sumTitle, fpHelpBtn);
+            const sumSub = document.createElement('div');
+            sumSub.className = 'sts-hint';
+            sumSub.textContent = `其他插件：启用中 ${activeCnt} / 已关闭 ${thirdParties.length - activeCnt}${selfNote}`;
+            summaryCard.append(sumHead, fpHelpPanel, sumSub);
             stage.appendChild(summaryCard);
 
             const heavyCount = thirdParties.filter(e => (e.footprint?.totalFootprintBytes || 0) >= 100 * 1024).length;
@@ -1908,21 +1885,16 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
                 filterWrap.appendChild(fb);
             }
 
-            const sortSel = document.createElement('select');
-            sortSel.className = 'sts-select';
-            for (const [sVal, sLabel] of [
-                ['total_desc', '排序：综合占用 ↓'],
-                ['data_desc', '排序：配置+缓存 ↓'],
-                ['resource_desc', '排序：加载资源 ↓'],
-                ['name_asc', '排序：名称 A→Z'],
-            ]) {
-                const o = document.createElement('option');
-                o.value = sVal;
-                o.textContent = sLabel;
-                if (sortMode === sVal) o.selected = true;
-                sortSel.appendChild(o);
-            }
-            sortSel.onchange = () => { sortMode = sortSel.value; render(); };
+            const sortSel = createCustomSelect({
+                options: [
+                    ['total_desc', '排序：综合占用 ↓'],
+                    ['data_desc', '排序：配置+缓存 ↓'],
+                    ['resource_desc', '排序：加载资源 ↓'],
+                    ['name_asc', '排序：名称 A→Z'],
+                ],
+                value: sortMode,
+                onChange: (val) => { sortMode = val; render(); },
+            });
 
             toolbar.append(filterWrap, sortSel);
             stage.appendChild(toolbar);
@@ -2145,16 +2117,16 @@ export async function runStartupPluginSelfCheck() {
     try {
         const report = await scanAllInstalledExtensions({ thirdPartyOnly: true, activeOnly: true });
         const activeSelfConflicts = report.findings.filter(
-            f => f.category === '与本瘦身插件重复/冲突' && f.plugins.some(p => !p.isDisabled),
+            f => f.isSelfOverlap && f.plugins.some(p => !p.isDisabled),
         );
         if (!activeSelfConflicts.length) return;
 
         const names = [...new Set(activeSelfConflicts.flatMap(f => f.plugins.filter(p => !p.isDisabled).map(p => p.displayName)))];
         const openNow = await confirmModal({
-            title: '检测到功能重复的插件',
-            messageHtml: `以下已开启插件与【酒馆瘦身管家】功能重叠：<br><strong>${escapeHtml(names.join('、'))}</strong><br><br>打开插件体检处理？`,
-            confirmText: '打开处理',
-            cancelText: '暂不处理',
+            title: '发现功能重复的插件',
+            messageHtml: `检测到你同时开启了和【酒馆瘦身管家】功能重复的插件：<br><strong>${escapeHtml(names.join('、'))}</strong><br><br><span class="sts-hint">两边都开着可能会弹两次询问框（不处理也不影响正常聊天）。要去插件体检里看一眼吗？</span>`,
+            confirmText: '去看看',
+            cancelText: '不用管它',
         });
         if (openNow) await openPluginDoctorModal();
     } catch (err) {

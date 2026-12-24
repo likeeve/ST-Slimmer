@@ -2,7 +2,7 @@
  * 快捷回复栏 (#qr--bar) 原生跟随按钮 + 旧版 QuickReply 兼容 + 魔棒菜单 + /slimmer 斜杠命令 + 原生面板微图标
  */
 
-import { getActiveChatTarget, getSTContext, isGenerating, notify, safeAsync, safeImport } from './context.js';
+import { getActiveChatTarget, getSTContext, notify, safeAsync, safeImport } from './context.js';
 import { getEffectiveChatSlimConfig, getSettings } from './settings.js';
 
 const NATIVE_QR_SET_NAME = 'ST-Slimmer';
@@ -31,8 +31,8 @@ const QUICK_ACTION_SPECS = [
 ];
 
 let registeredHandlers = {};
-let domObserver = null;
-let domObserverExpireTimer = null;
+let lazyDrawerSyncBound = false;
+let postReadyRetryTimer = null;
 let hotkeyBound = false;
 let slashRegistered = false;
 let qrSyncInFlight = null;
@@ -45,6 +45,7 @@ let popoutHostObserver = null;
 let qrRemountScheduled = false;
 let qrGroupEl = null;
 let legacyQrMigrated = false;
+let legacyDomCleaned = false;
 const qrExecutionBridges = new WeakMap();
 
 function getStandaloneSlimmerCommand(message) {
@@ -98,10 +99,11 @@ function bindSafeButtonClick(el, handler, label = '操作失败') {
 }
 
 /**
- * 清理旧版可能残留在 DOM 中的独立按钮栏与非原生内联按钮
+ * 清理旧版可能残留在 DOM 中的独立按钮栏与非原生内联按钮（单次页面会话仅执行一次，避免每次切聊天全页扫描 DOM）
  */
 function cleanupLegacyInlineDom() {
-    if (typeof document === 'undefined') return;
+    if (legacyDomCleaned || typeof document === 'undefined') return;
+    legacyDomCleaned = true;
     document.querySelectorAll('.sts-inline-qr-btn').forEach(el => el.remove());
     document.getElementById('sts-qr-bar')?.remove();
     document.getElementById('sts-quick-actions')?.remove();
@@ -265,28 +267,27 @@ function bindQuickActionEvents() {
         await dispatchSlimmerCommand(command);
     }, '执行瘦身快捷指令异常');
 
+    const resolveTargetQuickButton = (event) => {
+        const t = event.target;
+        if (!qrGroupEl || !(t instanceof Element) || !qrGroupEl.contains(t)) return null;
+        return t.closest('[data-sts-quick-command]');
+    };
+
     // 对齐酒馆助手 @pointerdown.prevent：点击快捷栏按钮时不抢夺聊天输入框焦点，避免手机端软键盘闪退
     document.addEventListener('pointerdown', (event) => {
-        const button = event.target instanceof Element
-            ? event.target.closest(`#${STS_QR_GROUP_ID} [data-sts-quick-command]`)
-            : null;
-        if (button) event.preventDefault();
+        if (resolveTargetQuickButton(event)) event.preventDefault();
     });
 
     // 通过自身的 DOM 标记派发事件，按钮被主题重绘或克隆后仍可使用
     document.addEventListener('click', (event) => {
-        const button = event.target instanceof Element
-            ? event.target.closest(`#${STS_QR_GROUP_ID} [data-sts-quick-command]`)
-            : null;
+        const button = resolveTargetQuickButton(event);
         if (!button || button.getAttribute('aria-disabled') === 'true') return;
         triggerQuickButton(event, button);
     }, true);
 
     document.addEventListener('keydown', (event) => {
         if (event.key !== 'Enter' && event.key !== ' ') return;
-        const button = event.target instanceof Element
-            ? event.target.closest(`#${STS_QR_GROUP_ID} [data-sts-quick-command]`)
-            : null;
+        const button = resolveTargetQuickButton(event);
         if (!button || button.getAttribute('aria-disabled') === 'true') return;
         triggerQuickButton(event, button);
     }, true);
@@ -325,9 +326,18 @@ function ensureSendFormQrObserver() {
     sendFormObserver?.disconnect();
     observedSendFormEl = sendForm;
     sendFormObserver = new MutationObserver((mutations) => {
-        if (qrRemountScheduled) return;
+        if (qrRemountScheduled || !getSettings().showQrBarButtons) return;
         const shouldUpdate = mutations.some((mutation) => {
             if (mutation.type !== 'childList') return false;
+            const target = mutation.target;
+            // O(1) 忽略输入框字数统计、发送/停止按钮与第三方输入小组件的子树变动，仅关注 #send_form 与快捷回复栏容器
+            if (
+                target !== sendForm
+                && target?.id !== 'qr--bar'
+                && !target?.classList?.contains('qr--buttons')
+            ) {
+                return false;
+            }
             for (const node of mutation.addedNodes) {
                 if (!(node instanceof Element) || isOwnQrNode(node)) continue;
                 if (
@@ -342,7 +352,7 @@ function ensureSendFormQrObserver() {
                 if (!(node instanceof Element)) continue;
                 if (
                     (!isOwnQrNode(node) && (node.id === 'qr--bar' || node.classList.contains('qr--buttons')))
-                    || (node.id === STS_QR_GROUP_ID && !node.isConnected && getSettings().showQrBarButtons)
+                    || (node.id === STS_QR_GROUP_ID && !node.isConnected)
                 ) {
                     return true;
                 }
@@ -388,6 +398,11 @@ function syncPopoutHostObserver(active) {
 function unmountQuickInputActions() {
     if (typeof document === 'undefined') return;
     syncPopoutHostObserver(false);
+    if (sendFormObserver) {
+        sendFormObserver.disconnect();
+        sendFormObserver = null;
+        observedSendFormEl = null;
+    }
     const group = document.getElementById(STS_QR_GROUP_ID) || qrGroupEl;
     const parent = group?.parentElement;
     group?.remove();
@@ -541,17 +556,15 @@ function mountQuickInputActions() {
 
 /** 迁移旧版自动创建的快捷回复；保留集合和用户自行加入的脚本。 */
 async function syncNativeQuickReplySet(force = false) {
-    cleanupLegacyInlineDom();
-    mountQuickInputActions();
     if (legacyQrMigrated && !force) return;
     const qrApi = globalThis.quickReplyApi;
     if (typeof qrApi?.getSetByName !== 'function') {
-        if (qrWaitAttempts < 5 && !qrWaitTimer) {
+        if (qrWaitAttempts < 4 && !qrWaitTimer) {
             qrWaitAttempts++;
             qrWaitTimer = setTimeout(() => {
                 qrWaitTimer = null;
-                refreshQuickInputBarButtons();
-            }, qrWaitAttempts * 650);
+                syncNativeQuickReplySet(false).catch(() => {});
+            }, qrWaitAttempts * 800);
         }
         return;
     }
@@ -584,6 +597,7 @@ export function refreshQuickInputBarButtons(force = false) {
     mountQuickInputActions();
     syncMagicWandMenuEntry();
 
+    if (legacyQrMigrated && !force) return;
     const pending = (qrSyncInFlight || Promise.resolve())
         .then(() => syncNativeQuickReplySet(force))
         .catch(err => console.warn('[ST-Slimmer] 同步原生快捷回复异常:', err))
@@ -660,65 +674,62 @@ const MICRO_BUTTON_IDS = [
     ['showThemeMicroBtn', 'sts-micro-theme-btn'],
 ];
 
-function areAllEnabledAnchorsMounted() {
-    if (!wandNodes?.home?.isConnected) return false;
+export function areAllMicroButtonsMounted() {
     const settings = getSettings();
-    if (settings.showQrBarButtons && !document.getElementById(STS_QR_GROUP_ID)?.isConnected) return false;
     for (const [key, id] of MICRO_BUTTON_IDS) {
         if (settings[key] && !document.getElementById(id)?.isConnected) return false;
     }
     return true;
 }
 
-function disconnectAnchorObserver() {
-    if (domObserverExpireTimer) {
-        clearTimeout(domObserverExpireTimer);
-        domObserverExpireTimer = null;
-    }
-    if (domObserver) {
-        domObserver.disconnect();
-        domObserver = null;
-    }
+function areAllEnabledAnchorsMounted() {
+    if (!wandNodes?.home?.isConnected) return false;
+    const settings = getSettings();
+    if (settings.showQrBarButtons && !document.getElementById(STS_QR_GROUP_ID)?.isConnected) return false;
+    return areAllMicroButtonsMounted();
 }
 
-function ensureAnchorObserver() {
-    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined' || !document.body) return;
-    if (areAllEnabledAnchorsMounted()) {
-        disconnectAnchorObserver();
-        return;
-    }
-    if (!domObserver) {
-        let scheduled = false;
-        domObserver = new MutationObserver(() => {
-            if (scheduled) return;
-            if (areAllEnabledAnchorsMounted()) {
-                disconnectAnchorObserver();
-                return;
-            }
-            if (isGenerating()) return;
-            scheduled = true;
-            setTimeout(() => {
-                scheduled = false;
-                if (areAllEnabledAnchorsMounted()) {
-                    disconnectAnchorObserver();
-                    return;
-                }
-                if (isGenerating()) return;
-                try {
-                    if (!slashRegistered) registerSlashCommands();
-                    syncMagicWandMenuEntry();
-                    mountQuickInputActions();
-                    syncContextualMicroButtons();
-                } catch (err) {
-                    console.warn('[ST-Slimmer] 微图标同步异常:', err);
-                }
-            }, 800);
-        });
-        domObserver.observe(document.body, { childList: true, subtree: true });
-    }
-    // 兜底自动断连：最多监听 20 秒即彻底释放 MutationObserver，绝不在长会话中常驻监听 DOM 变动
-    clearTimeout(domObserverExpireTimer);
-    domObserverExpireTimer = setTimeout(disconnectAnchorObserver, 20000);
+/**
+ * 零 document.body MutationObserver 懒补挂方案（对齐酒馆原生面板生命周期）：
+ * 1. 所有核心面板在 APP_READY 时已加载就绪，APP_READY 后仅在空闲时补检一次以兼容晚加载美化脚本；
+ * 2. 若个别面板（如内置正则被禁用后又开启、或动态顶栏折叠抽屉）尚未挂载，在用户点开顶栏抽屉时按需补挂，
+ *    彻底杜绝在聊天渲染/切卡期间对 document.body 开启 subtree:true 全局 DOM 监听！
+ */
+function bindLazyDrawerAnchorSyncOnce() {
+    if (lazyDrawerSyncBound || typeof document === 'undefined') return;
+    lazyDrawerSyncBound = true;
+    document.addEventListener('click', (e) => {
+        if (areAllEnabledAnchorsMounted()) return;
+        const t = e.target;
+        if (!(t instanceof Element)) return;
+        const topHolder = document.getElementById('top-settings-holder');
+        if (!topHolder || !topHolder.contains(t)) return;
+        if (t.closest('.drawer-toggle, .inline-drawer-toggle')) {
+            requestAnimationFrame(() => {
+                syncMagicWandMenuEntry();
+                syncContextualMicroButtons();
+            });
+        }
+    });
+}
+
+export function schedulePostReadyAnchorSync() {
+    clearTimeout(postReadyRetryTimer);
+    postReadyRetryTimer = setTimeout(() => {
+        postReadyRetryTimer = null;
+        if (areAllEnabledAnchorsMounted()) return;
+        const run = () => {
+            if (!slashRegistered) registerSlashCommands();
+            syncMagicWandMenuEntry();
+            mountQuickInputActions();
+            syncContextualMicroButtons();
+        };
+        if (typeof globalThis.requestIdleCallback === 'function') {
+            globalThis.requestIdleCallback(run, { timeout: 1500 });
+        } else {
+            run();
+        }
+    }, 1200);
 }
 
 /**
@@ -773,12 +784,6 @@ export function syncContextualMicroButtons() {
         title: '美化主题清理与体检',
         onClick: () => registeredHandlers.openThemeCleanup?.(),
     });
-
-    if (areAllEnabledAnchorsMounted()) {
-        disconnectAnchorObserver();
-    } else if (hotkeyBound) {
-        ensureAnchorObserver();
-    }
 }
 
 function matchHotkeyString(event, hotkeySpec) {
@@ -819,10 +824,10 @@ export function formatHotkeyFromEvent(e) {
 export function initShortcutsAndMicroButtons(handlers) {
     registeredHandlers = handlers || {};
     bindQrEnableWatchOnce();
+    bindLazyDrawerAnchorSyncOnce();
     registerSlashCommands();
     refreshQuickInputBarButtons(false);
     syncContextualMicroButtons();
-    ensureAnchorObserver();
 
     if (hotkeyBound) return;
     hotkeyBound = true;

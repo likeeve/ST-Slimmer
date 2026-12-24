@@ -112,6 +112,7 @@
     outline: none;
 }
 
+/* 内层排版容器：独立于外层 .inline-drawer-content，避免 display:flex 覆盖酒馆原生默认折叠的 display:none 及 slideToggle 内联 display:block */
 .sts-drawer-content {
     display: flex;
     flex-direction: column;
@@ -701,7 +702,7 @@
 }
 
 .sts-modal-footer:empty,
-.sts-modal-footer:not(:has(:not(.sts-slot-contents):not([style*="contents"]))) {
+.sts-modal-footer:has(> .sts-slot-contents:empty):not(:has(> :not(.sts-slot-contents))) {
     display: none;
 }
 
@@ -988,6 +989,134 @@
         calc(100% - 9.5px) 52%;
     background-size: 4.5px 4.5px, 4.5px 4.5px;
     background-repeat: no-repeat;
+}
+
+.sts-custom-select {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-start;
+    text-align: left;
+    line-height: 1.3;
+    user-select: none;
+    touch-action: manipulation;
+    transition: border-color 0.08s, background-color 0.08s !important;
+}
+
+.sts-custom-select:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.sts-custom-select.is-open {
+    border-color: var(--sts-accent-line);
+    box-shadow: 0 0 0 3px var(--sts-accent-soft);
+}
+
+.sts-select-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+/* 自研轻量下拉菜单浮层（挂载在 .sts-modal-overlay 内，免疫第三方 <select> 劫持与移动端闪屏） */
+.sts-select-popover {
+    position: absolute;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--sts-bg-raised, var(--sts-bg-solid));
+    color: var(--sts-text);
+    border: 1px solid var(--sts-border);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), 0 2px 8px rgba(0, 0, 0, 0.18);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    box-sizing: border-box;
+    animation: none !important;
+    transition: none !important;
+}
+
+.sts-select-popover.is-fixed-fallback {
+    position: fixed;
+    z-index: 2147483500;
+}
+
+.sts-select-option {
+    -webkit-appearance: none;
+    appearance: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--sts-text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    text-align: left;
+    text-shadow: none;
+    cursor: pointer;
+    user-select: none;
+    touch-action: manipulation;
+    transition: background-color 0.08s, color 0.08s !important;
+}
+
+.sts-select-option:hover,
+.sts-select-option:focus-visible {
+    background: var(--sts-surface-hover);
+    outline: none;
+}
+
+.sts-select-option.is-selected {
+    background: var(--sts-accent-soft);
+    color: var(--sts-accent);
+    font-weight: 650;
+}
+
+.sts-select-option.is-warn {
+    color: var(--sts-warn);
+}
+
+.sts-select-option.is-good {
+    color: var(--sts-good);
+}
+
+.sts-select-option.is-danger {
+    color: var(--sts-danger);
+}
+
+.sts-select-option.is-warn.is-selected { background: var(--sts-warn-bg); }
+.sts-select-option.is-good.is-selected { background: var(--sts-good-bg); }
+.sts-select-option.is-danger.is-selected { background: var(--sts-danger-bg); }
+
+.sts-select-option-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.sts-select-check {
+    font-size: 11px;
+    opacity: 0;
+    flex-shrink: 0;
+}
+
+.sts-select-option.is-selected .sts-select-check {
+    opacity: 1;
 }
 
 /* 紧凑步进器 [-][input][+] */
@@ -1583,6 +1712,177 @@
     overflow-y: auto;
 }
 
+/* 自动检出标签快捷胶囊区 */
+.sts-discovered-tags {
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px dashed var(--sts-border-soft);
+}
+
+.sts-discovered-tags-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+/* 单框原位标红裁剪预览 & 楼层源码查看器 */
+.sts-inspector-wrap {
+    margin-top: 2px;
+}
+
+.sts-inspector {
+    border: 1px solid var(--sts-border-soft);
+    border-radius: 11px;
+    background: var(--sts-surface);
+    overflow: hidden;
+}
+
+.sts-inspector[hidden] {
+    display: none !important;
+}
+
+.sts-inspector-summary {
+    padding: 9px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--sts-text);
+    cursor: pointer;
+    user-select: none;
+}
+
+.sts-inspector-body {
+    padding: 0 12px 11px;
+}
+
+.sts-inspector-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    margin-bottom: 7px;
+}
+
+.sts-inspector-arch-select {
+    flex: 1 1 180px;
+    min-width: 140px;
+    min-height: 29px;
+    padding-block: 3px;
+    font-size: 12px;
+}
+
+.sts-inspector-pager {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+
+.sts-inspector-pager[hidden] {
+    display: none !important;
+}
+
+.sts-inspector-nav-btn {
+    min-width: 28px;
+    padding: 2px 7px;
+}
+
+.sts-inspector-floor-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--sts-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.sts-inspector-mode-btn {
+    margin-left: auto;
+}
+
+.sts-inspector-mode-btn[hidden] {
+    display: none !important;
+}
+
+.sts-inspector-notes {
+    margin-bottom: 6px;
+    padding: 5px 9px;
+    border-radius: 7px;
+    background: var(--sts-accent-soft);
+    border-left: 3px solid var(--sts-accent-line);
+    color: var(--sts-text);
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.sts-inspector-notes[hidden] {
+    display: none !important;
+}
+
+.sts-inspector-pre {
+    margin: 0;
+    max-height: 205px;
+    user-select: text;
+}
+
+.sts-diff-unchanged-tip {
+    margin-bottom: 6px;
+    font-size: 12px;
+    color: var(--sts-muted);
+}
+
+.sts-diff-cut {
+    background: var(--sts-danger-bg);
+    color: var(--sts-danger);
+    text-decoration: line-through;
+    text-decoration-color: color-mix(in srgb, var(--sts-danger) 68%, transparent);
+    border-radius: 4px;
+    padding: 1px 3px;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+}
+
+.sts-diff-cut-more,
+.sts-diff-fold {
+    -webkit-appearance: none;
+    appearance: none;
+    display: inline-block;
+    margin: 1px 4px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font: inherit;
+    font-size: 11.5px;
+    line-height: 1.45;
+    text-decoration: none !important;
+    cursor: pointer;
+    vertical-align: baseline;
+    user-select: none;
+}
+
+.sts-diff-cut-more {
+    border: 1px solid color-mix(in srgb, var(--sts-danger) 45%, transparent);
+    background: var(--sts-bg-solid, var(--sts-bg));
+    color: var(--sts-danger);
+    font-weight: 600;
+}
+
+.sts-diff-cut-more:hover {
+    background: var(--sts-danger);
+    color: var(--sts-on-accent);
+}
+
+.sts-diff-fold {
+    border: 1px dashed var(--sts-border);
+    background: var(--sts-surface-hover);
+    color: var(--sts-muted);
+}
+
+.sts-diff-fold:hover {
+    color: var(--sts-text);
+    border-color: var(--sts-accent-line);
+}
+
 /* ==========================================================================
    7. 提示条（自动带左侧图标，文本无需再加 emoji）
    ========================================================================== */
@@ -1694,9 +1994,12 @@
 }
 
 .sts-modal code {
-    padding: 0 5px;
+    padding: 1px 5px;
     border-radius: 5px;
-    background: color-mix(in srgb, var(--sts-text) 9%, transparent);
+    background: color-mix(in srgb, var(--sts-text) 8%, transparent);
+    border: 1px solid var(--sts-border-soft);
+    color: var(--sts-text);
+    text-shadow: none;
     font-size: 0.9em;
 }
 
@@ -2450,11 +2753,17 @@
 }
 
 @media (max-width: 600px) {
-    /* iOS Safari 输入框字号 >= 16px 才不会点击时强制放大整个网页 */
-    .sts-input,
-    .sts-select {
+    /* iOS Safari 输入框字号 >= 16px 才不会点击时强制放大整个网页；自研 button 下拉无需放大字号 */
+    .sts-input {
         font-size: 16px;
         min-height: 36px;
+    }
+    .sts-select {
+        min-height: 35px;
+    }
+    .sts-select-option {
+        min-height: 38px;
+        font-size: 13.5px;
     }
     .sts-stepper-input {
         font-size: 16px;
@@ -2501,14 +2810,28 @@
     }
 }
 
-/* 快捷回复栏原生融合：隐藏旧版残留的自动生成 QR 项，真实按钮以 .qr--buttons / .qr--button 直接挂载进 #qr--bar */
-.sts-direct-quick-actions .qr--button:not([data-sts-quick-command])[title="/slimmer"],
-.sts-direct-quick-actions .qr--button:not([data-sts-quick-command])[title="/slimmer chat"],
-.sts-direct-quick-actions .qr--button:not([data-sts-quick-command])[title="/slimmer txt"],
-.sts-direct-quick-actions .qr--button:not([data-sts-quick-command])[title="打开酒馆瘦身总控台与全馆聊天管理"],
-.sts-direct-quick-actions .qr--button:not([data-sts-quick-command])[title="当前会话瘦身"],
-.sts-direct-quick-actions .qr--button:not([data-sts-quick-command])[title="导出纯净小说 TXT"],
-.sts-direct-quick-actions .qr--button:not([data-sts-quick-command])[title^="当前会话瘦身（自动滑动裁剪"] { display: none !important; }
+/* 快捷回复栏原生融合：精准限定在 #qr--bar / #qr--popout 容器内隐藏旧版残留 QR 项，避免全局后代选择器在聊天渲染期反复回溯 */
+.sts-direct-quick-actions :is(#qr--bar, #qr--popout) .qr--button:not([data-sts-quick-command]):is(
+    [title="/slimmer"],
+    [title="/slimmer chat"],
+    [title="/slimmer txt"],
+    [title="打开酒馆瘦身总控台与全馆聊天管理"],
+    [title="当前会话瘦身"],
+    [title="导出纯净小说 TXT"],
+    [title^="当前会话瘦身（自动滑动裁剪"]
+) { display: none !important; }
+
+/* 扩展抽屉「检查更新」按钮的新版本小红点标记 */
+.sts-update-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--sts-good, #259c6e);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--sts-good, #259c6e) 26%, transparent);
+    flex-shrink: 0;
+}
+.sts-update-dot[hidden] { display: none !important; }
 .sts-qr-buttons {
     display: flex;
     flex-wrap: wrap;

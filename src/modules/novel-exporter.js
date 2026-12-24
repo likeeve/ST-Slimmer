@@ -22,7 +22,7 @@ import {
     getSettings,
     saveSettings,
 } from '../core/settings.js';
-import { createHelpTipToggle, openModal } from '../core/ui-modal.js';
+import { createCustomSelect, createHelpTipToggle, openModal } from '../core/ui-modal.js';
 import {
     BUILTIN_STORY_TAGS,
     RANGE_TRIM_HELP_HTML,
@@ -448,13 +448,6 @@ export function convertMessagesToNovelTxtWithReport(messages, exportConfig = DEF
 }
 
 /**
- * 将消息列表转换为纯净小说阅读器 TXT 全文
- */
-export function convertMessagesToNovelTxt(messages, exportConfig = DEFAULT_TXT_EXPORT_CONFIG, trimRuleConfig = null, meta = {}) {
-    return convertMessagesToNovelTxtWithReport(messages, exportConfig, trimRuleConfig, meta).text;
-}
-
-/**
  * 原地渲染纯净小说 TXT 导出设置与实时预览视图
  */
 export async function renderNovelExportView(body, footer, { externalTarget = null, onBack = null } = {}) {
@@ -574,21 +567,17 @@ export async function renderNovelExportView(body, footer, { externalTarget = nul
     optRow.style.marginTop = '10px';
 
     const makeSelect = (labelText, key, pairs) => {
-        const wrap = document.createElement('label');
+        const wrap = document.createElement('div');
         wrap.className = 'sts-field';
         const sp = document.createElement('span');
         sp.className = 'sts-field-label';
         sp.textContent = labelText;
-        const sel = document.createElement('select');
-        sel.className = 'sts-select';
-        for (const [v, t] of pairs) {
-            const o = document.createElement('option');
-            o.value = v;
-            o.textContent = t;
-            if (cfg[key] === v) o.selected = true;
-            sel.appendChild(o);
-        }
-        sel.onchange = () => { cfg[key] = sel.value; saveCfg(); };
+        const sel = createCustomSelect({
+            options: pairs,
+            value: cfg[key],
+            onChange: (val) => { cfg[key] = val; saveCfg(); },
+        });
+        sp.onclick = () => { if (!sel.disabled) sel.click(); };
         wrap.append(sp, sel);
         optRow.appendChild(wrap);
     };

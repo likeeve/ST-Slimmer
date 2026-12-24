@@ -7,8 +7,6 @@
 export const EXTENSION_ID = 'ST-Slimmer';
 export const EXTENSION_DISPLAY_NAME = '酒馆瘦身管家';
 
-const encoder = new TextEncoder();
-
 /**
  * 安全获取 SillyTavern 官方上下文对象
  */
@@ -237,10 +235,31 @@ export function safeDecodeURIComponent(str) {
 }
 
 /**
- * 计算 UTF-8 字节体积并格式化
+ * 零堆分配计算 UTF-8 字节体积并格式化（与 TextEncoder.encode(s).byteLength 逐字节一致，消除海量扫描时的 Uint8Array GC 抖动）
  */
 export function byteLength(str) {
-    return encoder.encode(String(str ?? '')).byteLength;
+    const s = typeof str === 'string' ? str : String(str ?? '');
+    const len = s.length;
+    let bytes = 0;
+    for (let i = 0; i < len; i++) {
+        const code = s.charCodeAt(i);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+            const next = s.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 4;
+                i++;
+            } else {
+                bytes += 3;
+            }
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
 }
 
 export function formatBytes(bytes) {

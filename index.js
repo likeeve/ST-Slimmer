@@ -20,9 +20,11 @@ import {
     shouldAutoShowGuide,
 } from './src/core/settings.js';
 import {
+    areAllMicroButtonsMounted,
     formatHotkeyFromEvent,
     initShortcutsAndMicroButtons,
     refreshQuickInputBarButtons,
+    schedulePostReadyAnchorSync,
     syncContextualMicroButtons,
 } from './src/core/shortcuts.js';
 
@@ -106,6 +108,7 @@ const DRAWER_TOGGLE_GROUPS = [
             ['promptWorldOnCharDelete', '删卡清世界书', 'fa-link-slash', '删除角色时询问是否顺带删除其独占绑定的世界书'],
             ['silentRegexGuard', '异常正则检测', 'fa-code', '切换预设后静默检测失效 / 高危正则'],
             ['startupPluginSelfCheck', '启动冲突自检', 'fa-stethoscope', '启动时检测与本插件功能重叠的扩展'],
+            ['autoUpdateCheck', '新版本提醒', 'fa-bell', '检测到新版本发布时自动弹窗提醒（免梯子可用）'],
         ],
     },
 ];
@@ -219,20 +222,22 @@ function mountExtensionSettingsDrawer() {
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </span>
         </div>
-        <div class="inline-drawer-content sts-drawer-content">
-            <div class="sts-drawer-actions">
-                <button type="button" id="sts-open-dashboard-btn" class="menu_button sts-drawer-main-btn" title="聊天存档、角色、世界书、预设、正则、美化、缓存与插件的统一管理入口">
-                    <i class="fa-solid fa-gauge-high"></i><span>打开总控台</span>
-                </button>
-                <button type="button" id="sts-open-doctor-btn" class="menu_button sts-drawer-sub-btn">
-                    <i class="fa-solid fa-stethoscope"></i><span>插件体检</span>
-                </button>
-                <button type="button" id="sts-check-update-btn" class="menu_button sts-drawer-sub-btn">
-                    <i class="fa-solid fa-arrows-rotate"></i><span>检查更新</span>
-                </button>
+        <div class="inline-drawer-content">
+            <div class="sts-drawer-content">
+                <div class="sts-drawer-actions">
+                    <button type="button" id="sts-open-dashboard-btn" class="menu_button sts-drawer-main-btn" title="聊天存档、角色、世界书、预设、正则、美化、缓存与插件的统一管理入口">
+                        <i class="fa-solid fa-gauge-high"></i><span>打开总控台</span>
+                    </button>
+                    <button type="button" id="sts-open-doctor-btn" class="menu_button sts-drawer-sub-btn">
+                        <i class="fa-solid fa-stethoscope"></i><span>插件体检</span>
+                    </button>
+                    <button type="button" id="sts-check-update-btn" class="menu_button sts-drawer-sub-btn">
+                        <i class="fa-solid fa-arrows-rotate"></i><span>检查更新</span>
+                    </button>
+                </div>
+                ${groupsHtml}
+                ${hotkeysHtml}
             </div>
-            ${groupsHtml}
-            ${hotkeysHtml}
         </div>
     `;
 
@@ -251,8 +256,8 @@ function mountExtensionSettingsDrawer() {
         icon?.classList.add('fa-spin');
         if (label) label.textContent = '检查中…';
         try {
-            const { checkAndUpdateSelfExtension } = await import('./src/modules/plugin-doctor.js');
-            await checkAndUpdateSelfExtension();
+            const { checkAndUpdateSelfManual } = await import('./src/core/updater.js');
+            await checkAndUpdateSelfManual();
         } finally {
             checkingUpdate = false;
             icon?.classList.remove('fa-spin');
@@ -316,20 +321,33 @@ function bindTavernEvents() {
     const et = ctx?.event_types || ctx?.eventTypes || {};
     if (!es || typeof es.on !== 'function') return;
 
-    const syncBars = safeAsync(async () => {
+    const onChatChanged = safeAsync(async () => {
         await refreshQuickInputBarButtons(false);
-        syncContextualMicroButtons();
+        if (!areAllMicroButtonsMounted()) syncContextualMicroButtons();
     }, '更新快捷栏状态异常');
 
-    if (et.CHAT_CHANGED) es.on(et.CHAT_CHANGED, syncBars);
-    if (et.APP_READY) es.on(et.APP_READY, syncBars);
+    const onAppReady = safeAsync(async () => {
+        await refreshQuickInputBarButtons(false);
+        syncContextualMicroButtons();
+        schedulePostReadyAnchorSync();
+    }, '初始化快捷栏状态异常');
+
+    if (et.CHAT_CHANGED) es.on(et.CHAT_CHANGED, onChatChanged);
+    if (et.APP_READY) es.on(et.APP_READY, onAppReady);
 
     // 馆内发生新建/删除聊天或角色变更时，自动使总控台存档扫描缓存失效
     for (const k of ['CHAT_CREATED', 'CHAT_DELETED', 'GROUP_CHAT_CREATED', 'GROUP_CHAT_DELETED', 'CHARACTER_DELETED']) {
         if (et[k]) es.on(et[k], bumpArchiveCacheEpoch);
     }
 
-    // 生成结束后延迟检查自动滑动裁剪；仅当本卡或全局确实开启自动裁剪时才按需加载裁剪模块
+    // 生成结束后延迟检查自动滑动裁剪；未开启任何自动裁剪时在事件入口直接 O(1) 短路，零定时器开销
+    const hasAnyAutoTrimConfigured = () => {
+        const s = getSettings();
+        if (s.autoTrimGlobalEnabled) return true;
+        const profiles = s.characterProfiles;
+        if (!profiles || typeof profiles !== 'object') return false;
+        return Object.values(profiles).some(p => p?.autoMode === 'on');
+    };
     const runAutoTrim = safeAsync(async () => {
         const active = getActiveChatTarget();
         if (!active || !getEffectiveChatSlimConfig(active.profileKey).autoEnabled) return;
@@ -338,6 +356,7 @@ function bindTavernEvents() {
     }, '自动滑动裁剪检查异常');
     let autoTrimTimer = null;
     const scheduleAutoTrim = () => {
+        if (!hasAnyAutoTrimConfigured()) return;
         clearTimeout(autoTrimTimer);
         autoTrimTimer = setTimeout(runAutoTrim, 400);
     };
@@ -424,6 +443,8 @@ export function cleanSlimmerExtensionData() {
                 'st_slimmer_theme_url_cache_v1',
                 'st_slimmer_url_hash_cache_v2',
                 'st_slimmer_asset_baselines_v1',
+                'st_slimmer_update_notified_ref_v1',
+                'st_slimmer_update_skipped_ref_v1',
             ]) {
                 ls.removeItem(k);
             }
@@ -432,7 +453,7 @@ export function cleanSlimmerExtensionData() {
 }
 
 /**
- * 启动后的弹窗编排：使用空闲时机延后执行冲突自检，绝不与酒馆首屏渲染争抢带宽和主线程
+ * 启动后的弹窗编排：使用空闲时机延后执行冲突自检与免梯新版本检测，绝不与酒馆首屏渲染争抢带宽和主线程
  */
 function scheduleStartupPopups() {
     const runIdle = (fn, delayMs) => {
@@ -444,11 +465,17 @@ function scheduleStartupPopups() {
             }
         }, delayMs);
     };
+    const runUpdateCheck = safeAsync(async () => {
+        const { installAutoUpdateCheckLifecycle, runSilentAutoUpdateCheck } = await import('./src/core/updater.js');
+        installAutoUpdateCheckLifecycle();
+        await runSilentAutoUpdateCheck();
+    }, '后台更新检查异常');
     const runSelfCheck = safeAsync(async () => {
-        if (!getSettings().startupPluginSelfCheck) return;
-        if (!(await hasPotentialSelfConflictInMemory())) return;
-        const { runStartupPluginSelfCheck } = await import('./src/modules/plugin-doctor.js');
-        await runStartupPluginSelfCheck();
+        if (getSettings().startupPluginSelfCheck && (await hasPotentialSelfConflictInMemory())) {
+            const { runStartupPluginSelfCheck } = await import('./src/modules/plugin-doctor.js');
+            await runStartupPluginSelfCheck();
+        }
+        runIdle(runUpdateCheck, 1800);
     }, '启动插件自检异常');
 
     if (shouldAutoShowGuide()) {

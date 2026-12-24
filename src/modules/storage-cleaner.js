@@ -29,6 +29,7 @@ import {
 import {
     confirmModal,
     createFrameYielder,
+    createHelpTipToggle,
     openModal,
     renderManualScanStandby,
     renderMultiDeleteView,
@@ -392,9 +393,9 @@ async function scanSettingsBloat({ onProgress = null, shouldAbort = null } = {})
                 items.push({
                     id: `orphan_ext_${key}`,
                     name: `疑似已卸载插件残留配置：${key}`,
-                    sub: `经 JS 源码反查无任何现存扩展（含已禁用扩展）认领 · ${preview} · 默认上锁保护`,
+                    sub: `当前已装插件都没用到它（可能是以前卸载插件留下的） · ${preview} · 默认上锁保护`,
                     badges: [
-                        { text: '源码无认领 · 默认加锁', type: 'warn' },
+                        { text: '无插件认领 · 默认加锁', type: 'warn' },
                     ],
                     inUse: true,
                     bytes,
@@ -1183,7 +1184,7 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                         kind: 'ls',
                         rawKey: key,
                         name: `[localStorage] ${key}`,
-                        sub: `经 JS 源码反查无任何已装扩展认领 · 预览：${preview}`,
+                        sub: `当前已装插件都没用到它 · 预览：${preview}`,
                         badges: [
                             { text: '疑似卸载残留 · 默认加锁', type: 'warn' },
                         ],
@@ -1254,7 +1255,7 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                         kind: 'idb',
                         rawKey: dbName,
                         name: `[IndexedDB] ${dbName}`,
-                        sub: '经 JS 源码反查无任何已装扩展认领的独立 IndexedDB 数据库（确认已卸载对应插件后再解锁删除）',
+                        sub: '当前已装插件都没用到这个独立数据库（确认以前卸载过对应插件后再解锁删除）',
                         badges: [
                             { text: '疑似卸载残留库 · 默认加锁', type: 'warn' },
                             { text: `IndexedDB v${db.version || 1}` },
@@ -1410,10 +1411,26 @@ export async function renderStorageCleanerView(bodyEl, footerEl, { initialSubTab
     bodyEl.replaceChildren();
     footerEl.replaceChildren();
 
+    const topBar = document.createElement('div');
+    topBar.className = 'sts-row';
+    topBar.style.cssText = 'justify-content:space-between;align-items:center;gap:6px;margin:0 0 8px;';
+
     const navBar = document.createElement('div');
     navBar.className = 'sts-tabs';
+    navBar.style.cssText = 'margin-bottom:0;flex:1 1 auto;';
+
+    const STORAGE_HELP_BY_TAB = {
+        settings: '清理角色或插件删掉后留在酒馆总设置里的死记录。标绿色的<b>确定性残留</b>放心删；不确定或疑似旧插件留下的已默认上锁。',
+        browser: '浏览器给酒馆网页的小抽屉总共只有约 5MB，塞满会报错存不上设置。<b>安全缓存</b>删了会自动重建，放心清；在用和疑似旧残留默认上锁。',
+        maid: '清理酒馆自动攒下的旧聊天快照和失效缩略图（完全不影响当前聊天）。未登记图片与遗留旧聊天默认上锁防误删。',
+        qr: '正在挂载或被子菜单调用的快捷回复已自动上锁，闲置不用的可以勾选清理。',
+        backgrounds: '当前正在用的背景图已自动上锁；动态视频背景通常很占空间，不用的可以清理。',
+    };
+    const { btn: storageHelpBtn, panel: storageHelpPanel } = createHelpTipToggle(STORAGE_HELP_BY_TAB[subTab] || STORAGE_HELP_BY_TAB.settings);
+    topBar.append(navBar, storageHelpBtn);
+
     const subContent = document.createElement('div');
-    bodyEl.append(navBar, subContent);
+    bodyEl.append(topBar, storageHelpPanel, subContent);
 
     const tabs = [
         ['settings', '设置档瘦身'],
@@ -1432,6 +1449,7 @@ export async function renderStorageCleanerView(bodyEl, footerEl, { initialSubTab
         for (const btn of navBar.children) {
             btn.classList.toggle('active', btn.dataset.tab === subTab);
         }
+        storageHelpPanel.innerHTML = STORAGE_HELP_BY_TAB[subTab] || STORAGE_HELP_BY_TAB.settings;
 
         const slotBody = document.createElement('div');
         const slotFooter = document.createElement('div');

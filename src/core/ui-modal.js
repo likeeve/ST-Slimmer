@@ -250,6 +250,18 @@ function syncOverlayViewportRect(overlay) {
     const targetLeft = vv?.offsetLeft || 0;
     const targetTop = vv?.offsetTop || 0;
 
+    // 快速无损短路：若当前遮罩已精确对齐可视视口，完全跳过样式重写与二次同步重排（消除移动端点击时的合成层抖动闪屏）
+    const curRect = overlay.getBoundingClientRect();
+    if (
+        curRect.width > 0 && curRect.height > 0
+        && Math.abs(curRect.width - vw) <= 1
+        && Math.abs(curRect.height - vh) <= 1
+        && Math.abs(curRect.left - targetLeft) <= 0.6
+        && Math.abs(curRect.top - targetTop) <= 0.6
+    ) {
+        return;
+    }
+
     overlay.style.setProperty('top', '0px', 'important');
     overlay.style.setProperty('left', '0px', 'important');
     overlay.style.setProperty('right', 'auto', 'important');
@@ -285,8 +297,21 @@ const openOverlays = new Set();
 const activeModalsById = new Map();
 const overlayCloseMap = new WeakMap();
 let globalViewportRafId = 0;
+let activeSelectPopover = null;
+
+export function closeActiveSelectPopover(restoreFocus = false) {
+    if (!activeSelectPopover) return false;
+    const cur = activeSelectPopover;
+    activeSelectPopover = null;
+    cur.cleanup();
+    if (restoreFocus) {
+        try { cur.triggerBtn?.focus({ preventScroll: true }); } catch {}
+    }
+    return true;
+}
 
 function scheduleAllViewportsSync() {
+    if (activeSelectPopover) closeActiveSelectPopover(false);
     if (globalViewportRafId || !openOverlays.size) return;
     globalViewportRafId = requestAnimationFrame(() => {
         globalViewportRafId = 0;
@@ -298,7 +323,14 @@ function scheduleAllViewportsSync() {
 }
 
 function onGlobalModalKeyDown(e) {
-    if (e.key !== 'Escape' || !openOverlays.size) return;
+    if (e.key !== 'Escape') return;
+    if (activeSelectPopover) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        closeActiveSelectPopover(true);
+        return;
+    }
+    if (!openOverlays.size) return;
     const allOverlays = document.querySelectorAll('.sts-modal-overlay:not(.sts-overlay-tryon-hidden)');
     if (!allOverlays.length) return;
     const topOverlay = allOverlays[allOverlays.length - 1];
@@ -324,6 +356,9 @@ function trackOpenOverlay(overlay, closeFn) {
 }
 
 function untrackOpenOverlay(overlay) {
+    if (activeSelectPopover?.hostOverlay === overlay) {
+        closeActiveSelectPopover(false);
+    }
     openOverlays.delete(overlay);
     overlayCloseMap.delete(overlay);
     if (openOverlays.size === 0 && typeof window !== 'undefined') {
@@ -437,6 +472,16 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
     // 严格防止触发按钮的合成 click 穿透误触背景秒关：必须 pointerdown 起点也是 overlay 且超过 180ms 保护期
     let pointerDownOnBackdrop = false;
     overlay.addEventListener('pointerdown', (e) => {
+        if (
+            activeSelectPopover
+            && !activeSelectPopover.popoverEl.contains(e.target)
+            && !activeSelectPopover.triggerBtn.contains(e.target)
+        ) {
+            closeActiveSelectPopover(false);
+            pointerDownOnBackdrop = false;
+            e.stopPropagation();
+            return;
+        }
         pointerDownOnBackdrop = (e.target === overlay);
         e.stopPropagation();
     });
@@ -613,6 +658,292 @@ export function createNumberStepper({ value = 0, min = 0, max = 999999, step = 1
     };
 }
 
+function normalizeCustomSelectOption(raw) {
+    if (Array.isArray(raw)) {
+        return {
+            value: String(raw[0] ?? ''),
+            label: String(raw[1] ?? ''),
+            tone: raw[2] ? String(raw[2]) : '',
+            menuLabel: raw[3] ?? null,
+        };
+    }
+    if (raw && typeof raw === 'object') {
+        return {
+            value: String(raw.value ?? ''),
+            label: String(raw.label ?? ''),
+            tone: raw.tone ? String(raw.tone) : '',
+            menuLabel: raw.menuLabel ?? null,
+        };
+    }
+    return { value: String(raw ?? ''), label: String(raw ?? ''), tone: '', menuLabel: null };
+}
+
+/**
+ * 构建零 <select> 标签的自研轻量下拉选择器：
+ * - 彻底绕开第三方下拉框美化脚本对 <select> 的全局劫持（避免浮层被挂到 body 低层级导致弹窗内点不动、关窗后错位残留）
+ * - 彻底消除移动端 WebView 唤起原生系统 <select> 时的合成层重算闪屏
+ * - 菜单直接挂载于当前弹窗遮罩层内，继承自适应主题配色并支持上下自动翻转与滚动即收起
+ */
+export function createCustomSelect({
+    options = [],
+    value,
+    className = '',
+    title = '',
+    onChange = null,
+} = {}) {
+    let optList = (Array.isArray(options) ? options : []).map(normalizeCustomSelectOption);
+    let currentVal = (() => {
+        const initStr = value !== undefined ? String(value) : '';
+        if (optList.some(o => o.value === initStr)) return initStr;
+        return optList[0]?.value ?? '';
+    })();
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = ['sts-select', 'sts-custom-select', className].filter(Boolean).join(' ');
+    btn.setAttribute('aria-haspopup', 'listbox');
+    btn.setAttribute('aria-expanded', 'false');
+    if (title) btn.title = title;
+
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'sts-select-label';
+    btn.appendChild(labelSpan);
+
+    const syncButtonText = () => {
+        const hit = optList.find(o => o.value === currentVal) || optList[0];
+        if (hit && currentVal !== hit.value && !optList.some(o => o.value === currentVal)) {
+            currentVal = hit.value;
+        }
+        labelSpan.textContent = hit ? hit.label : '';
+    };
+    syncButtonText();
+
+    Object.defineProperty(btn, 'value', {
+        get: () => currentVal,
+        set: (next) => {
+            const nextStr = String(next ?? '');
+            if (optList.some(o => o.value === nextStr) || !optList.length) {
+                currentVal = nextStr;
+            } else if (optList[0]) {
+                currentVal = optList[0].value;
+            }
+            syncButtonText();
+        },
+        configurable: true,
+    });
+
+    btn.setOptions = (nextOptions, nextValue) => {
+        if (activeSelectPopover?.triggerBtn === btn) closeActiveSelectPopover(false);
+        optList = (Array.isArray(nextOptions) ? nextOptions : []).map(normalizeCustomSelectOption);
+        if (nextValue !== undefined) {
+            currentVal = String(nextValue);
+        }
+        if (!optList.some(o => o.value === currentVal)) {
+            currentVal = optList[0]?.value ?? '';
+        }
+        syncButtonText();
+    };
+
+    btn.refreshLabel = syncButtonText;
+
+    function openPopover() {
+        if (btn.disabled || !optList.length || !btn.isConnected) return;
+        if (activeSelectPopover?.triggerBtn === btn) {
+            closeActiveSelectPopover(false);
+            return;
+        }
+        closeActiveSelectPopover(false);
+
+        const hostOverlay = btn.closest('.sts-modal-overlay') || document.body;
+        const isOverlayHost = Boolean(hostOverlay?.classList?.contains('sts-modal-overlay'));
+
+        // 1. 在任何 DOM 插入前先一次性读取干净布局几何（0 强制重排开销）
+        const hostRect = hostOverlay.getBoundingClientRect();
+        const btnRect = btn.getBoundingClientRect();
+        const hostCssW = isOverlayHost ? (hostOverlay.clientWidth || hostRect.width) : window.innerWidth;
+        const hostCssH = isOverlayHost ? (hostOverlay.clientHeight || hostRect.height) : window.innerHeight;
+        const scaleX = (isOverlayHost && hostCssW > 0 && hostRect.width > 0) ? (hostRect.width / hostCssW) : 1;
+        const scaleY = (isOverlayHost && hostCssH > 0 && hostRect.height > 0) ? (hostRect.height / hostCssH) : 1;
+
+        const localLeft = isOverlayHost ? (btnRect.left - hostRect.left) / scaleX : btnRect.left;
+        const localRight = isOverlayHost ? (btnRect.right - hostRect.left) / scaleX : btnRect.right;
+        const localTop = isOverlayHost ? (btnRect.top - hostRect.top) / scaleY : btnRect.top;
+        const localBottom = isOverlayHost ? (btnRect.bottom - hostRect.top) / scaleY : btnRect.bottom;
+        const localBtnW = Math.max(0, localRight - localLeft);
+
+        const popover = document.createElement('div');
+        popover.className = 'sts-select-popover';
+        if (!isOverlayHost) {
+            popover.classList.add('is-fixed-fallback');
+            applySafeThemeVariables(popover);
+        }
+        popover.setAttribute('role', 'listbox');
+
+        const stopBubble = (ev) => ev.stopPropagation();
+        popover.addEventListener('mousedown', stopBubble);
+        popover.addEventListener('touchstart', stopBubble, { passive: true });
+        popover.addEventListener('pointerdown', stopBubble);
+        popover.addEventListener('click', stopBubble);
+
+        let selectedOptionBtn = null;
+        let selectedIdx = 0;
+        for (let i = 0; i < optList.length; i++) {
+            const opt = optList[i];
+            const itemBtn = document.createElement('button');
+            itemBtn.type = 'button';
+            itemBtn.className = 'sts-select-option';
+            const isSel = opt.value === currentVal;
+            if (isSel) {
+                itemBtn.classList.add('is-selected');
+                selectedOptionBtn = itemBtn;
+                selectedIdx = i;
+            }
+            if (opt.tone) itemBtn.classList.add(`is-${opt.tone}`);
+            itemBtn.setAttribute('role', 'option');
+            itemBtn.setAttribute('aria-selected', isSel ? 'true' : 'false');
+
+            const txt = document.createElement('span');
+            txt.className = 'sts-select-option-text';
+            txt.textContent = typeof opt.menuLabel === 'function'
+                ? opt.menuLabel(currentVal)
+                : (opt.menuLabel ?? opt.label);
+
+            const check = document.createElement('i');
+            check.className = 'fa-solid fa-check sts-select-check';
+
+            itemBtn.append(txt, check);
+            const commitSelect = (ev, viaKeyboard = false) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const changed = opt.value !== currentVal;
+                currentVal = opt.value;
+                syncButtonText();
+                closeActiveSelectPopover(viaKeyboard);
+                if (changed) {
+                    if (typeof onChange === 'function') onChange(currentVal, btn);
+                    btn.dispatchEvent(new Event('change'));
+                }
+            };
+            itemBtn.addEventListener('click', (ev) => commitSelect(ev, ev.detail === 0));
+            popover.appendChild(itemBtn);
+        }
+
+        // 2. 插入 DOM 前一次性写好尺寸与纵向坐标，避免在重型美化 CSS 下连续多次「写样式→读尺寸」布局抖动
+        const gap = 5;
+        const spaceBelow = hostCssH - localBottom - gap - 8;
+        const spaceAbove = localTop - gap - 8;
+        const estNaturalH = optList.length * 36 + 10;
+        const flipUp = spaceBelow < Math.min(estNaturalH, 172) && spaceAbove > spaceBelow;
+        const maxH = Math.max(96, Math.min(264, flipUp ? spaceAbove : spaceBelow));
+
+        const minW = Math.max(124, Math.round(localBtnW));
+        const maxW = Math.max(160, Math.min(340, Math.round(hostCssW - 16)));
+        popover.style.minWidth = `${minW}px`;
+        popover.style.maxWidth = `${maxW}px`;
+        popover.style.maxHeight = `${Math.round(maxH)}px`;
+        if (flipUp) {
+            popover.style.top = 'auto';
+            popover.style.bottom = `${Math.round(hostCssH - localTop + gap)}px`;
+        } else {
+            popover.style.bottom = 'auto';
+            popover.style.top = `${Math.round(localBottom + gap)}px`;
+        }
+        popover.style.left = `${Math.max(8, Math.round(Math.min(localLeft, hostCssW - minW - 8)))}px`;
+
+        hostOverlay.appendChild(popover);
+        btn.classList.add('is-open');
+        btn.setAttribute('aria-expanded', 'true');
+
+        // 3. 仅单次读取实际宽度做右边缘贴边修正
+        const popW = popover.offsetWidth;
+        const rawLeft = (localLeft + popW > hostCssW - 8) ? (localRight - popW) : localLeft;
+        const finalLeft = Math.max(8, Math.round(Math.min(rawLeft, hostCssW - popW - 8)));
+        if (`${finalLeft}px` !== popover.style.left) {
+            popover.style.left = `${finalLeft}px`;
+        }
+
+        if (selectedOptionBtn && selectedIdx > 4 && estNaturalH > maxH) {
+            selectedOptionBtn.scrollIntoView({ block: 'nearest' });
+        }
+
+        const onOutsidePointerDown = (ev) => {
+            if (popover.contains(ev.target) || btn.contains(ev.target)) return;
+            closeActiveSelectPopover(false);
+        };
+        const onHostScroll = (ev) => {
+            if (popover.contains(ev.target)) return;
+            closeActiveSelectPopover(false);
+        };
+
+        document.addEventListener('pointerdown', onOutsidePointerDown, true);
+        hostOverlay.addEventListener('scroll', onHostScroll, true);
+
+        activeSelectPopover = {
+            popoverEl: popover,
+            triggerBtn: btn,
+            hostOverlay,
+            cleanup: () => {
+                document.removeEventListener('pointerdown', onOutsidePointerDown, true);
+                hostOverlay.removeEventListener('scroll', onHostScroll, true);
+                btn.classList.remove('is-open');
+                btn.setAttribute('aria-expanded', 'false');
+                popover.remove();
+            },
+        };
+    }
+
+    // 鼠标端对齐原生 <select> 在按下瞬间 (pointerdown) 立即展开，省去松开按键前 ~120ms 等待；
+    // 触屏端仍保持在 click 展开，防止手指在列表上滑动滚屏时误弹菜单。
+    let handledOnPointerDown = false;
+    btn.addEventListener('pointerdown', (e) => {
+        if (btn.disabled || e.pointerType !== 'mouse' || e.button !== 0) return;
+        handledOnPointerDown = true;
+        const clearFlag = () => {
+            setTimeout(() => { handledOnPointerDown = false; }, 0);
+        };
+        window.addEventListener('pointerup', clearFlag, { once: true, capture: true });
+        window.addEventListener('pointercancel', clearFlag, { once: true, capture: true });
+        e.preventDefault();
+        e.stopPropagation();
+        openPopover();
+    });
+
+    btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (handledOnPointerDown && e.detail > 0) {
+            handledOnPointerDown = false;
+            return;
+        }
+        handledOnPointerDown = false;
+        openPopover();
+    });
+
+    btn.addEventListener('keydown', (e) => {
+        if (btn.disabled) return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!activeSelectPopover || activeSelectPopover.triggerBtn !== btn) {
+                openPopover();
+                return;
+            }
+            const curIdx = Math.max(0, optList.findIndex(o => o.value === currentVal));
+            const nextIdx = e.key === 'ArrowDown'
+                ? Math.min(optList.length - 1, curIdx + 1)
+                : Math.max(0, curIdx - 1);
+            if (nextIdx !== curIdx && optList[nextIdx]) {
+                currentVal = optList[nextIdx].value;
+                syncButtonText();
+                closeActiveSelectPopover(false);
+                if (typeof onChange === 'function') onChange(currentVal, btn);
+                btn.dispatchEvent(new Event('change'));
+            }
+        }
+    });
+
+    return btn;
+}
+
 /**
  * 在指定容器内原地渲染三重防误触「多选批量删除」视图
  */
@@ -698,20 +1029,15 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
     toolbar.appendChild(searchInput);
 
     if (Array.isArray(sortOptions) && sortOptions.length > 1) {
-        const sortSel = document.createElement('select');
-        sortSel.className = 'sts-select';
-        for (const optDef of sortOptions) {
-            const opt = document.createElement('option');
-            opt.value = optDef.value;
-            opt.textContent = optDef.label;
-            if (optDef.value === activeSort) opt.selected = true;
-            sortSel.appendChild(opt);
-        }
-        sortSel.onchange = () => {
-            activeSort = sortSel.value;
-            renderLimit = PAGE_SIZE;
-            renderList();
-        };
+        const sortSel = createCustomSelect({
+            options: sortOptions.map(o => ({ value: o.value, label: o.label })),
+            value: activeSort,
+            onChange: (val) => {
+                activeSort = val;
+                renderLimit = PAGE_SIZE;
+                renderList();
+            },
+        });
         toolbar.appendChild(sortSel);
     }
 
@@ -746,8 +1072,11 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
         };
         const lockSpan = document.createElement('span');
         lockSpan.textContent = '解锁使用中 / 已上锁项';
-        lockRow.append(lockBox, lockSpan);
-        stage.appendChild(lockRow);
+        const { btn: lockHelpBtn, panel: lockHelpPanel } = createHelpTipToggle(
+            '正在用或带小锁的项目默认禁止勾选，防止不小心误删；真想删掉它时再勾这个解锁。',
+        );
+        lockRow.append(lockBox, lockSpan, lockHelpBtn);
+        stage.append(lockRow, lockHelpPanel);
     }
 
     const listEl = document.createElement('div');
@@ -1336,10 +1665,14 @@ export function renderMergeGroupSelector(container, {
     headRow.className = 'sts-merge-group-head';
     const leftMeta = document.createElement('div');
     leftMeta.className = 'sts-row';
-    leftMeta.style.gap = '6px';
+    leftMeta.style.cssText = 'gap:6px;margin:0;';
     if (reasonText) {
         leftMeta.innerHTML = `<span class="sts-badge sts-badge-em">${escapeHtml(reasonText)}</span>`;
     }
+    const { btn: mergeHelpBtn, panel: mergeHelpPanel } = createHelpTipToggle(
+        '先选一个你想留下的版本点「设为保留」（左边会出现小盾牌），再勾上其它重复版本，就能把旧版里的开关或独有条目吸收过来并顺手清掉多余副本。',
+    );
+    leftMeta.appendChild(mergeHelpBtn);
     const selectableOthers = members.filter(m => m.id !== baseId && !m.lockedSource);
     headRow.appendChild(leftMeta);
 
@@ -1365,9 +1698,7 @@ export function renderMergeGroupSelector(container, {
         };
         headRow.appendChild(toggleAllBtn);
     }
-    if (reasonText || selectableOthers.length >= 2) {
-        container.appendChild(headRow);
-    }
+    container.append(headRow, mergeHelpPanel);
 
     const listEl = document.createElement('div');
     listEl.className = 'sts-list';

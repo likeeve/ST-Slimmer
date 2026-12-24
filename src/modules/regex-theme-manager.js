@@ -48,7 +48,9 @@ import {
     applySafeThemeVariables,
     confirmModal,
     createCheckItem,
+    createCustomSelect,
     createFrameYielder,
+    createHelpTipToggle,
     createScanProgressBar,
     formatSizeHtml,
     openModal,
@@ -1266,11 +1268,23 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
             renderRegexCleanupView(body, footer, { onClose, initialTab: scopeTab, forceScan: true });
         };
 
-        topBar.append(tabs, rescanBtn);
+        const { btn: regexHelpBtn, panel: regexHelpPanel } = createHelpTipToggle(`
+            <ul>
+                <li><b>预设残留</b>：预设里已经自带了同款正则，以前手动导进「全局正则」的那份可以删掉，免得重复运行两遍。</li>
+                <li><b>外链/字体 & 剥离坏链</b>：美化正则里的网图或字体链接挂掉会让聊天翻页变卡，「剥离坏链」只去掉坏链接，保留原本排版。</li>
+                <li><b>异常/回溯</b>：找出写错语法或容易让网页卡住的正则。</li>
+            </ul>
+        `);
+        const rightTools = document.createElement('div');
+        rightTools.className = 'sts-row';
+        rightTools.style.cssText = 'margin:0;gap:5px;flex-shrink:0;';
+        rightTools.append(rescanBtn, regexHelpBtn);
+
+        topBar.append(tabs, rightTools);
 
         const viewProg = createScanProgressBar();
         const contentWrap = document.createElement('div');
-        stage.append(topBar, viewProg.el, contentWrap);
+        stage.append(topBar, regexHelpPanel, viewProg.el, contentWrap);
         body.appendChild(stage);
 
         const statusSpan = document.createElement('span');
@@ -1483,21 +1497,19 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         bar.className = 'sts-row';
         bar.style.marginBottom = '8px';
         bar.innerHTML = `<span class="sts-section-title" style="margin:0;">预设：</span>`;
-        const sel = document.createElement('select');
-        sel.className = 'sts-select';
+        const sel = createCustomSelect({
+            options: presetsWithRegex.map(p => [
+                p.name,
+                `${p.name}${p.name === activePresetName ? ' (当前)' : ''} · ${p.data.extensions.regex_scripts.length} 条`,
+            ]),
+            value: selectedPresetName,
+            onChange: (val) => {
+                selectedPresetName = val;
+                toDeleteKeys.clear();
+                renderView();
+            },
+        });
         sel.style.flex = '1';
-        for (const p of presetsWithRegex) {
-            const o = document.createElement('option');
-            o.value = p.name;
-            o.textContent = `${p.name}${p.name === activePresetName ? ' (当前)' : ''} · ${p.data.extensions.regex_scripts.length} 条`;
-            if (p.name === selectedPresetName) o.selected = true;
-            sel.appendChild(o);
-        }
-        sel.onchange = () => {
-            selectedPresetName = sel.value;
-            toDeleteKeys.clear();
-            renderView();
-        };
         bar.appendChild(sel);
         return bar;
     }
@@ -1766,7 +1778,18 @@ export async function renderRegexCleanupView(body, footer, { onClose, initialTab
         // 2. 当前会话漏网标签扫描
         const leakCard = document.createElement('div');
         leakCard.className = 'sts-card';
-        leakCard.innerHTML = `<div class="sts-section-title">当前聊天漏发标签</div>`;
+        const leakHead = document.createElement('div');
+        leakHead.className = 'sts-row';
+        leakHead.style.cssText = 'justify-content:space-between;margin:0 0 6px;';
+        const leakTitle = document.createElement('div');
+        leakTitle.className = 'sts-section-title';
+        leakTitle.style.margin = '0';
+        leakTitle.textContent = '当前聊天漏发标签';
+        const { btn: leakHelpBtn, panel: leakHelpPanel } = createHelpTipToggle(
+            '聊天里有些隐藏备注或样式代码平时看不见，但发消息时会偷偷一并发给 AI 白白浪费字数额度。点「＋ 补防发正则」后发消息时会自动剔除它们，画面显示完全不受影响。',
+        );
+        leakHead.append(leakTitle, leakHelpBtn);
+        leakCard.append(leakHead, leakHelpPanel);
         let leaks = [];
         try {
             if (ctx?.chat?.length) {
@@ -3293,10 +3316,18 @@ export async function renderThemeCleanupView(bodyEl, footerEl, { onClose, useCac
             };
             btnWrap.appendChild(clearCacheBtn);
         }
+        const { btn: themeHelpBtn, panel: themeHelpPanel } = createHelpTipToggle(`
+            <ul>
+                <li><b>试穿</b>：临时换上这套主题看效果，右下角小胶囊可随时一键还原或直接删掉。</li>
+                <li><b>外链体检</b>：检查主题里的网图和字体链接是不是挂了拖慢加载，异常时点「查错 → 剥离坏链」可保留配色只清坏链接。</li>
+                <li><b>同源去重</b>：把同一套美化的多个版本合并，留住你改过的配色。</li>
+            </ul>
+        `);
+        btnWrap.appendChild(themeHelpBtn);
         headerTools.append(scanInfo, btnWrap);
 
         const probeProg = createScanProgressBar();
-        headerContainer.append(headerTools, probeProg.el);
+        headerContainer.append(headerTools, themeHelpPanel, probeProg.el);
 
         const exportBtn = document.createElement('button');
         exportBtn.type = 'button';

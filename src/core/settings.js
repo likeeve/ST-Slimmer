@@ -52,6 +52,7 @@ export const DEFAULT_SETTINGS = {
     promptWorldOnCharDelete: true,
     similarityThreshold: 0.55,
     startupPluginSelfCheck: true,
+    autoUpdateCheck: true,
     silentRegexGuard: true,
     scannedRegexFingerprints: [],
 

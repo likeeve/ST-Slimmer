@@ -65,34 +65,6 @@ function canSkipActiveRegexGuardFast() {
     return Array.isArray(scanned) && scanned.includes(fp);
 }
 
-/** 记录运行期各第三方扩展注册的斜杠命令来源：cmdLower -> Set<folderSlugLower> */
-export const slashCommandRegistrations = new Map();
-
-function hookSlashCommandRegistry(ctx) {
-    const parser = ctx?.SlashCommandParser;
-    if (!parser || typeof parser.addCommandObject !== 'function' || parser.addCommandObject._stsWrapped) return;
-    const origAdd = parser.addCommandObject.bind(parser);
-    const wrapped = function (cmdObj, ...rest) {
-        try {
-            const stack = String(new Error().stack || '');
-            const m = stack.match(/\/extensions\/third-party\/([^/?#:\s)]+)\//i);
-            if (m?.[1] && cmdObj?.name) {
-                const slug = decodeURIComponent(m[1]).toLowerCase();
-                const names = [cmdObj.name, ...(Array.isArray(cmdObj.aliases) ? cmdObj.aliases : [])];
-                for (const n of names) {
-                    const k = String(n || '').trim().toLowerCase();
-                    if (!k) continue;
-                    if (!slashCommandRegistrations.has(k)) slashCommandRegistrations.set(k, new Set());
-                    slashCommandRegistrations.get(k).add(slug);
-                }
-            }
-        } catch {}
-        return origAdd(cmdObj, ...rest);
-    };
-    wrapped._stsWrapped = true;
-    parser.addCommandObject = wrapped;
-}
-
 function scheduleLazyRegexGuard(delayMs = 2500) {
     clearTimeout(presetSwitchGuardTimer);
     presetSwitchGuardTimer = null;
@@ -167,19 +139,25 @@ export function initLazyInterceptors() {
 
     // 5. 监听切换预设或开关正则条目：外层先做 2.5s 重置防抖，快速连切预设期间 0 模块加载、0 后台扫描
     document.addEventListener('change', (event) => {
+        if (!getSettings().silentRegexGuard) return;
         const el = event.target;
         if (!(el instanceof HTMLElement)) return;
         if (el.id === 'settings_preset_openai'
-            || el.closest?.('#saved_regex_scripts, #preset_regex_scripts')) {
+            || (el.tagName === 'INPUT' && el.closest?.('#saved_regex_scripts, #saved_scoped_scripts, #saved_preset_scripts'))) {
             scheduleLazyRegexGuard(2500);
         }
     });
 
-    // 5. 原生删除角色前预抓完整数据（防 shallow 懒加载丢失绑定世界书名）+ CHARACTER_DELETED 按需唤醒
+    // 6. 原生删除角色前预抓完整数据（防 shallow 懒加载丢失绑定世界书名）+ CHARACTER_DELETED 按需唤醒
     let preDeletedCharSnapshot = null;
     document.addEventListener('click', (e) => {
-        const btn = e.target?.closest?.('#delete_button, #character_del_button');
-        if (!btn || !getSettings().promptWorldOnCharDelete) return;
+        if (!getSettings().promptWorldOnCharDelete) return;
+        const t = e.target;
+        if (!(t instanceof Element)) return;
+        const btn = (t.id === 'delete_button' || t.id === 'character_del_button')
+            ? t
+            : (t.parentElement?.id === 'delete_button' || t.parentElement?.id === 'character_del_button' ? t.parentElement : null);
+        if (!btn) return;
         const ctx = getSTContext();
         const curChar = ctx?.characters?.[ctx?.characterId];
         if (curChar?.avatar) {
@@ -192,7 +170,6 @@ export function initLazyInterceptors() {
     }, true);
 
     const ctx = getSTContext();
-    hookSlashCommandRegistry(ctx);
     const evType = ctx?.event_types?.CHARACTER_DELETED || ctx?.eventTypes?.CHARACTER_DELETED;
     if (ctx?.eventSource && evType) {
         ctx.eventSource.on(evType, safeAsync(async (eventData) => {

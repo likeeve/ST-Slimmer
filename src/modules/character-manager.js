@@ -32,6 +32,7 @@ import {
 } from '../core/similarity.js';
 import {
     createCheckItem,
+    createCustomSelect,
     createFrameYielder,
     openModal,
     renderManualScanStandby,
@@ -1207,19 +1208,13 @@ function openCharacterOverwriteModal({ parsedUpload, matchedCharacters }) {
                 optionsCard.appendChild(formGrid);
 
                 const makeSelectRow = (label, options) => {
-                    const r = document.createElement('label');
+                    const r = document.createElement('div');
                     r.className = 'sts-field';
                     const sp = document.createElement('span');
                     sp.className = 'sts-field-label';
                     sp.textContent = label;
-                    const sel = document.createElement('select');
-                    sel.className = 'sts-select';
-                    for (const [v, t] of options) {
-                        const o = document.createElement('option');
-                        o.value = v;
-                        o.textContent = t;
-                        sel.appendChild(o);
-                    }
+                    const sel = createCustomSelect({ options });
+                    sp.onclick = () => { if (!sel.disabled) sel.click(); };
                     r.append(sp, sel);
                     formGrid.appendChild(r);
                     return sel;

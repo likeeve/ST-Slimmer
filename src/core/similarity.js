@@ -319,16 +319,6 @@ export function evaluatePreparedPresetSimilarity(fpA, fpB) {
 }
 
 /**
- * 评估两个对话补全预设的相似度
- */
-export function evaluatePresetSimilarity(newPreset, newName, oldPreset, oldName) {
-    return evaluatePreparedPresetSimilarity(
-        preparePresetFingerprint(newPreset, newName),
-        preparePresetFingerprint(oldPreset, oldName),
-    );
-}
-
-/**
  * 提取世界书条目数组
  */
 export function getWorldbookEntriesList(bookData) {
@@ -549,16 +539,6 @@ export function evaluatePreparedThemeSimilarity(fpA, fpB) {
         matchKind: 'none',
         reason: `重合 ${Math.round(cssScore * 100)}%`,
     };
-}
-
-/**
- * 评估两个 UI 美化主题的相似度
- */
-export function evaluateThemeSimilarity(newTheme, oldTheme) {
-    return evaluatePreparedThemeSimilarity(
-        prepareThemeFingerprint(newTheme),
-        prepareThemeFingerprint(oldTheme),
-    );
 }
 
 /**
