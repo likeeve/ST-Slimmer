@@ -29,9 +29,11 @@ const LS_NOTIFIED_REF_KEY = 'st_slimmer_update_notified_ref_v1';
 const LS_SKIPPED_REF_KEY = 'st_slimmer_update_skipped_ref_v1';
 
 const CHECK_COOLDOWN_MS = 30 * 60 * 1000; // 30 分钟前后台切换节流
+const PULL_TIMEOUT_MS = 18 * 1000; // 拉取更新最多等待 18 秒，超时快速回退至免梯指引
 
 let lastCheckedAt = 0;
 let checkInFlight = null;
+let pullInFlight = null;
 let latestDetectedUpdate = null;
 let lifecycleInstalled = false;
 
@@ -375,40 +377,148 @@ async function didDiskVersionActuallyUpdate(info) {
 }
 
 /**
- * 执行实际 Git 拉取更新，返回结果对象供当前弹窗原地切换为「立即刷新」视图（避免提前关窗造成真空等待期）
+ * 若当前正处于 AI 流式生成回复中，等待本轮生成完全结束并落盘后再继续弹窗，避免中途打断阅读或丢消息
+ */
+function waitForGenerationIdle(maxWaitMs = 300000) {
+    if (!isGenerating()) return Promise.resolve();
+
+    return new Promise((resolve) => {
+        let done = false;
+        let settleTimer = null;
+        const ctx = getSTContext();
+        const es = ctx?.eventSource;
+        const et = ctx?.event_types || {};
+        const endEvents = [et.GENERATION_ENDED, et.GENERATION_STOPPED].filter(Boolean);
+
+        const cleanupAndFinish = () => {
+            if (done) return;
+            done = true;
+            clearInterval(pollTimer);
+            clearTimeout(maxTimer);
+            clearTimeout(settleTimer);
+            for (const ev of endEvents) {
+                es?.removeListener?.(ev, onCheck);
+                es?.off?.(ev, onCheck);
+            }
+            resolve();
+        };
+
+        const onCheck = () => {
+            if (done || isGenerating()) return;
+            clearTimeout(settleTimer);
+            settleTimer = setTimeout(() => {
+                if (!isGenerating()) cleanupAndFinish();
+            }, 450);
+        };
+
+        const pollTimer = setInterval(onCheck, 1000);
+        const maxTimer = setTimeout(cleanupAndFinish, maxWaitMs);
+        for (const ev of endEvents) {
+            es?.on?.(ev, onCheck);
+        }
+    });
+}
+
+/**
+ * 生成安全保护刷新：若点击刷新时 AI 正在生成回复，拦截网页刷新并友好提示，绝不在生成中途强刷丢消息
+ */
+function trySafePageReload(onBeforeReload) {
+    if (isGenerating()) {
+        notify('warning', 'AI 正在生成回复中，请等本轮回复完成后再点刷新，以免丢失正在生成的内容');
+        return false;
+    }
+    onBeforeReload?.();
+    if (typeof location !== 'undefined') location.reload();
+    return true;
+}
+
+/**
+ * 后台拉取完成后的独立刷新确认弹窗（带生成状态保护）
+ */
+async function openUpdateCompletedModal(successHtml) {
+    const { openModal } = await import('./ui-modal.js');
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+        };
+
+        const { body, footer, close } = openModal({
+            id: 'sts-modal-update-done',
+            title: '<i class="fa-solid fa-circle-check"></i><span>更新完成</span>',
+            size: 'compact',
+            onClose: finish,
+        });
+        body.innerHTML = successHtml;
+
+        const actions = document.createElement('div');
+        actions.className = 'sts-footer-actions';
+
+        const laterBtn = document.createElement('button');
+        laterBtn.type = 'button';
+        laterBtn.className = 'sts-btn';
+        laterBtn.textContent = '稍后手动刷新';
+        laterBtn.onclick = () => {
+            finish();
+            close();
+        };
+
+        const reloadBtn = document.createElement('button');
+        reloadBtn.type = 'button';
+        reloadBtn.className = 'sts-btn sts-btn-primary';
+        reloadBtn.innerHTML = '<i class="fa-solid fa-rotate-right"></i><span>立即刷新页面</span>';
+        reloadBtn.onclick = () => {
+            trySafePageReload(finish);
+        };
+
+        actions.append(laterBtn, reloadBtn);
+        footer.append(document.createElement('span'), actions);
+    });
+}
+
+/**
+ * 执行实际 Git 拉取更新（18 秒短超时快速回退，不让用户干等）
  */
 async function requestExtensionGitPull(info) {
     if (info.gitCheckSucceeded && !info.isGitRepo) {
         return { ok: false, reason: '' };
     }
+    if (pullInFlight) return pullInFlight;
 
-    try {
-        // 酒馆后端 /api/extensions/update 内部串行执行 fetch -> pull -> fetch 共 3 次远端连接，留足 90s 超时
-        const updated = await apiPost('/api/extensions/update', {
-            extensionName: info.folderName,
-            global: info.isGlobal,
-        }, { timeoutMs: 90000 });
+    pullInFlight = (async () => {
+        try {
+            const updated = await apiPost('/api/extensions/update', {
+                extensionName: info.folderName,
+                global: info.isGlobal,
+            }, { timeoutMs: PULL_TIMEOUT_MS });
 
-        // 若本地克隆的是未同步的旧第三方镜像源，git pull 可能返回 isUpToDate: true 但并未拉到最新版本号
-        if (updated?.isUpToDate && info.hasNewerSemver && !(await didDiskVersionActuallyUpdate(info))) {
-            return { ok: false, reason: '当前安装源尚未同步到最新版本' };
+            // 若本地克隆的是未同步的旧第三方镜像源，git pull 可能返回 isUpToDate: true 但并未拉到最新版本号
+            if (updated?.isUpToDate && info.hasNewerSemver && !(await didDiskVersionActuallyUpdate(info))) {
+                return { ok: false, reason: '当前安装源尚未同步到最新版本' };
+            }
+
+            return { ok: true, shortCommitHash: updated?.shortCommitHash || '' };
+        } catch (err) {
+            // 若 git pull 已落盘成功、仅末尾冗余 git fetch 触发 18s 超时，核对本地磁盘版本号后直接视为更新成功
+            if (await didDiskVersionActuallyUpdate(info)) {
+                return { ok: true, shortCommitHash: '' };
+            }
+            return { ok: false, reason: err?.message || String(err) };
         }
+    })().finally(() => {
+        pullInFlight = null;
+    });
 
-        return { ok: true, shortCommitHash: updated?.shortCommitHash || '' };
-    } catch (err) {
-        // 若第 2 步 git pull 已落盘成功、仅第 3 步冗余 git fetch 超时，核对本地磁盘版本号后直接视为更新成功！
-        if (await didDiskVersionActuallyUpdate(info)) {
-            return { ok: true, shortCommitHash: '' };
-        }
-        return { ok: false, reason: err?.message || String(err) };
-    }
+    return pullInFlight;
 }
 
 /**
- * 弹出友好的新版本更新提醒窗口（全程保持同一窗口原地切换「更新中 → 更新完成立即刷新」，杜绝关窗后真空无反馈）
+ * 弹出友好的新版本更新提醒窗口（支持原地切换「更新完成 → 立即刷新」，也允许先关窗后台拉取且绝不在生成中途打断/强刷）
  */
 async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
-    const { openModal, confirmModal } = await import('./ui-modal.js');
+    const { openModal } = await import('./ui-modal.js');
     const verLine = info.hasNewerSemver
         ? `当前版本 <code>v${escapeHtml(info.localVersion)}</code> → 最新版本 <strong style="color:var(--sts-good);">v${escapeHtml(info.remoteVersion)}</strong>`
         : `当前分支 <code>${escapeHtml(info.branch)}</code> 检测到新的修复提交`;
@@ -426,7 +536,7 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
             resolve(val);
         };
 
-        const { modal, body, footer, close, setTitle } = openModal({
+        const { body, footer, close, setTitle } = openModal({
             id: 'sts-modal-update-prompt',
             title: `<i class="fa-solid fa-bell"></i><span>发现新版本</span>`,
             size: 'compact',
@@ -434,7 +544,6 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
                 if (!pulling) finish('later');
             },
         });
-        const headerCloseBtn = modal.querySelector('.sts-modal-close');
 
         body.innerHTML = `
             <div style="font-size:13.5px;line-height:1.7;">
@@ -469,7 +578,10 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
         laterBtn.className = 'sts-btn';
         laterBtn.textContent = '稍后再说';
         laterBtn.onclick = () => {
-            if (pulling) return;
+            if (pulling) {
+                close();
+                return;
+            }
             finish('later');
             close();
         };
@@ -482,21 +594,23 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
             if (pulling) return;
             pulling = true;
             updateNowBtn.disabled = true;
-            laterBtn.disabled = true;
             if (skipBtn) skipBtn.disabled = true;
-            if (headerCloseBtn) headerCloseBtn.disabled = true;
+            laterBtn.textContent = '后台进行';
             updateNowBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>正在拉取更新…</span>';
             const hintEl = body.querySelector('[data-sts-update-hint]');
             if (hintEl) {
-                hintEl.textContent = '正在从远端拉取最新代码（通常需要 5~30 秒，请勿关闭窗口）…';
+                hintEl.textContent = '正在拉取最新代码（最多等待 18 秒，也可先关闭窗口后台进行）…';
             }
 
             const pullRes = await requestExtensionGitPull(info);
             pulling = false;
-            if (headerCloseBtn) headerCloseBtn.disabled = false;
 
             if (!pullRes.ok) {
-                close();
+                if (body.isConnected) {
+                    close();
+                } else if (isGenerating()) {
+                    await waitForGenerationIdle();
+                }
                 await openVpnFreeFallbackUpdateModal(info, pullRes.reason);
                 finish('fallback');
                 return;
@@ -506,7 +620,6 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
             syncDrawerUpdateBadge(latestDetectedUpdate);
             if (info.refKey) writeLsSafe(LS_NOTIFIED_REF_KEY, info.refKey);
 
-            // 若用户在等待拉取期间已关掉弹窗，直接补弹独立的刷新确认窗；否则在当前窗口原地切换为「更新完成 → 立即刷新」
             const newHash = pullRes.shortCommitHash;
             const successHtml = `
                 <div class="sts-confirm-msg">
@@ -515,15 +628,13 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
                 </div>
             `;
 
+            // 若用户已先关闭弹窗去聊天：若当前正在生成回复，等本轮回复生成结束后再提醒，绝不中途打断或强刷
             if (!body.isConnected) {
-                const reloadNow = await confirmModal({
-                    title: '更新完成',
-                    messageHtml: successHtml,
-                    confirmText: '立即刷新页面',
-                    cancelText: '稍后手动刷新',
-                });
+                if (isGenerating()) {
+                    await waitForGenerationIdle();
+                }
+                await openUpdateCompletedModal(successHtml);
                 finish('updated');
-                if (reloadNow && typeof location !== 'undefined') location.reload();
                 return;
             }
 
@@ -542,8 +653,7 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
             reloadBtn.className = 'sts-btn sts-btn-primary';
             reloadBtn.innerHTML = '<i class="fa-solid fa-rotate-right"></i><span>立即刷新页面</span>';
             reloadBtn.onclick = () => {
-                finish('updated');
-                if (typeof location !== 'undefined') location.reload();
+                trySafePageReload(() => finish('updated'));
             };
             actions.replaceChildren(laterBtn, reloadBtn);
         };
@@ -557,7 +667,12 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
  * 手动点击「检查更新」入口
  */
 export async function checkAndUpdateSelfManual() {
-    const info = await probeSelfExtensionUpdate({ gitTimeoutMs: 14000 });
+    if (pullInFlight) {
+        notify('info', '正在后台拉取更新中，完成后会自动提醒你');
+        return;
+    }
+
+    const info = await probeSelfExtensionUpdate({ gitTimeoutMs: 9500 });
 
     if (!info.gitCheckSucceeded && !info.cdnCheckSucceeded) {
         notify('warning', '暂时无法连接更新源，请检查网络后重试');
@@ -571,7 +686,7 @@ export async function checkAndUpdateSelfManual() {
         return;
     }
 
-    await openUpdateAvailableModal(info, { isAutoPopup: false });
+    openUpdateAvailableModal(info, { isAutoPopup: false });
 }
 
 /**
@@ -579,7 +694,7 @@ export async function checkAndUpdateSelfManual() {
  */
 export async function runSilentAutoUpdateCheck() {
     if (!getSettings().autoUpdateCheck) return;
-    if (isGenerating()) return;
+    if (isGenerating() || pullInFlight) return;
 
     try {
         const info = await probeSelfExtensionUpdate({ gitTimeoutMs: 8500 });
