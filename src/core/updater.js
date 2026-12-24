@@ -358,53 +358,57 @@ async function openVpnFreeFallbackUpdateModal(info, errorDetail = '') {
 }
 
 /**
- * 执行实际更新并在完成后提示刷新网页
+ * 校验本地磁盘上的 manifest.json 是否实际上已经被 git pull 更新到了目标版本
+ * （应对酒馆后端 /api/extensions/update 在 git pull 成功后执行第 3 步冗余 git fetch 时超时的情况）
  */
-async function performExtensionGitPull(info) {
-    if (info.gitCheckSucceeded && !info.isGitRepo) {
-        await openVpnFreeFallbackUpdateModal(info);
-        return false;
-    }
-
+async function didDiskVersionActuallyUpdate(info) {
+    if (!info?.remoteVersion) return false;
     try {
-        const updated = await apiPost('/api/extensions/update', {
-            extensionName: info.folderName,
-            global: info.isGlobal,
-        }, { timeoutMs: 40000 });
-
-        // 若本地克隆的是未同步的旧第三方镜像源，git pull 可能返回 isUpToDate: true 但并未拉到最新版本号
-        if (updated?.isUpToDate && info.hasNewerSemver) {
-            await openVpnFreeFallbackUpdateModal(info, '当前安装源尚未同步到最新版本');
-            return false;
-        }
-
-        latestDetectedUpdate = { ...info, hasUpdate: false };
-        syncDrawerUpdateBadge(latestDetectedUpdate);
-        if (info.refKey) writeLsSafe(LS_NOTIFIED_REF_KEY, info.refKey);
-
-        const { confirmModal } = await import('./ui-modal.js');
-        const newHash = updated?.shortCommitHash || '';
-        const reloadNow = await confirmModal({
-            title: '更新完成',
-            messageHtml: `【${escapeHtml(EXTENSION_DISPLAY_NAME)}】已更新到最新版本${info.remoteVersion ? ` <strong>v${escapeHtml(info.remoteVersion)}</strong>` : ''}${newHash ? ` (<code>${escapeHtml(newHash)}</code>)` : ''}。<br>刷新网页后即可生效，现在刷新吗？`,
-            confirmText: '立即刷新',
-            cancelText: '稍后手动刷新',
-        });
-        if (reloadNow && typeof location !== 'undefined') {
-            location.reload();
-        }
-        return true;
-    } catch (err) {
-        await openVpnFreeFallbackUpdateModal(info, err?.message || String(err));
+        const localUrl = new URL('../../manifest.json', import.meta.url);
+        localUrl.searchParams.set('_t', String(Date.now()));
+        const diskManifest = await apiGet(localUrl.href, { timeoutMs: 4000 });
+        const diskVer = String(diskManifest?.version || '').trim();
+        return Boolean(diskVer && compareSemver(diskVer, info.remoteVersion) >= 0 && compareSemver(diskVer, info.localVersion) > 0);
+    } catch {
         return false;
     }
 }
 
 /**
- * 弹出友好的新版本更新提醒窗口（区分手动触发与后台自动提醒）
+ * 执行实际 Git 拉取更新，返回结果对象供当前弹窗原地切换为「立即刷新」视图（避免提前关窗造成真空等待期）
+ */
+async function requestExtensionGitPull(info) {
+    if (info.gitCheckSucceeded && !info.isGitRepo) {
+        return { ok: false, reason: '' };
+    }
+
+    try {
+        // 酒馆后端 /api/extensions/update 内部串行执行 fetch -> pull -> fetch 共 3 次远端连接，留足 90s 超时
+        const updated = await apiPost('/api/extensions/update', {
+            extensionName: info.folderName,
+            global: info.isGlobal,
+        }, { timeoutMs: 90000 });
+
+        // 若本地克隆的是未同步的旧第三方镜像源，git pull 可能返回 isUpToDate: true 但并未拉到最新版本号
+        if (updated?.isUpToDate && info.hasNewerSemver && !(await didDiskVersionActuallyUpdate(info))) {
+            return { ok: false, reason: '当前安装源尚未同步到最新版本' };
+        }
+
+        return { ok: true, shortCommitHash: updated?.shortCommitHash || '' };
+    } catch (err) {
+        // 若第 2 步 git pull 已落盘成功、仅第 3 步冗余 git fetch 超时，核对本地磁盘版本号后直接视为更新成功！
+        if (await didDiskVersionActuallyUpdate(info)) {
+            return { ok: true, shortCommitHash: '' };
+        }
+        return { ok: false, reason: err?.message || String(err) };
+    }
+}
+
+/**
+ * 弹出友好的新版本更新提醒窗口（全程保持同一窗口原地切换「更新中 → 更新完成立即刷新」，杜绝关窗后真空无反馈）
  */
 async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
-    const { openModal } = await import('./ui-modal.js');
+    const { openModal, confirmModal } = await import('./ui-modal.js');
     const verLine = info.hasNewerSemver
         ? `当前版本 <code>v${escapeHtml(info.localVersion)}</code> → 最新版本 <strong style="color:var(--sts-good);">v${escapeHtml(info.remoteVersion)}</strong>`
         : `当前分支 <code>${escapeHtml(info.branch)}</code> 检测到新的修复提交`;
@@ -415,35 +419,41 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
 
     return new Promise((resolve) => {
         let settled = false;
+        let pulling = false;
         const finish = (val) => {
             if (settled) return;
             settled = true;
             resolve(val);
         };
 
-        const { body, footer, close } = openModal({
+        const { modal, body, footer, close, setTitle } = openModal({
             id: 'sts-modal-update-prompt',
             title: `<i class="fa-solid fa-bell"></i><span>发现新版本</span>`,
             size: 'compact',
-            onClose: () => finish('later'),
+            onClose: () => {
+                if (!pulling) finish('later');
+            },
         });
+        const headerCloseBtn = modal.querySelector('.sts-modal-close');
 
         body.innerHTML = `
             <div style="font-size:13.5px;line-height:1.7;">
                 <div>【${escapeHtml(EXTENSION_DISPLAY_NAME)}】有新版本可以更新啦！</div>
                 <div style="margin-top:4px;">${verLine}</div>
                 ${whatsNewHtml}
-                <div class="sts-hint" style="margin-top:8px;">更新不会影响你的聊天记录、角色卡和已有设置，更新后刷新网页即可生效。</div>
+                <div class="sts-hint" data-sts-update-hint style="margin-top:8px;">更新不会影响你的聊天记录、角色卡和已有设置，更新后刷新网页即可生效。</div>
             </div>
         `;
 
         const leftBox = document.createElement('div');
+        let skipBtn = null;
         if (isAutoPopup && info.refKey) {
-            const skipBtn = document.createElement('button');
+            skipBtn = document.createElement('button');
             skipBtn.type = 'button';
             skipBtn.className = 'sts-btn sts-btn-sm sts-btn-ghost';
             skipBtn.textContent = '跳过此版';
             skipBtn.onclick = () => {
+                if (pulling) return;
                 writeLsSafe(LS_SKIPPED_REF_KEY, info.refKey);
                 finish('skip');
                 close();
@@ -459,6 +469,7 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
         laterBtn.className = 'sts-btn';
         laterBtn.textContent = '稍后再说';
         laterBtn.onclick = () => {
+            if (pulling) return;
             finish('later');
             close();
         };
@@ -468,12 +479,73 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
         updateNowBtn.className = 'sts-btn sts-btn-primary';
         updateNowBtn.innerHTML = '<i class="fa-solid fa-download"></i><span>立即更新</span>';
         updateNowBtn.onclick = async () => {
+            if (pulling) return;
+            pulling = true;
             updateNowBtn.disabled = true;
             laterBtn.disabled = true;
-            updateNowBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>更新中…</span>';
-            close();
-            await performExtensionGitPull(info);
-            finish('update');
+            if (skipBtn) skipBtn.disabled = true;
+            if (headerCloseBtn) headerCloseBtn.disabled = true;
+            updateNowBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>正在拉取更新…</span>';
+            const hintEl = body.querySelector('[data-sts-update-hint]');
+            if (hintEl) {
+                hintEl.textContent = '正在从远端拉取最新代码（通常需要 5~30 秒，请勿关闭窗口）…';
+            }
+
+            const pullRes = await requestExtensionGitPull(info);
+            pulling = false;
+            if (headerCloseBtn) headerCloseBtn.disabled = false;
+
+            if (!pullRes.ok) {
+                close();
+                await openVpnFreeFallbackUpdateModal(info, pullRes.reason);
+                finish('fallback');
+                return;
+            }
+
+            latestDetectedUpdate = { ...info, hasUpdate: false };
+            syncDrawerUpdateBadge(latestDetectedUpdate);
+            if (info.refKey) writeLsSafe(LS_NOTIFIED_REF_KEY, info.refKey);
+
+            // 若用户在等待拉取期间已关掉弹窗，直接补弹独立的刷新确认窗；否则在当前窗口原地切换为「更新完成 → 立即刷新」
+            const newHash = pullRes.shortCommitHash;
+            const successHtml = `
+                <div class="sts-confirm-msg">
+                    【${escapeHtml(EXTENSION_DISPLAY_NAME)}】已成功更新到最新版本${info.remoteVersion ? ` <strong>v${escapeHtml(info.remoteVersion)}</strong>` : ''}${newHash ? ` (<code>${escapeHtml(newHash)}</code>)` : ''}！<br>
+                    刷新网页后新版立即生效，现在刷新吗？
+                </div>
+            `;
+
+            if (!body.isConnected) {
+                const reloadNow = await confirmModal({
+                    title: '更新完成',
+                    messageHtml: successHtml,
+                    confirmText: '立即刷新页面',
+                    cancelText: '稍后手动刷新',
+                });
+                finish('updated');
+                if (reloadNow && typeof location !== 'undefined') location.reload();
+                return;
+            }
+
+            setTitle('<i class="fa-solid fa-circle-check"></i><span>更新完成</span>');
+            body.innerHTML = successHtml;
+            leftBox.replaceChildren();
+            laterBtn.disabled = false;
+            laterBtn.textContent = '稍后手动刷新';
+            laterBtn.onclick = () => {
+                finish('updated');
+                close();
+            };
+
+            const reloadBtn = document.createElement('button');
+            reloadBtn.type = 'button';
+            reloadBtn.className = 'sts-btn sts-btn-primary';
+            reloadBtn.innerHTML = '<i class="fa-solid fa-rotate-right"></i><span>立即刷新页面</span>';
+            reloadBtn.onclick = () => {
+                finish('updated');
+                if (typeof location !== 'undefined') location.reload();
+            };
+            actions.replaceChildren(laterBtn, reloadBtn);
         };
 
         actions.append(laterBtn, updateNowBtn);

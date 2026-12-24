@@ -47,7 +47,7 @@ export function safeAsync(fn, fallbackMessage = '操作执行异常') {
         try {
             return await fn.apply(this, args);
         } catch (err) {
-            if (err?.name === 'AbortError') return;
+            if (err?.name === 'AbortError' && !err?._stsTimeout) return;
             console.error(`[${EXTENSION_ID}] ${fallbackMessage}:`, err);
             notify('error', `${fallbackMessage}：${err?.message || err}`);
         }
@@ -76,7 +76,11 @@ export function getHeaders(isJson = true) {
  */
 export async function apiPost(url, body = {}, { timeoutMs = 60000, rawText = false, isFormData = false } = {}) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new DOMException('请求超时', 'TimeoutError')), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new DOMException('请求超时', 'TimeoutError'));
+    }, timeoutMs);
     try {
         const response = await fetch(url, {
             method: 'POST',
@@ -91,6 +95,11 @@ export async function apiPost(url, body = {}, { timeoutMs = 60000, rawText = fal
             throw new Error(`HTTP ${response.status}${detail ? ': ' + detail.slice(0, 120) : ''}`);
         }
         return rawText ? await response.text() : await response.json().catch(() => ({ ok: true }));
+    } catch (err) {
+        if (timedOut && err && typeof err === 'object') {
+            err._stsTimeout = true;
+        }
+        throw err;
     } finally {
         clearTimeout(timer);
     }
@@ -101,7 +110,11 @@ export async function apiPost(url, body = {}, { timeoutMs = 60000, rawText = fal
  */
 export async function apiGet(url, { timeoutMs = 30000, rawText = false } = {}) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new DOMException('请求超时', 'TimeoutError')), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new DOMException('请求超时', 'TimeoutError'));
+    }, timeoutMs);
     try {
         const response = await fetch(url, {
             method: 'GET',
@@ -114,6 +127,11 @@ export async function apiGet(url, { timeoutMs = 30000, rawText = false } = {}) {
             throw new Error(`HTTP ${response.status}`);
         }
         return rawText ? await response.text() : await response.json();
+    } catch (err) {
+        if (timedOut && err && typeof err === 'object') {
+            err._stsTimeout = true;
+        }
+        throw err;
     } finally {
         clearTimeout(timer);
     }
