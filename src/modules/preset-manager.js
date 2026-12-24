@@ -17,6 +17,7 @@ import {
     safeImport,
 } from '../core/context.js';
 import { analyzeRegexScriptRisk } from '../core/css-merge.js';
+import { deleteScanSnapshot, readScanSnapshot, writeScanSnapshot } from '../core/scan-store.js';
 import { getSettings } from '../core/settings.js';
 import {
     BUILTIN_PROMPT_IDS,
@@ -224,7 +225,11 @@ export async function saveChatCompletionPreset(name, presetData) {
     // 后端会对文件名做净化，以返回的实际名称为准
     const savedName = typeof res?.name === 'string' && res.name ? res.name : name;
     cachedPresetScan = null;
-    try { await syncPresetMemory(savedName, presetData); } catch {}
+    let syncedMem = false;
+    try { syncedMem = Boolean(await syncPresetMemory(savedName, presetData)); } catch {}
+    if (!syncedMem) {
+        deleteScanSnapshot(PRESET_SNAPSHOT_KEY).catch(() => {});
+    }
     return savedName;
 }
 
@@ -233,8 +238,8 @@ async function deleteChatCompletionPreset(name) {
         apiId: 'openai',
         name,
     });
-    cachedPresetScan = null;
     try { await syncPresetMemory(name, null); } catch {}
+    await prunePresetSnapshotByNames([name]);
 }
 
 function buildUniqueSkeletonSet(prompts) {
@@ -535,7 +540,229 @@ function mergePresetData(newPreset, oldPreset, {
     return merged;
 }
 
+const PRESET_SNAPSHOT_KEY = 'presets_v1';
 let cachedPresetScan = null;
+
+function summarizePresetDataStats(data) {
+    const d = data || {};
+    const prompts = Array.isArray(d.prompts) ? d.prompts.filter(pr => pr && !pr.marker) : [];
+    const switches = extractPromptSwitchMap(d);
+    let enabledCount = 0;
+    for (const pr of prompts) {
+        const sw = switches.byId.get(pr.identifier);
+        if (sw !== undefined ? sw : pr.enabled !== false) enabledCount++;
+    }
+    const boundRegexCount = Array.isArray(d?.extensions?.regex_scripts) ? d.extensions.regex_scripts.length : 0;
+    const sizeBytes = byteLength(JSON.stringify(d));
+    const tempVal = d.temperature ?? d.temp ?? '-';
+    const maxCtxVal = d.openai_max_context ?? d.max_context ?? '-';
+    const maxTokVal = d.openai_max_tokens ?? d.max_tokens ?? '-';
+    return {
+        d,
+        promptCount: prompts.length,
+        enabledCount,
+        boundRegexCount,
+        sizeBytes,
+        tempVal,
+        maxCtxVal,
+        maxTokVal,
+    };
+}
+
+function buildSinglePresetListItem(p, activeName) {
+    const isDefault = p.name === 'Default';
+    const isActive = p.name === activeName;
+    const {
+        d,
+        promptCount,
+        enabledCount,
+        boundRegexCount,
+        sizeBytes,
+        tempVal,
+        maxCtxVal,
+        maxTokVal,
+    } = summarizePresetDataStats(p.data);
+
+    const badges = [];
+    if (isDefault) badges.push({ text: '默认', type: '' });
+    if (isActive) badges.push({ text: '使用中', type: 'em' });
+    if (promptCount) badges.push({ text: `${promptCount} 条目 · 开 ${enabledCount}`, type: '' });
+    if (boundRegexCount) badges.push({ text: `正则 ${boundRegexCount}`, type: 'good' });
+
+    return {
+        id: p.name,
+        name: p.name,
+        sub: `温度 ${tempVal} · 上下文 ${maxCtxVal} · 回复 ${maxTokVal}`,
+        badges,
+        inUse: isActive,
+        systemLocked: isDefault,
+        sizeBytes,
+        promptCount,
+        enabledCount,
+        boundRegexCount,
+        rawData: d,
+    };
+}
+
+function syncPresetItemsActiveLock(items, activeName) {
+    let changed = false;
+    for (const it of (Array.isArray(items) ? items : [])) {
+        const isAct = it.name === activeName;
+        if (Boolean(it.inUse) !== isAct) changed = true;
+        it.inUse = isAct;
+        const hadBadge = Array.isArray(it.badges) && it.badges.some(b => b.text === '使用中');
+        if (isAct && !hadBadge) {
+            it.badges = Array.isArray(it.badges) ? [...it.badges] : [];
+            const insertIdx = it.badges[0]?.text === '默认' ? 1 : 0;
+            it.badges.splice(insertIdx, 0, { text: '使用中', type: 'em' });
+            changed = true;
+        } else if (!isAct && hadBadge) {
+            it.badges = it.badges.filter(b => b.text !== '使用中');
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+function persistPresetSnapshot() {
+    if (!cachedPresetScan) return;
+    // 持久化至 IndexedDB 时剥离大体积 rawData（打开时零请求直连酒馆内存 openai_settings 按需补回）
+    const lightItems = cachedPresetScan.items.map(({ rawData, ...rest }) => rest);
+    const lightClusters = (cachedPresetScan.similarClusters || []).map(cl => ({
+        id: cl.id,
+        title: cl.title,
+        reason: cl.reason,
+        memberNames: (cl.members || []).map(m => m.name).filter(Boolean),
+    }));
+    writeScanSnapshot(PRESET_SNAPSHOT_KEY, {
+        items: lightItems,
+        clusterGroups: lightClusters,
+        activeName: cachedPresetScan.activeName || '',
+    }).catch(() => {});
+}
+
+async function prunePresetSnapshotByNames(deletedNames = []) {
+    const delSet = new Set((Array.isArray(deletedNames) ? deletedNames : []).filter(Boolean));
+    if (!delSet.size) return;
+    if (!cachedPresetScan) {
+        const snap = await readScanSnapshot(PRESET_SNAPSHOT_KEY);
+        if (snap?.data && Array.isArray(snap.data.items)) {
+            const items = snap.data.items.filter(it => !delSet.has(it.name));
+            const itemMap = new Map(items.map(it => [it.name, it]));
+            const similarClusters = (Array.isArray(snap.data.clusterGroups) ? snap.data.clusterGroups : [])
+                .map((g) => {
+                    const members = (g.memberNames || []).filter(n => !delSet.has(n)).map(n => itemMap.get(n)).filter(Boolean);
+                    return members.length >= 2 ? { id: g.id, title: g.title, reason: g.reason, members } : null;
+                })
+                .filter(Boolean);
+            cachedPresetScan = {
+                items,
+                similarClusters,
+                activeName: snap.data.activeName || '',
+            };
+            persistPresetSnapshot();
+            return;
+        }
+        return;
+    }
+    cachedPresetScan.items = cachedPresetScan.items.filter(it => !delSet.has(it.name));
+    cachedPresetScan.similarClusters = (cachedPresetScan.similarClusters || [])
+        .map(cl => ({ ...cl, members: cl.members.filter(m => !delSet.has(m.name)) }))
+        .filter(cl => cl.members.length >= 2);
+    persistPresetSnapshot();
+}
+
+async function hydrateAndReconcilePresetScan() {
+    let rawSnapClusters = null;
+    if (!cachedPresetScan) {
+        const snap = await readScanSnapshot(PRESET_SNAPSHOT_KEY);
+        if (!snap?.data || !Array.isArray(snap.data.items)) return false;
+        rawSnapClusters = Array.isArray(snap.data.clusterGroups) ? snap.data.clusterGroups : [];
+        cachedPresetScan = {
+            items: snap.data.items,
+            similarClusters: [],
+            activeName: snap.data.activeName || '',
+        };
+    }
+
+    const oaiMod = await safeImport(OPENAI_MODULE);
+    const hasMemPresets = Boolean(oaiMod?.openai_settings && oaiMod?.openai_setting_names);
+    const liveInfo = readLiveActivePresetInfo();
+    const activeName = liveInfo.active || cachedPresetScan.activeName || '';
+
+    if (hasMemPresets) {
+        const { list } = await fetchAllChatCompletionPresets();
+        if (list.length > 0) {
+            const oldByName = new Map(cachedPresetScan.items.map(it => [it.name, it]));
+            const nextItems = [];
+            let contentMutated = false;
+            let activeChanged = activeName !== cachedPresetScan.activeName;
+
+            for (const p of list) {
+                const prev = oldByName.get(p.name);
+                const freshItem = buildSinglePresetListItem(p, activeName);
+                if (!prev
+                    || prev.sizeBytes !== freshItem.sizeBytes
+                    || prev.promptCount !== freshItem.promptCount
+                    || prev.enabledCount !== freshItem.enabledCount
+                    || prev.boundRegexCount !== freshItem.boundRegexCount) {
+                    contentMutated = true;
+                }
+                if (prev && Boolean(prev.inUse) !== freshItem.inUse) {
+                    activeChanged = true;
+                }
+                nextItems.push(freshItem);
+            }
+            if (nextItems.length !== cachedPresetScan.items.length) contentMutated = true;
+            cachedPresetScan.items = nextItems;
+
+            if (contentMutated) {
+                const threshold = Math.max(0.68, Number(getSettings().similarityThreshold) || 0.68);
+                const nonDefault = nextItems.filter(it => it.name && !it.systemLocked);
+                cachedPresetScan.similarClusters = await clusterSimilarItems(nonDefault, {
+                    getFingerprint: (it) => preparePresetFingerprint(it.rawData, it.name),
+                    evaluateSimilarity: (fpA, fpB) => evaluatePreparedPresetSimilarity(fpA, fpB),
+                    getName: (it) => it.name,
+                    isPinned: (it) => it.inUse,
+                    threshold,
+                });
+            } else {
+                const itemMap = new Map(nextItems.map(it => [it.name, it]));
+                const sourceGroups = rawSnapClusters
+                    || (cachedPresetScan.similarClusters || []).map(cl => ({
+                        id: cl.id,
+                        title: cl.title,
+                        reason: cl.reason,
+                        memberNames: (cl.members || []).map(m => m.name),
+                    }));
+                cachedPresetScan.similarClusters = sourceGroups
+                    .map((g) => {
+                        const members = (g.memberNames || []).map(n => itemMap.get(n)).filter(Boolean);
+                        return members.length >= 2 ? { id: g.id, title: g.title, reason: g.reason, members } : null;
+                    })
+                    .filter(Boolean);
+            }
+
+            cachedPresetScan.activeName = activeName;
+            if (contentMutated || activeChanged) persistPresetSnapshot();
+            return true;
+        }
+    }
+
+    const lockChanged = syncPresetItemsActiveLock(cachedPresetScan.items, activeName);
+    if (rawSnapClusters) {
+        const itemMap = new Map(cachedPresetScan.items.map(it => [it.name, it]));
+        cachedPresetScan.similarClusters = rawSnapClusters
+            .map((g) => {
+                const members = (g.memberNames || []).map(n => itemMap.get(n)).filter(Boolean);
+                return members.length >= 2 ? { id: g.id, title: g.title, reason: g.reason, members } : null;
+            })
+            .filter(Boolean);
+    }
+    cachedPresetScan.activeName = activeName;
+    if (lockChanged) persistPresetSnapshot();
+    return true;
+}
 
 function readLiveActivePresetInfo() {
     const sel = getPresetSelectEl();
@@ -543,14 +770,11 @@ function readLiveActivePresetInfo() {
     if (!active) {
         try { active = getSTContext()?.getPresetManager?.('openai')?.getSelectedPresetName?.() || ''; } catch {}
     }
-    const names = sel
-        ? [...sel.options].filter(o => o.value !== '' && o.textContent?.trim()).map(o => o.textContent.trim())
-        : null;
-    return { active, listSig: names ? names.join('\0') : null };
+    return { active };
 }
 
 /**
- * 原地渲染预设多选删除视图（首次手动触发扫描与同源查重 + 实时进度条 + 会话缓存）
+ * 原地渲染预设多选删除视图（首次扫描后持久化记忆 + 零请求实时对齐 + 手动重扫）
  */
 export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, forceScan = false } = {}) {
     footerEl.replaceChildren();
@@ -566,43 +790,7 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
         const total = Math.max(1, list.length);
         for (let i = 0; i < list.length; i++) {
             if (shouldAbort()) return;
-            const p = list[i];
-            const isDefault = p.name === 'Default';
-            const isActive = p.name === activeName;
-            const d = p.data || {};
-            const prompts = Array.isArray(d.prompts) ? d.prompts.filter(pr => pr && !pr.marker) : [];
-            const switches = extractPromptSwitchMap(d);
-            let enabledCount = 0;
-            for (const pr of prompts) {
-                const sw = switches.byId.get(pr.identifier);
-                if (sw !== undefined ? sw : pr.enabled !== false) enabledCount++;
-            }
-            const boundRegexCount = Array.isArray(d?.extensions?.regex_scripts) ? d.extensions.regex_scripts.length : 0;
-            const sizeBytes = byteLength(JSON.stringify(d));
-
-            const badges = [];
-            if (isDefault) badges.push({ text: '默认', type: '' });
-            if (isActive) badges.push({ text: '使用中', type: 'em' });
-            if (prompts.length) badges.push({ text: `${prompts.length} 条目 · 开 ${enabledCount}`, type: '' });
-            if (boundRegexCount) badges.push({ text: `正则 ${boundRegexCount}`, type: 'good' });
-
-            const tempVal = d.temperature ?? d.temp ?? '-';
-            const maxCtxVal = d.openai_max_context ?? d.max_context ?? '-';
-            const maxTokVal = d.openai_max_tokens ?? d.max_tokens ?? '-';
-
-            items.push({
-                id: p.name,
-                name: p.name,
-                sub: `温度 ${tempVal} · 上下文 ${maxCtxVal} · 回复 ${maxTokVal}`,
-                badges,
-                inUse: isActive,
-                systemLocked: isDefault,
-                sizeBytes,
-                promptCount: prompts.length,
-                enabledCount,
-                boundRegexCount,
-                rawData: d,
-            });
+            items.push(buildSinglePresetListItem(list[i], activeName));
             if (i % 8 === 0 || i === list.length - 1) {
                 progress.update(Math.round(((i + 1) / total) * 55), 100, `解析预设 ${i + 1}/${total}`);
             }
@@ -630,8 +818,8 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
                 items,
                 similarClusters,
                 activeName: liveInfo.active || activeName,
-                listSig: liveInfo.listSig,
             };
+            persistPresetSnapshot();
             renderScannedList();
         }
     };
@@ -642,17 +830,7 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
         const liveInfo = readLiveActivePresetInfo();
         const activeName = liveInfo.active || cachedPresetScan.activeName || '';
         cachedPresetScan.activeName = activeName;
-        for (const it of items) {
-            const isAct = it.name === activeName;
-            it.inUse = isAct;
-            const hadBadge = it.badges.some(b => b.text === '使用中');
-            if (isAct && !hadBadge) {
-                const insertIdx = it.badges[0]?.text === '默认' ? 1 : 0;
-                it.badges.splice(insertIdx, 0, { text: '使用中', type: 'em' });
-            } else if (!isAct && hadBadge) {
-                it.badges = it.badges.filter(b => b.text !== '使用中');
-            }
-        }
+        syncPresetItemsActiveLock(items, activeName);
 
         const extraHeaderActions = document.createElement('div');
         extraHeaderActions.className = 'sts-row';
@@ -674,14 +852,24 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
             mergeGroupBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
             mergeGroupBtn.innerHTML = `<i class="fa-solid fa-layer-group"></i><span>同源去重 (${similarClusters.length} 组)</span>`;
             mergeGroupBtn.onclick = safeAsync(async () => {
+                // 若部分成员刚从快照恢复且尚未挂载 rawData，按需补齐一次
+                if (similarClusters.some(cl => cl.members.some(m => !m.rawData))) {
+                    const { list } = await fetchAllChatCompletionPresets();
+                    const map = new Map(list.map(p => [p.name, p.data]));
+                    for (const cl of similarClusters) {
+                        for (const m of cl.members) {
+                            if (!m.rawData && map.has(m.name)) m.rawData = map.get(m.name);
+                        }
+                    }
+                }
                 const changed = await openPresetGroupMergeModal({
                     clusters: similarClusters,
                     activeName,
                     isImport: false,
                 });
                 if (changed) {
-                    cachedPresetScan = null;
-                    await renderPresetCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+                    await hydrateAndReconcilePresetScan();
+                    renderScannedList();
                 }
             }, '同源预设合并失败');
             extraHeaderActions.appendChild(mergeGroupBtn);
@@ -697,10 +885,7 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
             defaultSort: 'size',
             items,
             onClose,
-            onReload: () => {
-                cachedPresetScan = null;
-                return renderPresetCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
-            },
+            onReload: () => renderPresetCleanupView(bodyEl, footerEl, { onClose, forceScan: false }),
             onDelete: async (selectedNames) => {
                 let deleted = 0;
                 for (const name of selectedNames) {
@@ -711,7 +896,6 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
                         console.error(`[ST-Slimmer] 删除预设 ${name} 失败:`, err);
                     }
                 }
-                cachedPresetScan = null;
                 const failCount = selectedNames.length - deleted;
                 if (failCount > 0) notify('warning', `已清理 ${deleted} 个预设，${failCount} 个删除失败（详见控制台）`);
                 else notify('success', `已清理 ${deleted} 个预设`);
@@ -719,14 +903,13 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
         });
     };
 
-    const liveCheck = readLiveActivePresetInfo();
-    if (cachedPresetScan && liveCheck.listSig !== null && cachedPresetScan.listSig !== null && cachedPresetScan.listSig !== liveCheck.listSig) {
-        cachedPresetScan = null;
-    }
-
-    if (cachedPresetScan && !forceScan) {
-        renderScannedList();
-        return () => {};
+    if (!forceScan) {
+        const hasSnap = await hydrateAndReconcilePresetScan();
+        if (!bodyEl.isConnected) return () => {};
+        if (hasSnap && cachedPresetScan) {
+            renderScannedList();
+            return () => {};
+        }
     }
 
     const sel = getPresetSelectEl();
@@ -775,19 +958,19 @@ function countRiskyPresetRegexes(presetObj) {
 }
 
 function buildPresetClusterMemberMeta(name, data, { isActive = false, isIncoming = false, id = '' } = {}) {
-    const d = data || {};
-    const prompts = Array.isArray(d.prompts) ? d.prompts.filter(pr => pr && !pr.marker) : [];
-    const switches = extractPromptSwitchMap(d);
-    let enabledCount = 0;
-    for (const pr of prompts) {
-        const sw = switches.byId.get(pr.identifier);
-        if (sw !== undefined ? sw : pr.enabled !== false) enabledCount++;
-    }
-    const boundRegexCount = Array.isArray(d?.extensions?.regex_scripts) ? d.extensions.regex_scripts.length : 0;
+    const {
+        d,
+        promptCount,
+        enabledCount,
+        boundRegexCount,
+        sizeBytes,
+        tempVal,
+        maxCtxVal,
+    } = summarizePresetDataStats(data);
     const badges = [];
     if (isIncoming) badges.push({ text: '本次导入', type: 'em' });
     if (isActive) badges.push({ text: '使用中', type: 'good' });
-    if (prompts.length) badges.push({ text: `${prompts.length} 条目 · 开 ${enabledCount}`, type: '' });
+    if (promptCount) badges.push({ text: `${promptCount} 条目 · 开 ${enabledCount}`, type: '' });
     if (boundRegexCount) badges.push({ text: `正则 ${boundRegexCount}`, type: '' });
 
     return {
@@ -796,9 +979,9 @@ function buildPresetClusterMemberMeta(name, data, { isActive = false, isIncoming
         rawData: d,
         isIncoming,
         isActive,
-        sizeBytes: byteLength(JSON.stringify(d)),
+        sizeBytes,
         badges,
-        sub: `温度 ${d.temperature ?? d.temp ?? '-'} · 上下文 ${d.openai_max_context ?? d.max_context ?? '-'}`,
+        sub: `温度 ${tempVal} · 上下文 ${maxCtxVal}`,
     };
 }
 
@@ -1232,7 +1415,11 @@ async function scanPresetImportCandidates(file, settings) {
             candidates.push({ ...oldItem, sim });
         }
     }
-    candidates.sort((a, b) => b.sim.score - a.sim.score || a.name.localeCompare(b.name));
+    candidates.sort((a, b) => (
+        Number(b.name === activeName) - Number(a.name === activeName)
+        || b.sim.score - a.sim.score
+        || b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' })
+    ));
     return { newName, newPreset, candidates, activeName };
 }
 

@@ -390,8 +390,23 @@ export function bindFileInputInterceptor({
 }
 
 let archiveCacheEpoch = 0;
-export const bumpArchiveCacheEpoch = () => ++archiveCacheEpoch;
+const dirtyArchiveProfileKeys = new Set();
+export const bumpArchiveCacheEpoch = (explicitProfileKey = '') => {
+    if (typeof explicitProfileKey === 'string' && /^(?:char|group):/.test(explicitProfileKey)) {
+        dirtyArchiveProfileKeys.add(explicitProfileKey);
+    }
+    const active = getActiveChatTarget();
+    if (active?.profileKey) {
+        dirtyArchiveProfileKeys.add(active.profileKey);
+    }
+    return ++archiveCacheEpoch;
+};
 export const getArchiveCacheEpoch = () => archiveCacheEpoch;
+export const consumeDirtyArchiveProfileKeys = () => {
+    const keys = [...dirtyArchiveProfileKeys];
+    dirtyArchiveProfileKeys.clear();
+    return keys;
+};
 
 export function nextFrame() {
     return new Promise(resolve => setTimeout(resolve, 0));

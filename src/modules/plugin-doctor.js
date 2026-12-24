@@ -1,11 +1,10 @@
 /**
- * 插件体检、负载排行与源码级存储归属分析中心 v1.3 (Plugin Doctor & Footprint Analyzer)
- * 升级特性：
- * - 零请求优先读取酒馆内存 extensions.js (extensionNames / getExtensionManifest)，避免重复拉取 manifest.json；
- * - 零请求聚合 PerformanceResourceTiming 统计各插件运行期加载资源体积、文件数与耗时；
- * - 静态反查全部已装扩展（含已禁用扩展）的 JS 源码（结果按版本哈希轻量缓存，不驻留源码字符串），精准提取其持有的 extension_settings / localStorage / IndexedDB 键名，彻底消除“目录名≠配置键名”的误判；
- * - 支持按综合负载 / 配置缓存 / 加载资源排序排行，并在物理卸载扩展时可选一键连带清理其遗留数据；
- * - 联动扫描【酒馆助手 (TavernHelper)】脚本中的重复与功能重叠项。
+ * 插件体检、负载排行与源码级存储归属分析中心 v1.4 (Plugin Doctor & Footprint Analyzer)
+ * 核心特性：
+ * - 零请求优先读取酒馆内存 extensions.js 清单，结合 PerformanceResourceTiming 统计各插件运行期加载体积、文件数与耗时；
+ * - 静态解析已装扩展（含已关闭扩展）的 JS 源码（结果按版本签名轻量缓存，不驻留源码字符串），提取存储键归属与通用功能行为特征；
+ * - 支持按综合负载 / 配置缓存 / 加载资源排序排行，并在物理卸载扩展时可选连带清理其遗留数据；
+ * - 支持联动梳理酒馆助手 (TavernHelper) 全局与预设脚本中的重名与同类功能项。
  */
 
 import {
@@ -21,7 +20,8 @@ import {
     safeDecodeURIComponent,
     safeImport,
 } from '../core/context.js';
-import { getSettings } from '../core/settings.js';
+import { SCAN_CACHE_DB_NAME, deleteScanSnapshot, readScanSnapshot, writeScanSnapshot } from '../core/scan-store.js';
+import { getSettings, saveSettings } from '../core/settings.js';
 import { normalizeSkeletonName } from '../core/similarity.js';
 import {
     confirmModal,
@@ -93,45 +93,238 @@ export function deleteIndexedDbDatabase(dbName) {
     });
 }
 
-const KNOWN_CONFLICT_RULES = [
+export const EXT_CAPABILITY_CACHE_LS_KEY = 'st_slimmer_ext_caps_v1';
+const EXT_CAPABILITY_SCHEMA_VER = 2;
+
+export function buildExtCapabilityCacheSig(rawName, version, jsEntry) {
+    return `${String(rawName || '').trim()}@${String(version || '').trim()}:${String(jsEntry || '').trim()}`;
+}
+
+export function readExtCapabilityCacheItems() {
+    try {
+        const raw = globalThis.localStorage?.getItem(EXT_CAPABILITY_CACHE_LS_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        if (parsed?.v !== EXT_CAPABILITY_SCHEMA_VER || !parsed.items || typeof parsed.items !== 'object') {
+            return {};
+        }
+        return parsed.items;
+    } catch {
+        return {};
+    }
+}
+
+function writeExtCapabilityCacheUpdates(updates) {
+    if (!updates || typeof updates !== 'object' || !Object.keys(updates).length) return;
+    try {
+        const ls = globalThis.localStorage;
+        if (!ls) return;
+        const merged = { ...readExtCapabilityCacheItems() };
+        // 同一扩展升级版本后清理旧版本签名键，避免无 manifest 兜底匹配到历史旧条目
+        for (const upKey of Object.keys(updates)) {
+            if (!upKey.startsWith('th_url:')) {
+                const atIdx = upKey.indexOf('@');
+                if (atIdx > 0) {
+                    const pfx = upKey.slice(0, atIdx + 1);
+                    for (const oldKey of Object.keys(merged)) {
+                        if (oldKey !== upKey && oldKey.startsWith(pfx)) delete merged[oldKey];
+                    }
+                }
+            }
+            merged[upKey] = updates[upKey];
+        }
+        const keys = Object.keys(merged);
+        if (keys.length > 160) {
+            for (const k of keys.slice(0, keys.length - 160)) {
+                delete merged[k];
+            }
+        }
+        ls.setItem(EXT_CAPABILITY_CACHE_LS_KEY, JSON.stringify({
+            v: EXT_CAPABILITY_SCHEMA_VER,
+            items: merged,
+        }));
+    } catch {}
+}
+
+/**
+ * 基于源码接口与运行特征的通用功能标签规则：
+ * - withSelf: true 表示本管家已内置同类功能模块，可客观提示用户按需精简省内存；
+ * - 同一标签被 ≥2 个启用中的第三方插件同时命中时，自动归组提示同类功能并存。
+ */
+const CAPABILITY_RULES = [
     {
-        id: 'self_world_cleanup',
+        id: 'worldbook_manage',
+        label: '世界书批量清理 / 删卡联动',
         withSelf: true,
-        severity: 'medium',
-        matchSlugs: ['st-extension-cleanup-world-lorebook', 'world-info-cleanup', 'cleanup-world-lorebook'],
-        matchDisplayNames: ['世界书大扫除'],
-        reason: '它的世界书清理和「删角色顺带删世界书」功能本管家已经自带啦。两边都开着的话，删角色时会弹两次询问框；平时留你顺手的一个就行，不管也不影响聊天。',
+        peerCategory: '多个插件同时提供「世界书批量清理 / 导入拦截」',
+        peerReason: '都包含孤立世界书清理、原生世界书导入拦截或删卡联动删书逻辑。同时开启可能重复拦截或弹窗，按需保留顺手的一个即可。',
+        test: (src) =>
+            /#world_import_file\b/.test(src)
+            || (/\b(?:CHARACTER_DELETED|delete_button|character_del_button)\b/.test(src)
+                && (/\b(?:world_info|deleteWorldInfo|deleteWorldbook|deleteLorebook)\b/.test(src) || /\/api\/worldinfo\/delete\b/.test(src)))
+            || ((/\/api\/worldinfo\/delete\b/.test(src) || /\b(?:deleteWorldInfo|deleteWorldbook|deleteLorebook)\s*\(/.test(src))
+                && (/\b(?:charLore|getCharacterNames)\b|\/api\/characters\/all\b/.test(src)
+                    || (/\bcharacters\b/.test(src) && /extensions\s*(?:\?\.)?\s*\.\s*world\b/.test(src)))
+                && !/\b(?:createWorldInfoEntry|createWorldbookEntries|createLorebookEntries)\b/.test(src)),
     },
     {
-        id: 'self_chat_cleaner',
+        id: 'chat_slim',
+        label: '聊天记录裁剪 / 存档清理',
         withSelf: true,
-        severity: 'medium',
-        matchSlugs: ['st-chat-cleaner', 'sillytavern-chat-slimmer', 'chat-prune'],
-        matchDisplayNames: ['会话瘦身', '聊天记录清理', '聊天瘦身'],
-        reason: '它的聊天瘦身功能本管家已经自带啦。平时建议只用一个来裁剪聊天，避免同时改同一份存档；如果没开自动裁剪，放着不管也没事。',
+        peerCategory: '多个插件同时提供「聊天记录裁剪 / 存档清理」',
+        peerReason: '都会对聊天楼层、分支 swipe 或历史存档文件做裁剪清理。建议只由一个工具修改存档，避免重复改写同一份聊天记录。',
+        test: (src, { isThScript = false } = {}) =>
+            /\/api\/chats\/(?:group\/)?delete\b/.test(src)
+            || (/\bsaveChat(?:Conditional|Debounced)?\s*\(/.test(src)
+                && (/\bchat\s*\.\s*splice\s*\(/.test(src)
+                    || /\.swipes\s*\.\s*(?:splice|length)\b|\.swipes\s*=\s*\[|\bswipe_info\s*=\s*\[/.test(src)))
+            || (isThScript
+                && /\bdeleteChatMessages\s*\(/.test(src)
+                && /\b(?:POPUP_TYPE\.INPUT|range|swipes|setChatMessages)\b/.test(src)),
     },
     {
-        id: 'group_memory_summarizers',
-        withSelf: false,
-        severity: 'medium',
-        groupTitle: '同时开了多个自动总结/记忆插件',
-        matchSlugs: ['memorybooks', 'st-memory-books', 'qvink-memory', 'sillytavern-summarize-plus', 'auto-summarize'],
-        matchDisplayNames: ['记忆书', '自动总结增强'],
-        reason: '这几个插件都会在聊天后帮你自动写总结。如果两边总结开关都开着，可能会写两遍总结、多花额度；如果你只启用了其中一个的总结功能，就不用管。',
+        id: 'chat_export',
+        label: '聊天 / 小说文本导出',
+        withSelf: true,
+        peerCategory: '多个插件同时提供「聊天 / 小说文本导出」',
+        peerReason: '都提供将聊天内容导出为阅读文档（TXT / MD / EPUB / HTML）的功能。平时可只留常用的一款，减少多余前端加载。',
+        test: (src) => {
+            const readsChat = /\/api\/chats\/(?:group\/)?get\b|\bgetChatMessages\s*\(|\.mes_text\b|\b(?:context|ctx|SillyTavern)\.chat\b/.test(src)
+                || (/\bis_user\b/.test(src) && /\.mes\b/.test(src));
+            if (!readsChat) return false;
+            const hasDownloadTrigger = /\.download\s*=|\bsetAttribute\s*\(\s*['"]download['"]|\bshowSaveFilePicker\s*\(|\bsaveAs\s*\(/.test(src);
+            if (!hasDownloadTrigger) return false;
+            return /\.(?:txt|md|markdown|epub)\b/i.test(src)
+                || /text\/(?:plain|markdown)|application\/epub\+zip/i.test(src)
+                || /(?:download[\s\S]{0,120}\.html?\b|\.html?['"`][\s\S]{0,120}\.download\b)/i.test(src);
+        },
     },
     {
-        id: 'group_preset_managers',
+        id: 'character_manage',
+        label: '角色卡批量清理 / 导入拦截',
+        withSelf: true,
+        peerCategory: '多个插件同时提供「角色卡批量管理 / 导入拦截」',
+        peerReason: '都涉及角色批量删除或导卡输入框拦截。同时拦截导卡控件时可能出现弹窗顺序冲突，按需保留一个即可。',
+        test: (src, { isThScript = false } = {}) =>
+            /#character_import_file\b|\/api\/characters\/delete\b/.test(src)
+            || (isThScript && /\bdeleteCharacter\s*\(/.test(src) && /\bgetCharacterNames\s*\(/.test(src)),
+    },
+    {
+        id: 'preset_manage',
+        label: '预设管理 / 导入合并',
+        withSelf: true,
+        peerCategory: '多个插件同时提供「预设管理 / 导入拦截」',
+        peerReason: '都会接管预设导入或批量删除预设。若预设栏按钮拥挤或导入被重复拦截，关闭其中一个即可。',
+        test: (src, { isThScript = false } = {}) =>
+            /#openai_preset_import_file\b|\/api\/presets\/delete\b|#delete_oai_preset\b/.test(src)
+            || /\bgetPresetManager\s*\([^)]{0,60}\)[\s\S]{0,160}?\.\s*deletePreset\s*\(/.test(src)
+            || (isThScript && /\bdeletePreset\s*\(/.test(src) && /\bgetPresetNames\s*\(/.test(src)),
+    },
+    {
+        id: 'regex_manage',
+        label: '正则批量清理 / 查重',
+        withSelf: true,
+        peerCategory: '多个插件同时提供「正则批量清理 / 查重」',
+        peerReason: '都涉及跨作用域正则批量删除或重复排查，保留顺手的一款管理即可。',
+        test: (src, { isThScript = false } = {}) =>
+            /#import_regex\b/.test(src)
+            || (/extension(?:_s|S)ettings\s*(?:\?\.)?(?:\.\s*regex|\[\s*['"]regex['"]\s*\])\s*(?:\.\s*splice\s*\(|=\s*[^;\r\n]{1,140}?\.filter\s*\()/.test(src)
+                && /\bregex_scripts\b/.test(src)
+                && /(?:查重|去重|重复|批量删除|duplicate)/i.test(src))
+            || (isThScript
+                && /\bgetTavernRegexes\s*\(/.test(src)
+                && /\breplaceTavernRegexes\s*\(/.test(src)
+                && /(?:查重|去重|批量删除|duplicate)/i.test(src)),
+    },
+    {
+        id: 'theme_manage',
+        label: '美化主题清理 / 导入合并',
+        withSelf: true,
+        peerCategory: '多个插件同时提供「美化主题清理 / 导入拦截」',
+        peerReason: '都涉及 UI 美化主题批量清理、外链排查或主题导入拦截，按需保留一款即可。',
+        test: (src, { isThScript = false } = {}) =>
+            /#ui_preset_import_file\b|#theme_import_file\b|\/api\/themes\/delete\b/.test(src)
+            || /\bpower_user\.themes\s*(?:\.\s*splice\s*\(|=\s*[^;\r\n]{1,140}?\.filter\s*\()/.test(src)
+            || (isThScript && /\bpower_user\.themes\b/.test(src) && /\bcustom_css\b/.test(src) && /\b(?:url|Image|fetch)\s*\(/.test(src)),
+    },
+    {
+        id: 'storage_clean',
+        label: '缓存与孤立文件清理',
+        withSelf: true,
+        peerCategory: '多个插件同时提供「缓存与孤立文件清理」',
+        peerReason: '都提供后台孤立文件或闲置背景批量清理功能，平时按需留一个即可减少常驻加载。',
+        test: (src) =>
+            /\/api\/data-maid\//.test(src)
+            || (/\/api\/backgrounds\/delete\b/.test(src) && /\/api\/backgrounds\/all\b/.test(src)),
+    },
+    {
+        id: 'bg_ai_generation',
+        label: '后台自动 AI 生成',
         withSelf: false,
-        severity: 'low',
-        groupTitle: '同时开了多个预设切换工具',
-        matchSlugs: ['st-preset-manager', 'preset-switcher-plus'],
-        matchDisplayNames: ['预设管理器'],
-        reason: '这几个插件都在预设栏加了管理按钮。只要预设栏看着没挤歪、切换正常，就不用处理。',
+        peerCategory: '多个插件在聊天后自动发起后台 AI 请求',
+        peerReason: '都会监听聊天事件并在后台额外调用生成接口（常见于自动总结、记忆表格、动态状态栏等）。同时开启会叠加等待时间与额度消耗，若非刻意搭配可按需精简。',
+        test: (src) =>
+            /\b(?:CHARACTER_MESSAGE_RENDERED|USER_MESSAGE_RENDERED|MESSAGE_RECEIVED|GENERATION_ENDED|CHAT_CHANGED)\b/.test(src)
+            && (/\b(?:generateQuietPrompt|generateRaw)\s*\(/.test(src)
+                || (/\bgenerate\s*\(/.test(src) && /\b(?:should_silence|quiet_prompt)\b/.test(src)))
+            && (/\b(?:setExtensionPrompt|saveWorldInfo|chat_metadata|saveMetadata|createWorldInfoEntry|updateWorldbookWith|injectPrompts)\b/.test(src)
+                || /\/api\/worldinfo\/edit\b/.test(src)),
     },
 ];
 
-// 与本插件功能有交叉的常见酒馆助手脚本关键词
-const OVERLAPPING_TH_SCRIPT_NAMES = ['会话瘦身', '美化分诊台', '世界书清理'];
+const CAPABILITY_RULE_BY_ID = new Map(CAPABILITY_RULES.map(r => [r.id, r]));
+
+export function getSelfOverlapCapabilityIds(capabilities) {
+    if (!Array.isArray(capabilities) || !capabilities.length) return [];
+    return capabilities.filter(id => CAPABILITY_RULE_BY_ID.get(id)?.withSelf);
+}
+
+export function formatCapabilityLabels(capabilityIds) {
+    if (!Array.isArray(capabilityIds) || !capabilityIds.length) return [];
+    return capabilityIds.map(id => CAPABILITY_RULE_BY_ID.get(id)?.label).filter(Boolean);
+}
+
+/**
+ * 在未截断的完整源码上快速识别「脚本运行引擎 / 沙箱 SDK 底座」（耗时 < 0.2ms）：
+ * 这类底座扩展只向外部脚本暴露 API 能力（或内置未导入的在线脚本目录），自身并不会在用户未启用对应脚本时主动执行清理拦截，
+ * 因此必须豁免底座本体的重叠误报，转而精准检查其中真正被用户载入并启用的脚本。
+ */
+function detectSdkPlatformFromRawSource(rawCode) {
+    if (typeof rawCode !== 'string' || !rawCode) return false;
+    if (/(?:globalThis|window)\s*\.\s*TavernHelper\s*=/.test(rawCode)) return true;
+    if (/\bgetTavernHelperExtensionId\b/.test(rawCode) && /\bgetScriptTrees\b/.test(rawCode)) return true;
+
+    const exposesGlobalSdk = /(?:globalThis|window)\s*\.\s*[A-Za-z_$][\w$]{2,}\s*=|\bObject\.(?:assign|defineProperty)\s*\(\s*(?:globalThis|window)\b/.test(rawCode);
+    if (!exposesGlobalSdk) return false;
+    const hasIframeSandboxRuntime = /third_party_script\.html|third_party_message\.html|\bsrcdoc\b|\bcontentWindow\b/.test(rawCode)
+        && /\bpostMessage\s*\(/.test(rawCode)
+        && /\baddEventListener\s*\(\s*['"]message['"]/.test(rawCode);
+    return hasIframeSandboxRuntime;
+}
+
+/**
+ * 从已剥离注释的源码字符串中提取功能行为指纹
+ */
+function detectCapabilitiesFromSource(strippedCode, { isThScript = false, rawIsSdkPlatform = false } = {}) {
+    if (typeof strippedCode !== 'string' || !strippedCode) {
+        return { capabilities: [], isSdkPlatform: Boolean(rawIsSdkPlatform) };
+    }
+    const capabilities = [];
+    for (const rule of CAPABILITY_RULES) {
+        try {
+            if (rule.test(strippedCode, { isThScript })) {
+                capabilities.push(rule.id);
+            }
+        } catch {}
+    }
+
+    let isSdkPlatform = Boolean(rawIsSdkPlatform);
+    if (!isThScript && !isSdkPlatform && detectSdkPlatformFromRawSource(strippedCode)) {
+        isSdkPlatform = true;
+    }
+
+    return { capabilities, isSdkPlatform };
+}
 
 function cleanFolderSlug(extName) {
     return String(extName || '').replace(/^third-party\//i, '').trim();
@@ -175,8 +368,91 @@ function getTavernHelper() {
     return globalThis.TavernHelper || globalThis.window?.TavernHelper || null;
 }
 
+function extractRemoteModuleUrlsFromThScript(rawCode) {
+    if (typeof rawCode !== 'string' || !rawCode || rawCode.length > 2400) return [];
+    const urls = [];
+    const re = /(?:^|[\r\n;])\s*import\s+(?:[^'"\r\n;]{1,120}?\s+from\s+)?['"](https?:\/\/[^'"\s]+\.m?js(?:\?[^'"\s]*)?)['"]/g;
+    let m;
+    while ((m = re.exec(rawCode)) !== null && urls.length < 3) {
+        if (!urls.includes(m[1])) urls.push(m[1]);
+    }
+    return urls;
+}
+
 /**
- * 若用户安装了酒馆助手 (TavernHelper)，扫描其中的脚本树，识别重复脚本及功能重叠脚本
+ * 对酒馆助手中「实际处于运行状态」且通过 `import 'https://...'` 远程加载的脚本（如从酒馆助手「内置库」导入并开启的脚本），
+ * 按需拉取一次远程脚本代码提取能力特征并缓存到 st_slimmer_ext_caps_v1；未导入或未开启的内置库脚本 0 请求、绝不误报。
+ */
+async function hydrateTavernHelperRemoteScriptCapabilities({ shouldAbort = null } = {}) {
+    const th = getTavernHelper();
+    if (typeof th?.getScriptTrees !== 'function') return;
+
+    const ctx = getSTContext();
+    const thSettings = ctx?.extensionSettings?.tavern_helper;
+    const enabledCfg = thSettings?.script?.enabled;
+    const loadedPreset = typeof th.getLoadedPresetName === 'function' ? String(th.getLoadedPresetName() || '') : '';
+
+    const scopes = [
+        ['global', enabledCfg?.global !== false],
+        ['preset', Array.isArray(enabledCfg?.presets) ? Boolean(loadedPreset && enabledCfg.presets.includes(loadedPreset)) : true],
+    ];
+
+    const capCache = readExtCapabilityCacheItems();
+    const pendingUrls = new Set();
+
+    const collect = (nodes, folderEnabled = true) => {
+        if (!Array.isArray(nodes) || !folderEnabled) return;
+        for (const node of nodes) {
+            if (node?.type === 'folder') {
+                if (node.enabled !== false) collect(node.scripts, true);
+            } else if (node?.type === 'script' && node.enabled) {
+                const rawCode = typeof node.content === 'string'
+                    ? node.content
+                    : (typeof node.script === 'string' ? node.script : (typeof node.code === 'string' ? node.code : ''));
+                for (const url of extractRemoteModuleUrlsFromThScript(rawCode)) {
+                    const cacheKey = `th_url:${url}`;
+                    if (!Object.hasOwn(capCache, cacheKey)) pendingUrls.add(url);
+                }
+            }
+        }
+    };
+
+    for (const [scope, containerOn] of scopes) {
+        if (!containerOn) continue;
+        try { collect(th.getScriptTrees({ type: scope }), true); } catch {}
+    }
+
+    if (!pendingUrls.size || typeof globalThis.fetch !== 'function') return;
+
+    const cacheUpdates = {};
+    await runBoundedPool([...pendingUrls].slice(0, 8), async (url) => {
+        if (shouldAbort?.()) return;
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = setTimeout(() => ctrl?.abort?.(), 3500);
+        try {
+            const res = await globalThis.fetch(url, {
+                method: 'GET',
+                cache: 'force-cache',
+                credentials: 'omit',
+                signal: ctrl?.signal,
+            });
+            if (!res?.ok) return;
+            const text = await res.text();
+            if (!text) return;
+            const stripped = stripJsCommentsPreserveStrings(text);
+            const { capabilities } = detectCapabilitiesFromSource(stripped, { isThScript: true });
+            cacheUpdates[`th_url:${url}`] = { caps: capabilities, sdk: 0 };
+        } catch {} finally {
+            clearTimeout(timer);
+        }
+    }, { concurrency: 3, shouldAbort });
+
+    writeExtCapabilityCacheUpdates(cacheUpdates);
+}
+
+/**
+ * 若用户安装了酒馆助手 (TavernHelper)，严格按其真实三层生效逻辑（分类总开关 && 文件夹开关 && 脚本开关）
+ * 扫描实际运行中的脚本行为与重名项；未导入或未启用的内置库示例绝不计入重叠。
  */
 function scanTavernHelperScripts() {
     const th = getTavernHelper();
@@ -184,54 +460,121 @@ function scanTavernHelperScripts() {
         return { available: false, scripts: [], findings: [] };
     }
 
+    const ctx = getSTContext();
+    const thSettings = ctx?.extensionSettings?.tavern_helper;
+    const enabledCfg = thSettings?.script?.enabled;
+    const loadedPreset = typeof th.getLoadedPresetName === 'function' ? String(th.getLoadedPresetName() || '') : '';
+    const curCharAvatar = (ctx?.characterId != null && !ctx?.groupId)
+        ? String(ctx?.characters?.[ctx.characterId]?.avatar || '')
+        : '';
+
     const scopes = [
-        ['global', '全局助手脚本'],
-        ['preset', '预设助手脚本'],
-        ['character', '角色助手脚本'],
+        ['global', '全局助手脚本', enabledCfg?.global !== false],
+        [
+            'preset',
+            '预设助手脚本',
+            Array.isArray(enabledCfg?.presets) ? Boolean(loadedPreset && enabledCfg.presets.includes(loadedPreset)) : true,
+        ],
+        [
+            'character',
+            '角色助手脚本',
+            Array.isArray(enabledCfg?.characters) ? Boolean(curCharAvatar && enabledCfg.characters.includes(curCharAvatar)) : true,
+        ],
     ];
+
+    const capCache = readExtCapabilityCacheItems();
     const scripts = [];
 
-    const walk = (nodes, scope, scopeLabel, folder = '') => {
+    const walk = (nodes, scope, scopeLabel, containerEnabled, folder = '', folderEnabled = true) => {
         if (!Array.isArray(nodes)) return;
         for (const node of nodes) {
             if (node?.type === 'folder') {
-                walk(node.scripts, scope, scopeLabel, node.name || '');
+                const subFolderOn = folderEnabled && (node.enabled !== false);
+                walk(node.scripts, scope, scopeLabel, containerEnabled, node.name || '', subFolderOn);
             } else if (node?.type === 'script' && node.id) {
+                const scriptToggleOn = Boolean(node.enabled);
+                const actuallyEnabled = Boolean(containerEnabled && folderEnabled && scriptToggleOn);
+                let capabilities = [];
+                // 仅对当前真正载入运行中的全局/预设脚本提取能力（不打扰未生效脚本与角色卡内嵌玩法脚本，不驻留源码字符串）
+                if (actuallyEnabled && (scope === 'global' || scope === 'preset')) {
+                    const rawCode = typeof node.content === 'string'
+                        ? node.content
+                        : (typeof node.script === 'string' ? node.script : (typeof node.code === 'string' ? node.code : ''));
+                    if (rawCode) {
+                        const capSet = new Set();
+                        const stripped = stripJsCommentsPreserveStrings(rawCode);
+                        for (const c of detectCapabilitiesFromSource(stripped, { isThScript: true }).capabilities) {
+                            capSet.add(c);
+                        }
+                        for (const url of extractRemoteModuleUrlsFromThScript(rawCode)) {
+                            const cachedRemote = capCache[`th_url:${url}`];
+                            if (Array.isArray(cachedRemote?.caps)) {
+                                for (const c of cachedRemote.caps) capSet.add(c);
+                            }
+                        }
+                        capabilities = [...capSet];
+                    }
+                }
                 scripts.push({
                     id: String(node.id),
                     name: String(node.name || '未命名脚本'),
                     scope,
                     scopeLabel,
                     folder,
-                    enabled: Boolean(node.enabled),
+                    enabled: scriptToggleOn,
+                    actuallyEnabled,
+                    capabilities,
                 });
             }
         }
     };
 
-    for (const [scope, label] of scopes) {
+    for (const [scope, label, containerOn] of scopes) {
         try {
-            walk(th.getScriptTrees({ type: scope }), scope, label);
+            walk(th.getScriptTrees({ type: scope }), scope, label, containerOn);
         } catch {}
     }
 
     const findings = [];
 
-    // 1. 与本插件功能交叉的助手脚本提示
-    const overlapScripts = scripts.filter(s =>
-        OVERLAPPING_TH_SCRIPT_NAMES.some(kw => s.name.includes(kw)),
-    );
+    // 1. 与本管家内置功能重叠且当前实际运行中的全局/预设助手脚本
+    const overlapScripts = [];
+    const overlapLines = [];
+    for (const s of scripts) {
+        if (!s.actuallyEnabled || (s.scope !== 'global' && s.scope !== 'preset')) continue;
+        const selfCaps = getSelfOverlapCapabilityIds(s.capabilities);
+        if (!selfCaps.length) continue;
+        overlapScripts.push(s);
+        overlapLines.push(`「${s.name}」相近模块：${formatCapabilityLabels(selfCaps).join('、')}`);
+    }
     if (overlapScripts.length) {
         findings.push({
             id: 'th_self_overlap',
-            category: '酒馆助手里有功能重复的脚本',
+            category: '酒馆助手里有功能重叠的启用脚本',
             severity: 'medium',
-            reason: '酒馆助手里装了同类的瘦身或清理脚本，本管家已经自带这些功能啦。平时用着没异常可以不管，想省点内存可以把旧脚本关掉。',
+            reason: '以下实际运行中的助手脚本包含与本管家相近的功能模块。可按使用习惯点右侧「关闭脚本」减少重复运行，需要共存也可直接保留。',
+            extraLines: overlapLines.slice(0, 8),
             thScripts: overlapScripts,
         });
     }
 
-    // 2. 酒馆助手内部同名重复安装的脚本
+    // 2. 酒馆助手中多个实际运行中的脚本同时命中同一类能力（含多个后台自动 AI 生成脚本并存）
+    for (const rule of CAPABILITY_RULES) {
+        const matched = scripts.filter(
+            s => s.actuallyEnabled && (s.scope === 'global' || s.scope === 'preset') && s.capabilities.includes(rule.id),
+        );
+        if (matched.length >= 2) {
+            findings.push({
+                id: `th_cap_${rule.id}`,
+                category: `酒馆助手里同时运行了多个「${rule.label}」脚本`,
+                severity: 'warn',
+                reason: rule.peerReason,
+                thScripts: matched,
+            });
+        }
+    }
+
+    // 3. 酒馆助手内部同一作用域下多份重名且同时处于实际运行状态的脚本
     const bySkel = new Map();
     for (const s of scripts) {
         const sk = `${s.scope}::${normalizeSkeletonName(s.name)}`;
@@ -240,13 +583,14 @@ function scanTavernHelperScripts() {
         bySkel.get(sk).push(s);
     }
     for (const [sk, group] of bySkel) {
-        if (group.length >= 2) {
+        const runningInGroup = group.filter(s => s.actuallyEnabled);
+        if (runningInGroup.length >= 2) {
             findings.push({
                 id: `th_dup_${sk}`,
-                category: '酒馆助手里装了重名脚本',
+                category: '酒馆助手里同时运行了重名脚本',
                 severity: 'warn',
-                reason: `同一个分类下导入了多份叫「${group[0].name}」的脚本。如果都开着可能会重复运行两次，只留一份开启就行。`,
-                thScripts: group,
+                reason: `同一分类下同时开启了多份「${runningInGroup[0].name}」，会重复执行，只留一份开启即可。`,
+                thScripts: runningInGroup,
             });
         }
     }
@@ -284,6 +628,7 @@ async function setTavernHelperScriptEnabled(scope, scriptId, nextEnabled) {
 export async function scanAllInstalledExtensions({
     thirdPartyOnly = false,
     activeOnly = false,
+    includeCapabilities = false,
     includeDeepCodeAudit = false,
     includeFootprint = false,
     preferFreshDiscover = false,
@@ -327,6 +672,7 @@ export async function scanAllInstalledExtensions({
         }
     }
 
+    const capCacheItems = readExtCapabilityCacheItems();
     const hasHeavyStage = includeDeepCodeAudit || includeFootprint;
     const manifestProgressCap = hasHeavyStage ? 25 : 100;
 
@@ -346,7 +692,9 @@ export async function scanAllInstalledExtensions({
         if (activeOnly && isDisabled) return null;
 
         const manifestPath = rawName.split('/').map(encodeURIComponent).join('/');
-        let manifest = typeof getMemoryManifest === 'function' ? getMemoryManifest(rawName) : null;
+        let manifest = (typeof getMemoryManifest === 'function' ? getMemoryManifest(rawName) : null)
+            || extMod?.manifests?.[rawName]
+            || null;
         if (!manifest || typeof manifest !== 'object') {
             try {
                 manifest = (await apiGet(`/scripts/extensions/${manifestPath}/manifest.json`, { timeoutMs: 8000 })) || {};
@@ -362,6 +710,11 @@ export async function scanAllInstalledExtensions({
             ? manifest.dependencies.map(d => cleanFolderSlug(d).toLowerCase()).filter(Boolean)
             : [];
 
+        const version = String(manifest?.version || '');
+        const jsEntry = String(manifest?.js || '').trim();
+        const capSig = buildExtCapabilityCacheSig(rawName, version, jsEntry);
+        const cachedCap = Object.hasOwn(capCacheItems, capSig) ? capCacheItems[capSig] : null;
+
         return {
             rawName,
             manifestPath,
@@ -372,14 +725,17 @@ export async function scanAllInstalledExtensions({
             isDisabled,
             displayName: String(manifest?.display_name || folderSlug),
             author: String(manifest?.author || ''),
-            version: String(manifest?.version || ''),
+            version,
             homePage: String(manifest?.homePage || ''),
-            jsEntry: String(manifest?.js || '').trim(),
+            jsEntry,
             cssEntry: String(manifest?.css || '').trim(),
             generateInterceptor: String(manifest?.generate_interceptor || '').trim(),
             cleanHook: typeof manifest?.hooks?.clean === 'string' ? manifest.hooks.clean.trim() : '',
             requires,
             dependencies,
+            capabilities: Array.isArray(cachedCap?.caps) ? [...cachedCap.caps] : [],
+            isSdkPlatform: Boolean(cachedCap?.sdk),
+            capabilitiesResolved: Boolean(cachedCap) || !isThirdParty || isSelf || !jsEntry,
             footprint: null,
         };
     }, {
@@ -396,7 +752,21 @@ export async function scanAllInstalledExtensions({
     }
 
     const validExts = extensions.filter(Boolean);
-    const baseReport = analyzePluginConflicts(validExts);
+
+    // 全量发现（非 activeOnly）时，自动清理 acknowledgedOverlapPlugins 中已被彻底卸载的旧目录名，保持 settings.json 干净
+    if (!activeOnly) {
+        const installedThirdSlugs = new Set(
+            validExts.filter(e => e.isThirdParty && !e.isSelf).map(e => e.folderSlug.toLowerCase()),
+        );
+        const curAck = getSettings().acknowledgedOverlapPlugins;
+        if (Array.isArray(curAck) && curAck.length > 0) {
+            const pruned = curAck.filter(s => installedThirdSlugs.has(String(s || '').toLowerCase()));
+            if (pruned.length !== curAck.length) {
+                getSettings().acknowledgedOverlapPlugins = pruned;
+                saveSettings();
+            }
+        }
+    }
 
     let ownershipMap = null;
     if (includeDeepCodeAudit || includeFootprint) {
@@ -405,17 +775,33 @@ export async function scanAllInstalledExtensions({
             shouldAbort,
             onProgress: (done, total) => {
                 const pct = 25 + (total > 0 ? Math.round((done / total) * 65) : 65);
-                onProgress?.(pct, 100, `解析源码与存储归属 (${done}/${total})…`);
+                onProgress?.(pct, 100, `解析源码与功能特征 (${done}/${total})…`);
             },
         });
-        if (shouldAbort?.()) return baseReport;
+        if (shouldAbort?.()) return { extensions: validExts, findings: [] };
+    } else if (includeCapabilities) {
+        // 增量差量特征扫描：仅对本地缓存中尚未记录的新装/刚升级扩展拉取一次源码，已缓存扩展 0 请求跳过
+        const uncachedExts = validExts.filter(e => e.isThirdParty && !e.isSelf && !e.capabilitiesResolved);
+        if (uncachedExts.length > 0) {
+            await runBoundedPool(uncachedExts, async (ext) => {
+                if (shouldAbort?.()) return;
+                const summary = await analyzeSingleExtensionSourceCached(ext);
+                ext.capabilities = [...(summary.capabilities || [])];
+                ext.isSdkPlatform = Boolean(summary.isSdkPlatform);
+                ext.capabilitiesResolved = true;
+            }, { concurrency: 3, shouldAbort });
+            if (shouldAbort?.()) return { extensions: validExts, findings: [] };
+        }
     }
+
+    const baseReport = analyzePluginConflicts(validExts);
+
     if (includeFootprint) {
         onProgress?.(92, 100, '汇总资源与存储占用…');
         collectPluginFootprintMetrics(validExts, ownershipMap);
     }
     if (includeDeepCodeAudit) {
-        onProgress?.(96, 100, '审计命令冲突与拦截器…');
+        onProgress?.(96, 100, '审计命令与界面交叉…');
         const deepFindings = await runDeepRuntimeAndCodeAudit(validExts, ownershipMap);
         baseReport.findings.push(...deepFindings);
     }
@@ -424,33 +810,58 @@ export async function scanAllInstalledExtensions({
     return baseReport;
 }
 
-function matchRule(rule, ext) {
-    const slugLower = ext.folderSlug.toLowerCase();
-    const dispLower = ext.displayName.toLowerCase();
-    return rule.matchSlugs.some(s => slugLower.includes(s)) ||
-        rule.matchDisplayNames.some(n => dispLower.includes(n.toLowerCase()));
-}
-
 function analyzePluginConflicts(extensions) {
     const findings = [];
 
+    // 识别脚本运行引擎/SDK 底座（含 TavernHelper 宿主与被其他启用扩展声明依赖的底层库），豁免底座本体的单点功能重复提醒
+    const thHostSlug = (() => {
+        try {
+            return cleanFolderSlug(getTavernHelper()?.getTavernHelperExtensionId?.() || '').toLowerCase();
+        } catch {
+            return '';
+        }
+    })();
+    const dependedUponSlugs = new Set();
     for (const ext of extensions) {
-        // 严格保护酒馆官方内置核心扩展与本插件自身，绝不将其列入冲突禁用名单
-        if (!ext.isThirdParty || ext.isSelf) continue;
-        // 同一扩展命中多条规则时只报告首条，避免重复卡片与重复 id
-        const rule = KNOWN_CONFLICT_RULES.find(r => r.withSelf && matchRule(r, ext));
-        if (rule) {
-            findings.push({
-                id: `self_${ext.rawName}`,
-                isSelfOverlap: true,
-                category: '和本管家功能重复的插件',
-                severity: 'warn',
-                reason: rule.reason,
-                plugins: [ext],
-            });
+        if (ext.isDisabled) continue;
+        for (const dep of [...(ext.dependencies || []), ...(ext.requires || [])]) {
+            if (dep) dependedUponSlugs.add(String(dep).toLowerCase());
         }
     }
+    const isExemptFramework = (ext) => {
+        const slugLower = ext.folderSlug.toLowerCase();
+        return Boolean(ext.isSdkPlatform)
+            || (Boolean(thHostSlug) && slugLower === thHostSlug)
+            || dependedUponSlugs.has(slugLower);
+    };
 
+    // 1. 与本管家内置功能重叠的已启用第三方插件（按源码行为特征客观汇总，不看插件名）
+    const selfOverlapExts = [];
+    const selfOverlapLines = [];
+    const selfOverlapMap = {};
+    for (const ext of extensions) {
+        if (!ext.isThirdParty || ext.isSelf || ext.isDisabled || isExemptFramework(ext)) continue;
+        const hitIds = getSelfOverlapCapabilityIds(ext.capabilities);
+        if (!hitIds.length) continue;
+        const labels = formatCapabilityLabels(hitIds);
+        selfOverlapExts.push(ext);
+        selfOverlapMap[ext.rawName] = labels;
+        selfOverlapLines.push(`「${ext.displayName}」相近模块：${labels.join('、')}`);
+    }
+    if (selfOverlapExts.length > 0) {
+        findings.push({
+            id: 'self_capability_overlaps',
+            isSelfOverlap: true,
+            category: '与本管家功能重叠的已启用插件',
+            severity: 'warn',
+            reason: '以下启用中的插件包含与本管家相近的功能代码。同时开启会多占一份运行加载内存，部分同类拦截操作也可能重复触发；可结合加载体积按需关闭，习惯搭配使用也可保留。',
+            extraLines: selfOverlapLines,
+            overlapByRawName: selfOverlapMap,
+            plugins: selfOverlapExts,
+        });
+    }
+
+    // 2. 同一个插件重复安装两份（同名骨架或同源 Git 仓库）
     const byDisplaySkel = new Map();
     const byRepoUrl = new Map();
     for (const ext of extensions) {
@@ -468,7 +879,7 @@ function analyzePluginConflicts(extensions) {
     }
 
     const reportedPairKeys = new Set();
-    const addDupGroup = (group, label) => {
+    const addDupGroup = (group) => {
         if (group.length < 2) return;
         const key = group.map(g => g.rawName).sort().join('||');
         if (reportedPairKeys.has(key)) return;
@@ -476,45 +887,52 @@ function analyzePluginConflicts(extensions) {
         const plugins = group.filter(g => !g.isSelf);
         if (!plugins.length) return;
         const bothActive = plugins.filter(p => !p.isDisabled).length >= 2;
+        const nameLabel = `发现多份同名或同源的「${group[0].displayName}」`;
         findings.push({
             id: `dup_${key}`,
             category: '同一个插件装了两份',
             severity: 'warn',
             reason: bothActive
-                ? `${label}。两份同时开着容易打架或占双倍内存，建议留你常用的那一版，把另一份关掉或卸载。`
-                : `${label}。其中一份目前是关闭状态，平时不会打架；如果想省地方，可以把不用的旧版卸载掉。`,
+                ? `${nameLabel}。同时开启会重复运行、多占一份内存，保留一份，关闭或卸载另一份即可。`
+                : `${nameLabel}。其中一份已关闭，不用的那份可以卸载，腾出空间。`,
             plugins,
         });
     };
 
-    for (const [, grp] of byDisplaySkel) addDupGroup(grp, `发现多份名字相同的「${grp[0].displayName}」`);
-    for (const [, grp] of byRepoUrl) addDupGroup(grp, `发现多份来源相同的「${grp[0].displayName}」`);
+    for (const [, grp] of byDisplaySkel) addDupGroup(grp);
+    for (const [, grp] of byRepoUrl) addDupGroup(grp);
 
-    for (const rule of KNOWN_CONFLICT_RULES) {
-        if (rule.withSelf) continue;
-        const matched = extensions.filter(ext => ext.isThirdParty && !ext.isSelf && matchRule(rule, ext));
-        // 规则描述的是「同时开启」的冲突：至少两个处于启用状态才报告
-        if (matched.filter(ext => !ext.isDisabled).length >= 2) {
+    // 3. 多个启用中的第三方插件同时命中同一功能特征（含两个同类导出/清理工具并存，或多个后台 AI 生成工具并存）
+    for (const rule of CAPABILITY_RULES) {
+        const matched = extensions.filter(ext =>
+            ext.isThirdParty
+            && !ext.isSelf
+            && !ext.isDisabled
+            && !isExemptFramework(ext)
+            && Array.isArray(ext.capabilities)
+            && ext.capabilities.includes(rule.id),
+        );
+        if (matched.length >= 2) {
             findings.push({
-                id: `grp_${rule.id}`,
-                category: rule.groupTitle || '功能相近的插件同时开启',
+                id: `cap_grp_${rule.id}`,
+                category: rule.peerCategory || `多个插件同时包含「${rule.label}」`,
                 severity: 'warn',
-                reason: rule.reason,
+                reason: rule.peerReason,
                 plugins: matched,
             });
         }
     }
 
-    // 多个启用中的第三方扩展都在发消息前加工聊天内容（酒馆原生会按顺序依次执行，属常见提醒而非必定故障）
+    // 4. 多个启用中的第三方扩展都在发消息前加工聊天内容（manifest.generate_interceptor）
     const activeInterceptors = extensions.filter(
         ext => ext.isThirdParty && !ext.isDisabled && Boolean(ext.generateInterceptor),
     );
     if (activeInterceptors.length >= 2) {
         findings.push({
             id: 'code_generate_interceptors',
-            category: '多个插件都在发消息前自动加工内容',
+            category: '多个插件都在发消息前处理内容',
             severity: 'warn',
-            reason: '这几个插件都会在你点发送时先处理一遍聊天（比如自动记忆总结、状态栏、重roll管理）。酒馆会按顺序运行它们，平时聊天正常就完全不用管；只有遇到「一句话发了两次」或「总结/状态栏互相顶掉」时，再试着关掉其中一个排查。',
+            reason: '都会在点发送时处理聊天内容（如自动总结、状态栏），酒馆会按顺序执行。只有在出现消息重复或内容互相覆盖时，再逐个关闭来找原因。',
             plugins: activeInterceptors.filter(e => !e.isSelf),
         });
     }
@@ -523,16 +941,52 @@ function analyzePluginConflicts(extensions) {
 }
 
 // ============================================================================
-// 代码与运行期实锤冲突检测（斜杠命令覆盖 / 重复 DOM ID / 全局 CSS 越界抢占）
+// 代码与运行期交叉检测（斜杠命令覆盖 / 重复 DOM ID / 全局 CSS 越界抢占）
 // ============================================================================
+
+/**
+ * 超长单文件打包产物（>360KB）采用「头部 120KB + 中部 120KB + 尾部 120KB」三窗口语句边界抽样：
+ * 既避免数 MB 第三方框架库拖慢主线程，又覆盖大型打包文件（如 1MB+ bundle）中部与尾部的业务模块。
+ */
+function sliceJsHeadAndTailWindow(jsCode, maxChars = 360000) {
+    if (jsCode.length <= maxChars) return jsCode;
+    const part = Math.floor(maxChars / 3);
+
+    let headEnd = jsCode.lastIndexOf('\n', part);
+    if (headEnd < part - 4096) headEnd = jsCode.lastIndexOf(';', part);
+    if (headEnd < part - 8192) headEnd = part;
+
+    const midCenter = jsCode.length >> 1;
+    const midRawStart = Math.max(headEnd, midCenter - (part >> 1));
+    let midStart = jsCode.indexOf('\n', midRawStart);
+    if (midStart === -1 || midStart > midRawStart + 4096) midStart = jsCode.indexOf(';', midRawStart);
+    if (midStart === -1 || midStart > midRawStart + 8192) midStart = midRawStart;
+    else midStart += 1;
+
+    const midRawEnd = Math.min(jsCode.length, midStart + part);
+    let midEnd = jsCode.lastIndexOf('\n', midRawEnd);
+    if (midEnd < midRawEnd - 4096) midEnd = jsCode.lastIndexOf(';', midRawEnd);
+    if (midEnd < midRawEnd - 8192 || midEnd <= midStart) midEnd = midRawEnd;
+
+    const tailFrom = Math.max(midEnd, jsCode.length - part);
+    let tailStart = jsCode.indexOf('\n', tailFrom);
+    if (tailStart === -1 || tailStart > tailFrom + 4096) tailStart = jsCode.indexOf(';', tailFrom);
+    if (tailStart === -1 || tailStart > tailFrom + 8192) tailStart = tailFrom;
+    else tailStart += 1;
+
+    return [
+        jsCode.slice(0, headEnd),
+        jsCode.slice(midStart, midEnd),
+        jsCode.slice(tailStart),
+    ].join('\n/*__STS_WINDOW_SPLIT__*/\n');
+}
 
 /**
  * 安全剥离 JS 源码中的块注释与行注释（完整保留字符串与模板字面量中的 `/*` / `//`，杜绝误吞中间代码）
  */
 function stripJsCommentsPreserveStrings(jsCode) {
     if (typeof jsCode !== 'string' || !jsCode) return '';
-    // 限制单文件静态正则扫描窗口上限 360KB，杜绝数 MB 压缩第三方打包库拖慢主线程
-    const capped = jsCode.length > 360000 ? jsCode.slice(0, 360000) : jsCode;
+    const capped = sliceJsHeadAndTailWindow(jsCode, 360000);
     return capped.replace(
         /"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|`(?:\\[\s\S]|[^`\\])*`|(\/\*[\s\S]*?\*\/|\/\/[^\r\n]*)/g,
         (m, comment) => (comment ? ' ' : m),
@@ -611,8 +1065,8 @@ function detectSlashCommandConflicts(extensions, commandOwnersMap) {
         findings.push({
             id: `code_slash_${key}`,
             category: '快捷指令重名（/指令）',
-            severity: 'warn',
-            reason: '这几个插件用了同一个「/指令」名字，在输入框打这个指令时只有后加载的那个会生效。如果你平时根本不用打斜杠指令，完全可以不管。',
+            reason: '有插件注册了同名的「/指令」，手动输入该指令时只有后加载的那个生效。如果你不手动输入这个指令，可以忽略。',
+            includesSelf: grp.exts.some(e => e.isSelf),
             plugins: actionable,
             extraLines: [`重名指令：${grp.cmds.slice(0, 8).join('、')}（涉及：${names}）`],
         });
@@ -676,7 +1130,7 @@ function auditDomIdCollisions(doc, extensions = []) {
         id: 'runtime_dom_duplicate_ids',
         category: '插件按钮或面板编号重名',
         severity: 'warn',
-        reason: '有插件在页面上放了重名的按钮或设置框，偶尔会导致点某个按钮没反应。只要你平时点插件按钮都能正常打开，就完全不用管。',
+        reason: '页面存在重名的插件按钮或面板，可能导致点按钮没反应；按钮能正常点开可忽略。',
         plugins: [...matchedPlugins.values()],
         extraLines: collisionLines.slice(0, 8),
     }];
@@ -784,11 +1238,13 @@ async function auditExtensionCssConflicts(styleSheets, extensions = []) {
 
     const clashPlugins = new Map();
     const clashAreaMap = new Map(); // areaLabel -> Set<displayName>
+    let multiClashIncludesSelf = false;
     for (const [spKey, extMap] of sharedSelectorProps.entries()) {
         if (extMap.size < 2) continue;
         const exts = [...extMap.values()];
         const actionable = exts.filter(e => !e.isSelf);
         if (!actionable.length) continue;
+        if (exts.some(e => e.isSelf)) multiClashIncludesSelf = true;
         for (const e of actionable) clashPlugins.set(e.rawName, e);
         const [sel] = spKey.split('@@');
         const area = describeCssTargetPlainly(sel);
@@ -802,8 +1258,8 @@ async function auditExtensionCssConflicts(styleSheets, extensions = []) {
         findings.push({
             id: 'runtime_css_multi_clash',
             category: '多个插件同时调整了同一处界面外观',
-            severity: 'warn',
-            reason: '这几个插件都在调整酒馆同一个地方的排版或大小。只要现在界面看着没歪、按钮没被挡住，就不用管；遇到界面错位时再试着关掉其中一个看看。',
+            reason: '同时修改了同一处界面排版。如果画面错位或按钮被挡住，可以关闭其中一个来找原因。',
+            includesSelf: multiClashIncludesSelf,
             plugins: [...clashPlugins.values()],
             extraLines: clashLines,
         });
@@ -816,8 +1272,7 @@ async function auditExtensionCssConflicts(styleSheets, extensions = []) {
         findings.push({
             id: 'runtime_css_core_hijack',
             category: '插件修改了酒馆主界面外观',
-            severity: 'warn',
-            reason: '以下插件修改了酒馆主界面的大小或位置（常见于顶栏、美化增强类插件，通常是它为了改界面故意这么设计的）。平时画面正常就完全不用处理；只有遇到聊天框错位或按钮点不到时再排查它。',
+            reason: '修改了酒馆主界面大小或位置（常见于顶栏或界面美化插件）。若聊天框错位或点不到按钮，可以关闭它来找原因。',
             plugins,
             extraLines: lines.slice(0, 8),
         });
@@ -969,11 +1424,44 @@ function extractStorageKeysFromJsSource(jsCode, preStripped = false) {
     };
 }
 
-// 会话级轻量摘要缓存：仅缓存提取出的极小键名数组（不保留任何源码字符串），总内存 < 4KB
+/**
+ * 解析扩展目录内部的相对模块路径；若 `..` 试图越出当前扩展根目录则返回 null（防止误拉酒馆核心 script.js 等文件）
+ */
+function resolveExtensionInternalPath(fromFile, relSpec) {
+    const baseParts = String(fromFile || '').split('/').filter(Boolean);
+    baseParts.pop();
+    const relClean = String(relSpec || '').replace(/[?#].*$/, '');
+    for (const seg of relClean.split('/')) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') {
+            if (!baseParts.length) return null;
+            baseParts.pop();
+        } else {
+            baseParts.push(seg);
+        }
+    }
+    return baseParts.length ? baseParts.join('/') : null;
+}
+
+function collectRelativeJsImports(codeText, fromFile, seenPaths, maxTotal = 14) {
+    const out = [];
+    if (typeof codeText !== 'string' || !codeText || seenPaths.size >= maxTotal) return out;
+    const relRe = /(?:from\s+|import\s*\(\s*)['"](\.[^'"]+\.m?js)['"]/g;
+    let m;
+    while ((m = relRe.exec(codeText)) !== null && (seenPaths.size + out.length) < maxTotal) {
+        const resolved = resolveExtensionInternalPath(fromFile, m[1]);
+        if (resolved && !seenPaths.has(resolved) && !out.includes(resolved)) {
+            out.push(resolved);
+        }
+    }
+    return out;
+}
+
+// 会话级轻量摘要缓存：仅缓存提取出的极小键名与功能标签数组（不保留任何源码字符串），总内存 < 4KB
 const extSourceSummaryCache = new Map();
 
 async function analyzeSingleExtensionSourceCached(ext) {
-    const cacheKey = `${ext.rawName}@${ext.version || ''}:${ext.jsEntry || ''}`;
+    const cacheKey = buildExtCapabilityCacheSig(ext.rawName, ext.version, ext.jsEntry);
     if (extSourceSummaryCache.has(cacheKey)) {
         return extSourceSummaryCache.get(cacheKey);
     }
@@ -985,6 +1473,8 @@ async function analyzeSingleExtensionSourceCached(ext) {
         localStoragePrefixes: [],
         indexedDbNames: [],
         indexedDbPrefixes: [],
+        capabilities: [],
+        isSdkPlatform: false,
         codeBytes: 0,
     };
     if (!ext.isThirdParty || !ext.jsEntry) {
@@ -999,10 +1489,15 @@ async function analyzeSingleExtensionSourceCached(ext) {
                 'st_slimmer_theme_url_cache_v1',
                 'st_slimmer_url_hash_cache_v2',
                 'st_slimmer_asset_baselines_v1',
+                'st_slimmer_update_notified_ref_v1',
+                'st_slimmer_update_skipped_ref_v1',
+                EXT_CAPABILITY_CACHE_LS_KEY,
             ],
             localStoragePrefixes: ['st_slimmer_'],
-            indexedDbNames: [],
-            indexedDbPrefixes: [],
+            indexedDbNames: [SCAN_CACHE_DB_NAME],
+            indexedDbPrefixes: ['st_slimmer_'],
+            capabilities: [],
+            isSdkPlatform: false,
             codeBytes: 0,
         };
         extSourceSummaryCache.set(cacheKey, selfSummary);
@@ -1012,24 +1507,48 @@ async function analyzeSingleExtensionSourceCached(ext) {
     try {
         const entryClean = ext.jsEntry.replace(/^\.?\//, '');
         const baseUrl = `/scripts/extensions/${ext.manifestPath}`;
-        const entryCode = await apiGet(`${baseUrl}/${entryClean}`, { rawText: true, timeoutMs: 5000 }).catch(() => '');
-        if (!entryCode) return summary;
-
-        const codes = [entryCode];
-        // 同时匹配静态 import from './...' 与动态按需 import('./...') 一级本地模块（上限 8 个）
-        const relRe = /(?:from\s+|import\s*\(\s*)['"](\.[^'"]+\.m?js)['"]/g;
-        const subPaths = new Set();
-        let m;
-        while ((m = relRe.exec(entryCode)) !== null && subPaths.size < 8) {
-            const subClean = m[1].replace(/^\.\//, '');
-            if (!subClean.includes('..')) subPaths.add(subClean);
+        let entryCode = '';
+        let deterministicEmpty = false;
+        try {
+            entryCode = await apiGet(`${baseUrl}/${entryClean}`, { rawText: true, timeoutMs: 5000 });
+            if (!entryCode) deterministicEmpty = true;
+        } catch (err) {
+            if (/^HTTP\s+404\b/i.test(String(err?.message || ''))) deterministicEmpty = true;
         }
-        if (subPaths.size > 0) {
-            const entryDir = entryClean.includes('/') ? entryClean.slice(0, entryClean.lastIndexOf('/') + 1) : '';
-            await runBoundedPool([...subPaths], async (sp) => {
-                const sc = await apiGet(`${baseUrl}/${entryDir}${sp}`, { rawText: true, timeoutMs: 4000 }).catch(() => '');
-                if (sc) codes.push(sc);
+        if (!entryCode) {
+            if (deterministicEmpty) {
+                writeExtCapabilityCacheUpdates({ [cacheKey]: { caps: [], sdk: 0 } });
+                extSourceSummaryCache.set(cacheKey, summary);
+            }
+            return summary;
+        }
+
+        const maxSubFiles = 14;
+        const seenPaths = new Set([entryClean]);
+        const fetchedModules = [{ path: entryClean, code: entryCode }];
+
+        // 支持最多两级扩展内部相对模块追踪（如 index.js -> src/app.js -> src/modules/*.js），总文件数上限 14 个
+        let frontier = [{ path: entryClean, code: entryCode }];
+        for (let depth = 0; depth < 2 && frontier.length > 0 && seenPaths.size < maxSubFiles; depth++) {
+            const nextRelPaths = [];
+            for (const mod of frontier) {
+                const found = collectRelativeJsImports(mod.code, mod.path, seenPaths, maxSubFiles);
+                for (const p of found) {
+                    seenPaths.add(p);
+                    nextRelPaths.push(p);
+                }
+            }
+            if (!nextRelPaths.length) break;
+            const nextFrontier = [];
+            await runBoundedPool(nextRelPaths, async (relPath) => {
+                const sc = await apiGet(`${baseUrl}/${relPath}`, { rawText: true, timeoutMs: 4000 }).catch(() => '');
+                if (sc) {
+                    const item = { path: relPath, code: sc };
+                    fetchedModules.push(item);
+                    nextFrontier.push(item);
+                }
             }, { concurrency: 3 });
+            frontier = nextFrontier;
         }
 
         const yieldIfNeeded = createFrameYielder(12);
@@ -1039,11 +1558,17 @@ async function analyzeSingleExtensionSourceCached(ext) {
         const lsPfx = new Set();
         const idbNames = new Set();
         const idbPfx = new Set();
+        const strippedParts = [];
+        let rawIsSdkPlatform = false;
         let totalCodeBytes = 0;
 
-        for (const src of codes) {
+        for (const { code: src } of fetchedModules) {
             totalCodeBytes += byteLength(src);
+            if (!rawIsSdkPlatform && detectSdkPlatformFromRawSource(src)) {
+                rawIsSdkPlatform = true;
+            }
             const strippedSrc = stripJsCommentsPreserveStrings(src);
+            strippedParts.push(strippedSrc);
             for (const c of extractSlashCommandsFromJsSource(strippedSrc, true)) cmds.add(c);
             const storage = extractStorageKeysFromJsSource(strippedSrc, true);
             for (const k of storage.settingsKeys) sKeys.add(k);
@@ -1054,13 +1579,23 @@ async function analyzeSingleExtensionSourceCached(ext) {
             await yieldIfNeeded();
         }
 
+        const capResult = detectCapabilitiesFromSource(strippedParts.join('\n'), { rawIsSdkPlatform });
         summary.slashCommands = [...cmds];
         summary.settingsKeys = [...sKeys];
         summary.localStorageKeys = [...lsKeys];
         summary.localStoragePrefixes = [...lsPfx];
         summary.indexedDbNames = [...idbNames];
         summary.indexedDbPrefixes = [...idbPfx];
+        summary.capabilities = capResult.capabilities;
+        summary.isSdkPlatform = capResult.isSdkPlatform;
         summary.codeBytes = totalCodeBytes;
+
+        writeExtCapabilityCacheUpdates({
+            [cacheKey]: {
+                caps: summary.capabilities,
+                sdk: summary.isSdkPlatform ? 1 : 0,
+            },
+        });
 
         if (extSourceSummaryCache.size > 160) {
             const oldest = extSourceSummaryCache.keys().next().value;
@@ -1073,7 +1608,7 @@ async function analyzeSingleExtensionSourceCached(ext) {
 }
 
 /**
- * 扫描全部已安装第三方扩展（包含当前已关闭的扩展！）的存储键归属摘要，
+ * 扫描全部已安装第三方扩展（包含当前已关闭的扩展！）的存储键归属与功能特征摘要，
  * 供「插件负载排行」与「深度存储残留瘦身」共享调用，确保已安装但暂时禁用的插件数据绝不被误判为卸载残留。
  */
 export async function scanInstalledPluginStorageOwnership(extensions = null, {
@@ -1091,6 +1626,9 @@ export async function scanInstalledPluginStorageOwnership(extensions = null, {
     await runBoundedPool(thirdParties, async (ext) => {
         if (shouldAbort?.()) return;
         const summary = await analyzeSingleExtensionSourceCached(ext);
+        ext.capabilities = [...(summary.capabilities || [])];
+        ext.isSdkPlatform = Boolean(summary.isSdkPlatform);
+        ext.capabilitiesResolved = true;
         ownershipMap.set(ext.rawName, { ext, ...summary });
     }, { concurrency, shouldAbort, onProgress });
     return ownershipMap;
@@ -1195,6 +1733,7 @@ export function createPluginStorageOwnershipMatcher(extensions, ownershipMap = n
     const matchIdbOwner = (dbName, { includeRuntimeFallback = false } = {}) => {
         const dStr = String(dbName || '');
         const dLower = dStr.toLowerCase();
+        if (dLower === SCAN_CACHE_DB_NAME.toLowerCase() || dLower.startsWith('st_slimmer_')) return selfExt;
         const dNorm = normPluginKey(dStr);
         for (const pm of pluginMatchers) {
             if (pm.exactIdbLower.has(dLower)) return pm.ext;
@@ -1204,7 +1743,7 @@ export function createPluginStorageOwnershipMatcher(extensions, ownershipMap = n
             if (pm.tokens.some(tk => dLower === tk || dLower.startsWith(`${tk}_`) || dLower.startsWith(`${tk}-`))) {
                 return pm.ext;
             }
-            if (dNorm && pm.normTokens.some(nt => nt.length >= 4 && (dNorm === nt || dNorm.includes(nt)))) {
+            if (dNorm && pm.normTokens.some(nt => nt.length >= 4 && (dNorm === nt || dNorm.startsWith(nt) || (nt.length >= 6 && dNorm.includes(nt))))) {
                 return pm.ext;
             }
         }
@@ -1504,6 +2043,8 @@ async function uninstallThirdPartyExtension(ext, { cleanAssociatedData = false }
     uninstalledRawNames.add(`third-party/${ext.folderSlug}`);
     uninstalledRawNames.add(ext.folderSlug);
     try { setExtensionDisabledState(ext.rawName, false); } catch {}
+    deleteScanSnapshot('storage_settings_v1').catch(() => {});
+    deleteScanSnapshot('storage_browser_v1').catch(() => {});
 }
 
 /**
@@ -1603,12 +2144,148 @@ function confirmUninstallModalWithDataOption(toDelete, depWarnings = []) {
     });
 }
 
+const DOCTOR_SNAPSHOT_KEY = 'plugins_v3';
 let cachedDoctorState = null;
 
+function persistPluginDoctorSnapshot() {
+    if (!cachedDoctorState?.report) return;
+    writeScanSnapshot(DOCTOR_SNAPSHOT_KEY, {
+        report: cachedDoctorState.report,
+    }).catch(() => {});
+}
+
 /**
- * 原地渲染「插件冲突体检与负载排行」视图（首次手动点击体检 + 实时进度条 + 会话缓存）
+ * 零网络请求从 IndexedDB 恢复上次插件体检结果，并与酒馆内存中的扩展列表与开关状态实时对齐
  */
-export async function renderPluginDoctorView(body, footer, { onClose, forceScan = false } = {}) {
+async function hydrateAndReconcileDoctorState() {
+    if (!cachedDoctorState) {
+        const snap = await readScanSnapshot(DOCTOR_SNAPSHOT_KEY);
+        if (!snap?.data?.report || !Array.isArray(snap.data.report.extensions)) return false;
+        cachedDoctorState = {
+            report: snap.data.report,
+            thReport: scanTavernHelperScripts(),
+        };
+    } else {
+        cachedDoctorState.thReport = scanTavernHelperScripts();
+    }
+
+    const ctx = getSTContext();
+    const disabledList = Array.isArray(ctx?.extensionSettings?.disabledExtensions)
+        ? ctx.extensionSettings.disabledExtensions
+        : [];
+    const disabledSet = new Set(disabledList);
+    const extMod = await safeImport(EXTENSIONS_CORE_MODULE);
+    const liveNames = Array.isArray(extMod?.extensionNames) && extMod.extensionNames.length > 0
+        ? new Set(extMod.extensionNames.map(n => String(n || '').trim()).filter(Boolean))
+        : null;
+    const capCacheItems = readExtCapabilityCacheItems();
+
+    const rpt = cachedDoctorState.report;
+    const extByRaw = new Map();
+    const nextExts = [];
+    let mutated = false;
+
+    for (const ext of (rpt.extensions || [])) {
+        if (!ext?.rawName || uninstalledRawNames.has(ext.rawName)) {
+            mutated = true;
+            continue;
+        }
+        if (liveNames && !liveNames.has(ext.rawName)) {
+            mutated = true;
+            continue;
+        }
+        const nowDisabled = disabledSet.has(ext.rawName) || disabledSet.has(`third-party/${ext.folderSlug}`);
+        if (Boolean(ext.isDisabled) !== nowDisabled) {
+            ext.isDisabled = nowDisabled;
+            mutated = true;
+        }
+        if (!Array.isArray(ext.capabilities)) {
+            const capSig = buildExtCapabilityCacheSig(ext.rawName, ext.version, ext.jsEntry);
+            const cachedCap = Object.hasOwn(capCacheItems, capSig) ? capCacheItems[capSig] : null;
+            ext.capabilities = Array.isArray(cachedCap?.caps) ? [...cachedCap.caps] : [];
+            ext.isSdkPlatform = Boolean(cachedCap?.sdk);
+        }
+        extByRaw.set(ext.rawName, ext);
+        nextExts.push(ext);
+    }
+
+    // 若外部新装了快照中没有的第三方扩展，零请求从内存清单与本地能力缓存补入条目
+    if (liveNames) {
+        const getMemManifest = extMod?.getExtensionManifest || ctx?.getExtensionManifest;
+        for (const rawName of liveNames) {
+            if (extByRaw.has(rawName) || uninstalledRawNames.has(rawName)) continue;
+            const itemType = extMod?.extensionTypes?.[rawName] || (rawName.startsWith('third-party/') ? 'local' : 'system');
+            const isThirdParty = Boolean(
+                (rawName.startsWith('third-party/') || itemType === 'local' || itemType === 'global')
+                && !['system', 'builtin'].includes(itemType),
+            );
+            const folderSlug = cleanFolderSlug(rawName);
+            const mf = (typeof getMemManifest === 'function' ? getMemManifest(rawName) : null)
+                || extMod?.manifests?.[rawName]
+                || null;
+            const version = String(mf?.version || '');
+            const jsEntry = String(mf?.js || '').trim();
+            const capSig = buildExtCapabilityCacheSig(rawName, version, jsEntry);
+            const cachedCap = Object.hasOwn(capCacheItems, capSig) ? capCacheItems[capSig] : null;
+            const requires = Array.isArray(mf?.requires)
+                ? mf.requires.map(r => cleanFolderSlug(r).toLowerCase()).filter(Boolean)
+                : [];
+            const dependencies = Array.isArray(mf?.dependencies)
+                ? mf.dependencies.map(d => cleanFolderSlug(d).toLowerCase()).filter(Boolean)
+                : [];
+            const newExt = {
+                rawName,
+                manifestPath: rawName.split('/').map(encodeURIComponent).join('/'),
+                folderSlug,
+                type: itemType,
+                isThirdParty,
+                isSelf: isSelfFolder(folderSlug),
+                isDisabled: disabledSet.has(rawName) || disabledSet.has(`third-party/${folderSlug}`),
+                displayName: String(mf?.display_name || folderSlug),
+                author: String(mf?.author || ''),
+                version,
+                homePage: String(mf?.homePage || ''),
+                jsEntry,
+                cssEntry: String(mf?.css || '').trim(),
+                generateInterceptor: String(mf?.generate_interceptor || '').trim(),
+                cleanHook: typeof mf?.hooks?.clean === 'string' ? mf.hooks.clean.trim() : '',
+                requires,
+                dependencies,
+                capabilities: Array.isArray(cachedCap?.caps) ? [...cachedCap.caps] : [],
+                isSdkPlatform: Boolean(cachedCap?.sdk),
+                capabilitiesResolved: Boolean(cachedCap) || !isThirdParty || isSelfFolder(folderSlug) || !jsEntry,
+                footprint: null,
+            };
+            extByRaw.set(rawName, newExt);
+            nextExts.push(newExt);
+            mutated = true;
+        }
+    }
+
+    rpt.extensions = nextExts;
+    // 同步 findings 中的插件引用，剔除已卸载或已关闭不再满足冲突条件的旧项
+    const deepFindings = (rpt.findings || []).filter(f => String(f?.id || '').startsWith('code_') && f.id !== 'code_generate_interceptors' || String(f?.id || '').startsWith('runtime_'));
+    const freshBase = analyzePluginConflicts(nextExts);
+    const syncedDeep = [];
+    for (const df of deepFindings) {
+        const livePlugins = (df.plugins || []).map(p => extByRaw.get(p.rawName)).filter(p => p && !p.isDisabled);
+        if (df.id.startsWith('code_slash_') || df.id === 'runtime_css_multi_clash') {
+            const minRequired = df.includesSelf ? 1 : 2;
+            if (livePlugins.length < minRequired) continue;
+        } else if (livePlugins.length === 0) {
+            continue;
+        }
+        syncedDeep.push({ ...df, plugins: livePlugins });
+    }
+    rpt.findings = [...freshBase.findings, ...syncedDeep];
+    if (mutated) persistPluginDoctorSnapshot();
+    return true;
+}
+
+/**
+ * 原地渲染「插件冲突体检与负载排行」视图（首次扫描后持久化记忆 + 零请求实时对齐 + 手动重扫）
+ */
+export async function renderPluginDoctorView(body, footer, { forceScan = false } = {}) {
     footer.replaceChildren();
     let activeAbort = null;
 
@@ -1631,9 +2308,12 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
             },
         });
         if (shouldAbort?.()) return false;
+        await hydrateTavernHelperRemoteScriptCapabilities({ shouldAbort });
+        if (shouldAbort?.()) return false;
         report = nextReport;
         thReport = scanTavernHelperScripts();
         cachedDoctorState = { report, thReport };
+        persistPluginDoctorSnapshot();
         return true;
     }
 
@@ -1809,12 +2489,12 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
             if (!totalFindings) {
                 const okCard = document.createElement('div');
                 okCard.className = 'sts-card sts-empty';
-                okCard.textContent = '未发现重复安装或功能交叉的插件。可在「全部插件」查看各个插件占了多少空间。';
+                okCard.textContent = '未发现重复安装或功能重叠的插件';
                 stage.appendChild(okCard);
             } else {
                 const calmNotice = document.createElement('div');
                 calmNotice.className = 'sts-alert';
-                calmNotice.innerHTML = '<b>放宽心，不是报错：</b>这里只是列出「功能有交叉」的排查参考，<b>不代表真的坏了，也不是一定要处理</b>。平时聊天正常就不用管；只有遇到卡顿、吞回复或按钮失灵时，再试着关掉其中一个看看。';
+                calmNotice.innerHTML = '以下客观列出重复安装、功能相近或共用指令与界面的插件，可结合加载体积按需精简省内存；若习惯搭配共存也可直接保留。调整右侧操作后点底部「执行操作」生效。';
                 stage.appendChild(calmNotice);
 
                 for (const f of report.findings) {
@@ -1824,7 +2504,7 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
                     stage.appendChild(card);
                 }
                 for (const tf of thReport.findings) {
-                    const { card, list } = makeFindingCard(tf.category, 'warn', tf.reason);
+                    const { card, list } = makeFindingCard(tf.category, 'warn', tf.reason, tf.extraLines);
                     for (const sc of tf.thScripts) list.appendChild(renderThScriptRow(sc));
                     stage.appendChild(card);
                 }
@@ -1832,14 +2512,14 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
         } else {
             const allThirdWithSelf = report.extensions.filter(e => e.isThirdParty);
             const activeCnt = thirdParties.filter(e => !e.isDisabled).length;
-            const sumResBytes = allThirdWithSelf.reduce((s, e) => s + (e.footprint?.resourceBytes || 0), 0);
-            const sumResFiles = allThirdWithSelf.reduce((s, e) => s + (e.footprint?.resourceCount || 0), 0);
+            const sumResBytes = allThirdWithSelf.reduce((s, e) => s + (!e.isDisabled ? (e.footprint?.resourceBytes || 0) : 0), 0);
+            const sumResFiles = allThirdWithSelf.reduce((s, e) => s + (!e.isDisabled ? (e.footprint?.resourceCount || 0) : 0), 0);
             const sumSetBytes = allThirdWithSelf.reduce((s, e) => s + (e.footprint?.settingsBytes || 0), 0);
             const sumLsBytes = allThirdWithSelf.reduce((s, e) => s + (e.footprint?.localStorageBytes || 0), 0);
 
             const selfFp = selfExt?.footprint;
             const selfNote = selfFp
-                ? ` ｜ 本管家自身：加载 ${formatBytes(selfFp.resourceBytes || selfFp.sourceCodeBytes)} (按需懒加载) · 设置 ${formatBytes(selfFp.settingsBytes)}${selfFp.localStorageBytes ? ` · 缓存 ${formatBytes(selfFp.localStorageBytes)}` : ''}`
+                ? ` ｜ 本管家：加载 ${formatBytes(selfFp.resourceBytes || selfFp.sourceCodeBytes)} · 设置 ${formatBytes(selfFp.settingsBytes)}`
                 : '';
 
             const summaryCard = document.createElement('div');
@@ -1848,18 +2528,17 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
             sumHead.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;';
             const sumTitle = document.createElement('div');
             sumTitle.style.cssText = 'font-size:13px;font-weight:600;';
-            sumTitle.innerHTML = `已装插件总占用：运行加载 <strong>${formatBytes(sumResBytes)}</strong>（${sumResFiles} 个文件） · 设置数据 <strong>${formatBytes(sumSetBytes)}</strong> · 浏览器缓存 <strong>${formatBytes(sumLsBytes)}</strong>`;
+            sumTitle.innerHTML = `总占用：运行加载 <strong>${formatBytes(sumResBytes)}</strong>（${sumResFiles} 文件） · 设置 <strong>${formatBytes(sumSetBytes)}</strong> · 缓存 <strong>${formatBytes(sumLsBytes)}</strong>`;
             const { btn: fpHelpBtn, panel: fpHelpPanel } = createHelpTipToggle(`
                 <ul>
-                    <li><b>运行加载</b>：每次打开酒馆网页时插件要加载的代码大小。关掉不用的大插件能让酒馆打开更快。</li>
-                    <li><b>设置数据 / 浏览器缓存 / 独立数据库</b>：插件平时存下来的设置、总结或记忆。</li>
-                    <li><b>怎么操作</b>：点插件右边的「选择操作」选好关闭或卸载，再点最下面的「执行操作」并刷新网页即可。</li>
+                    <li><b>运行加载</b>：打开酒馆时要加载的插件代码大小，关闭不常用的大插件可以加快启动。</li>
+                    <li><b>设置数据、浏览器缓存、独立数据库</b>：插件保存的配置、总结或记忆数据。</li>
                 </ul>
             `);
             sumHead.append(sumTitle, fpHelpBtn);
             const sumSub = document.createElement('div');
             sumSub.className = 'sts-hint';
-            sumSub.textContent = `其他插件：启用中 ${activeCnt} / 已关闭 ${thirdParties.length - activeCnt}${selfNote}`;
+            sumSub.textContent = `启用中 ${activeCnt} / 已关闭 ${thirdParties.length - activeCnt}${selfNote}`;
             summaryCard.append(sumHead, fpHelpPanel, sumSub);
             stage.appendChild(summaryCard);
 
@@ -2041,7 +2720,8 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
 
                 actionMap.clear();
                 if (!doneCount) {
-                    await rescan(true);
+                    inlineRescanProg.show('正在刷新插件状态…');
+                    await rescan(true, { progress: inlineRescanProg, shouldAbort: () => !stage.isConnected });
                     return;
                 }
                 const reloadNow = await confirmModal({
@@ -2054,9 +2734,11 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
                     location.reload();
                     return;
                 }
-                await rescan(true);
+                inlineRescanProg.show('正在刷新插件状态…');
+                await rescan(true, { progress: inlineRescanProg, shouldAbort: () => !stage.isConnected });
             } finally {
                 busy = false;
+                inlineRescanProg.hide();
                 if (stage.isConnected) render();
             }
         };
@@ -2066,9 +2748,15 @@ export async function renderPluginDoctorView(body, footer, { onClose, forceScan 
         footer.append(statusSpan, actions);
     }
 
-    if (report && !forceScan) {
-        render();
-        return () => { activeAbort?.(); };
+    if (!forceScan) {
+        const hasSnap = await hydrateAndReconcileDoctorState();
+        if (!body.isConnected) return () => { activeAbort?.(); };
+        if (hasSnap && cachedDoctorState?.report) {
+            report = cachedDoctorState.report;
+            thReport = cachedDoctorState.thReport;
+            render();
+            return () => { activeAbort?.(); };
+        }
     }
 
     let domPluginCnt = 0;
@@ -2115,19 +2803,55 @@ export async function runStartupPluginSelfCheck() {
     if (!settings.startupPluginSelfCheck) return;
 
     try {
-        const report = await scanAllInstalledExtensions({ thirdPartyOnly: true, activeOnly: true });
-        const activeSelfConflicts = report.findings.filter(
-            f => f.isSelfOverlap && f.plugins.some(p => !p.isDisabled),
-        );
-        if (!activeSelfConflicts.length) return;
-
-        const names = [...new Set(activeSelfConflicts.flatMap(f => f.plugins.filter(p => !p.isDisabled).map(p => p.displayName)))];
-        const openNow = await confirmModal({
-            title: '发现功能重复的插件',
-            messageHtml: `检测到你同时开启了和【酒馆瘦身管家】功能重复的插件：<br><strong>${escapeHtml(names.join('、'))}</strong><br><br><span class="sts-hint">两边都开着可能会弹两次询问框（不处理也不影响正常聊天）。要去插件体检里看一眼吗？</span>`,
-            confirmText: '去看看',
-            cancelText: '不用管它',
+        const report = await scanAllInstalledExtensions({
+            thirdPartyOnly: true,
+            activeOnly: true,
+            includeCapabilities: true,
         });
+        const selfFinding = report.findings.find(f => f.isSelfOverlap && Array.isArray(f.plugins) && f.plugins.length > 0);
+        if (!selfFinding) return;
+
+        const ackList = Array.isArray(settings.acknowledgedOverlapPlugins) ? settings.acknowledgedOverlapPlugins : [];
+        const ackSet = new Set(ackList.map(s => String(s || '').toLowerCase()).filter(Boolean));
+        const unacknowledged = selfFinding.plugins.filter(
+            p => !p.isDisabled && !ackSet.has(p.folderSlug.toLowerCase()),
+        );
+        if (!unacknowledged.length) return;
+
+        const itemLinesHtml = unacknowledged.map((ext) => {
+            const labels = selfFinding.overlapByRawName?.[ext.rawName]
+                || formatCapabilityLabels(getSelfOverlapCapabilityIds(ext.capabilities));
+            const capNote = labels.length ? `（${escapeHtml(labels.join('、'))}）` : '';
+            return `<li><strong>${escapeHtml(ext.displayName)}</strong>${capNote}</li>`;
+        }).join('');
+
+        // 记录本批已展示过提醒的扩展，后续启动不再对同一批保留共存的插件反复弹窗；仅当未来新装其他重叠插件时再提示
+        const rememberAcknowledged = () => {
+            const cur = Array.isArray(getSettings().acknowledgedOverlapPlugins)
+                ? getSettings().acknowledgedOverlapPlugins
+                : [];
+            const nextSet = new Set(cur.map(s => String(s || '').toLowerCase()).filter(Boolean));
+            let changed = false;
+            for (const ext of unacknowledged) {
+                const slug = ext.folderSlug.toLowerCase();
+                if (slug && !nextSet.has(slug)) {
+                    nextSet.add(slug);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                getSettings().acknowledgedOverlapPlugins = [...nextSet];
+                saveSettings();
+            }
+        };
+
+        const openNow = await confirmModal({
+            title: '发现功能相近的已启用插件',
+            messageHtml: `检测到同时开启了与【酒馆瘦身管家】功能重叠的扩展：<ul style="margin:6px 0;padding-left:20px;">${itemLinesHtml}</ul><span class="sts-hint">同时开启同类插件会额外占用运行内存，部分同类拦截操作也可能重复触发。可前往「插件体检」按需关闭，或选择保留共存（后续不再重复提醒）。</span>`,
+            confirmText: '前往插件体检',
+            cancelText: '保留共存（不再提醒）',
+        });
+        rememberAcknowledged();
         if (openNow) await openPluginDoctorModal();
     } catch (err) {
         console.debug('[ST-Slimmer] 启动插件自检跳过:', err?.message || err);

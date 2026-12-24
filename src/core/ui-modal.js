@@ -1,7 +1,7 @@
 /**
  * 通用防误触弹窗与内嵌平滑视图组件库 v1.2
  * 关键修复与升级：
- * 1. 借鉴《美化分诊台》动态计算酒馆主题亮度与对比度，防止全透明毛玻璃美化导致弹窗底色透明看不清字；
+ * 1. 动态计算酒馆当前主题亮度与对比度，防止全透明毛玻璃美化导致弹窗底色透明看不清字；
  * 2. 挂载至 document.documentElement 并自动做视口偏移拉回，防止部分美化给 body 加 transform 导致 fixed 错位；
  * 3. 修复点击穿透秒关 Bug：遮罩层仅在 pointerdown 与 click 均始于遮罩本身且打开满 160ms 后才响应关闭。
  */
@@ -221,6 +221,14 @@ export function applySafeThemeVariables(targetEl) {
     } catch {
         // 发生异常时保留 style.css 默认回退变量
     }
+}
+
+/**
+ * 空闲预热弹窗主题色采样缓存（消除首次点击按钮时的同步样式采样耗时）
+ */
+export function warmModalThemeCache() {
+    if (typeof document === 'undefined' || !document.body) return;
+    try { computeThemeVariables(); } catch {}
 }
 
 /**
@@ -899,10 +907,12 @@ export function createCustomSelect({
         if (btn.disabled || e.pointerType !== 'mouse' || e.button !== 0) return;
         handledOnPointerDown = true;
         const clearFlag = () => {
+            window.removeEventListener('pointerup', clearFlag, true);
+            window.removeEventListener('pointercancel', clearFlag, true);
             setTimeout(() => { handledOnPointerDown = false; }, 0);
         };
-        window.addEventListener('pointerup', clearFlag, { once: true, capture: true });
-        window.addEventListener('pointercancel', clearFlag, { once: true, capture: true });
+        window.addEventListener('pointerup', clearFlag, true);
+        window.addEventListener('pointercancel', clearFlag, true);
         e.preventDefault();
         e.stopPropagation();
         openPopover();
@@ -921,6 +931,10 @@ export function createCustomSelect({
 
     btn.addEventListener('keydown', (e) => {
         if (btn.disabled) return;
+        if (e.key === 'Tab' && activeSelectPopover?.triggerBtn === btn) {
+            closeActiveSelectPopover(false);
+            return;
+        }
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
             if (!activeSelectPopover || activeSelectPopover.triggerBtn !== btn) {
@@ -957,6 +971,8 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
     renderRowExtraActions = null,
     extraFooterButtons = null,
     confirmExtraHtml = '',
+    actionButtonText = '清理选项',
+    customConfirmModal = null,
     onClose = null,
     onDelete,
     onReload = null,
@@ -974,6 +990,9 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
     for (const it of items) itemById.set(it.id, it);
     const getItemBytes = (it) => Number(it?.sizeBytes ?? it?.bytes ?? it?.size) || 0;
 
+    if (activeSelectPopover && (!activeSelectPopover.triggerBtn?.isConnected || bodyEl.contains(activeSelectPopover.triggerBtn))) {
+        closeActiveSelectPopover(false);
+    }
     bodyEl.replaceChildren();
     footerEl.replaceChildren();
 
@@ -1062,6 +1081,10 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
         lockBox.type = 'checkbox';
         lockBox.checked = false;
         lockBox.onchange = () => {
+            if (busy) {
+                lockBox.checked = unlockInUse;
+                return;
+            }
             unlockInUse = lockBox.checked;
             if (!unlockInUse) {
                 for (const it of items) {
@@ -1072,11 +1095,8 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
         };
         const lockSpan = document.createElement('span');
         lockSpan.textContent = '解锁使用中 / 已上锁项';
-        const { btn: lockHelpBtn, panel: lockHelpPanel } = createHelpTipToggle(
-            '正在用或带小锁的项目默认禁止勾选，防止不小心误删；真想删掉它时再勾这个解锁。',
-        );
-        lockRow.append(lockBox, lockSpan, lockHelpBtn);
-        stage.append(lockRow, lockHelpPanel);
+        lockRow.append(lockBox, lockSpan);
+        stage.appendChild(lockRow);
     }
 
     const listEl = document.createElement('div');
@@ -1098,7 +1118,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
 
     const deleteBtn = document.createElement('button');
     deleteBtn.type = 'button';
-    deleteBtn.className = 'sts-btn sts-btn-danger';
+    deleteBtn.className = 'sts-btn sts-btn-primary';
     deleteBtn.disabled = true;
     actions.appendChild(deleteBtn);
 
@@ -1154,7 +1174,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
         } else {
             statusSpan.textContent = `共 ${items.length} 项`;
         }
-        deleteBtn.textContent = count > 0 ? `删除 (${count})` : '删除';
+        deleteBtn.textContent = count > 0 ? `${actionButtonText} (${count})` : actionButtonText;
         deleteBtn.disabled = busy || count === 0;
         onSelectionChange?.([...selected]);
     }
@@ -1190,6 +1210,10 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
             cb.checked = selected.has(it.id);
             cb.disabled = busy || !canPick;
             cb.onchange = () => {
+                if (busy) {
+                    cb.checked = selected.has(it.id);
+                    return;
+                }
                 if (cb.checked) selected.add(it.id);
                 else selected.delete(it.id);
                 row.classList.toggle('is-selected', cb.checked);
@@ -1218,6 +1242,9 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
                 const badge = document.createElement('span');
                 badge.className = `sts-badge ${b.type ? 'sts-badge-' + b.type : ''}`;
                 badge.textContent = b.text;
+                if (b.title || (b.text && b.text.length > 10)) {
+                    badge.title = b.title || b.text;
+                }
                 titleLine.appendChild(badge);
             }
 
@@ -1293,6 +1320,31 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
     deleteBtn.onclick = async () => {
         if (busy || !selected.size) return;
         const chosenItems = items.filter(it => selected.has(it.id));
+
+        if (typeof customConfirmModal === 'function') {
+            busy = true;
+            deleteBtn.disabled = true;
+            let viewReplaced = false;
+            try {
+                const handled = await customConfirmModal(chosenItems.map(it => it.id), chosenItems);
+                if (handled) {
+                    viewReplaced = true;
+                    if (typeof onReload === 'function') {
+                        await onReload();
+                    } else if (typeof onClose === 'function') {
+                        onClose();
+                    }
+                }
+            } catch (err) {
+                console.error('[ST-Slimmer] 清理操作失败:', err);
+                notify('error', `操作失败：${err?.message || err}`);
+            } finally {
+                busy = false;
+                if (!viewReplaced && deleteBtn.isConnected) updateFooter();
+            }
+            return;
+        }
+
         const selectedBytes = chosenItems.reduce((s, it) => s + getItemBytes(it), 0);
         const previewNames = chosenItems.slice(0, 15).map(it => `<li>${escapeHtml(it.name)}</li>`).join('');
         const moreText = chosenItems.length > 15 ? `<li>…等共 ${chosenItems.length} 项</li>` : '';
@@ -1310,9 +1362,11 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
 
         busy = true;
         deleteBtn.disabled = true;
-        deleteBtn.textContent = '删除中…';
+        deleteBtn.textContent = '处理中…';
+        let viewReplaced = false;
         try {
             await onDelete(chosenItems.map(it => it.id), chosenItems);
+            viewReplaced = true;
             if (typeof onReload === 'function') {
                 await onReload();
             } else if (typeof onClose === 'function') {
@@ -1324,7 +1378,7 @@ export function renderMultiDeleteView(bodyEl, footerEl, {
             notify('error', `删除失败：${err?.message || err}`);
         } finally {
             busy = false;
-            updateFooter();
+            if (!viewReplaced && deleteBtn.isConnected) updateFooter();
         }
     };
 
@@ -1669,10 +1723,6 @@ export function renderMergeGroupSelector(container, {
     if (reasonText) {
         leftMeta.innerHTML = `<span class="sts-badge sts-badge-em">${escapeHtml(reasonText)}</span>`;
     }
-    const { btn: mergeHelpBtn, panel: mergeHelpPanel } = createHelpTipToggle(
-        '先选一个你想留下的版本点「设为保留」（左边会出现小盾牌），再勾上其它重复版本，就能把旧版里的开关或独有条目吸收过来并顺手清掉多余副本。',
-    );
-    leftMeta.appendChild(mergeHelpBtn);
     const selectableOthers = members.filter(m => m.id !== baseId && !m.lockedSource);
     headRow.appendChild(leftMeta);
 
@@ -1698,7 +1748,7 @@ export function renderMergeGroupSelector(container, {
         };
         headRow.appendChild(toggleAllBtn);
     }
-    container.append(headRow, mergeHelpPanel);
+    container.appendChild(headRow);
 
     const listEl = document.createElement('div');
     listEl.className = 'sts-list';

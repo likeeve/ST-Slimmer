@@ -112,6 +112,7 @@ function normalizeUploadImageFormat(rawFmt) {
 function planMessageInlineMedia(nextMsg, mode, pendingUploads, floorIdx) {
     if (mode !== 'externalize' && mode !== 'strip') return false;
     let changed = false;
+    const floorPayloadToToken = new Map();
 
     const processDataUriString = (str, allowExternalize = true, isProse = false) => {
         if (typeof str !== 'string' || !str.includes('base64,')) return str;
@@ -133,14 +134,23 @@ function planMessageInlineMedia(nextMsg, mode, pendingUploads, floorIdx) {
         }
 
         // externalize 模式：把 data:image/...;base64,... 提取为上传令牌，提交时替换为真实 /user/images/... 路径
+        // 同一楼层的 mes / swipes / extra.image 常包含完全相同的 Base64 图，按内容去重复用同一令牌避免重复上传多份文件
         DATA_URI_IMAGE_RE.lastIndex = 0;
         return str.replace(DATA_URI_IMAGE_RE, (full, rawFmt, b64Body) => {
             const cleanB64 = b64Body.replace(/\s+/g, '');
             if (cleanB64.length < 1024) return full;
+            const normFmt = normalizeUploadImageFormat(rawFmt);
+            const dedupKey = `${normFmt}:${cleanB64}`;
+            const existingToken = floorPayloadToToken.get(dedupKey);
+            if (existingToken) {
+                changed = true;
+                return existingToken;
+            }
             const token = `__STS_IMG_UPLOAD_${floorIdx}_${pendingUploads.length}__`;
+            floorPayloadToToken.set(dedupKey, token);
             pendingUploads.push({
                 token,
-                format: normalizeUploadImageFormat(rawFmt),
+                format: normFmt,
                 base64: cleanB64,
                 originalDataUri: full,
             });
@@ -232,6 +242,7 @@ async function materializePendingMediaUploads(plan, charName = '') {
     const edits = plan?.edits;
     if (!Array.isArray(edits) || !edits.length) return 0;
     const tokenToUrl = new Map();
+    const uploadedByPayload = new Map();
     const cleanFolder = sanitizeFileName(String(charName || 'slimmer').replace(/^👥\s*/, '').trim(), 'slimmer');
     let uploadedCount = 0;
     let failedCount = 0;
@@ -239,6 +250,11 @@ async function materializePendingMediaUploads(plan, charName = '') {
     for (const edit of edits) {
         if (!Array.isArray(edit.pendingUploads) || !edit.pendingUploads.length) continue;
         for (const task of edit.pendingUploads) {
+            const payloadKey = `${task.format}:${task.base64}`;
+            if (uploadedByPayload.has(payloadKey)) {
+                tokenToUrl.set(task.token, uploadedByPayload.get(payloadKey));
+                continue;
+            }
             try {
                 const res = await apiPost('/api/images/upload', {
                     image: task.base64,
@@ -247,6 +263,7 @@ async function materializePendingMediaUploads(plan, charName = '') {
                     filename: `slim_f${edit.floor}_${Date.now()}_${uploadedCount}`,
                 });
                 if (typeof res?.path === 'string' && res.path) {
+                    uploadedByPayload.set(payloadKey, res.path);
                     tokenToUrl.set(task.token, res.path);
                     uploadedCount++;
                 } else {
@@ -914,12 +931,26 @@ export function trimSingleMessageText(rawText, { useBuiltInTags = true, stripCom
                 innerStart: tok.end,
             });
         } else {
-            const top = stack.at(-1);
-            if (!top || top.key !== lowerName) {
+            let matchIdx = -1;
+            for (let s = stack.length - 1; s >= 0; s--) {
+                if (stack[s].key === lowerName && !stack[s].rule && !stack[s].xmlCloseTag) {
+                    matchIdx = s;
+                    break;
+                }
+            }
+            if (matchIdx === -1) {
                 return { text: rawText, changed: false, skipped: true, reason: `标签 <${xml.name}> 边界未闭合或嵌套交错` };
             }
-            stack.pop();
-            matchedBlocks.push({ ...top, innerEnd: tok.start, end: tok.end });
+            // 若闭合外层标签时栈顶存在未闭合的内层标签名提及（如在 <think> 思考草稿里顺带写到 <status> 示例），仅在被跨过项全为 remove 时安全丢弃内层孤立开标签，绝不误吞 keep/unwrap 块
+            if (matchIdx < stack.length - 1) {
+                const canDropUnclosedInner = stack.slice(matchIdx + 1).every(item => item.mode === 'remove' && !item.rule && !item.xmlCloseTag);
+                if (!canDropUnclosedInner) {
+                    return { text: rawText, changed: false, skipped: true, reason: `标签 <${xml.name}> 边界未闭合或嵌套交错` };
+                }
+                stack.length = matchIdx + 1;
+            }
+            const closed = stack.pop();
+            matchedBlocks.push({ ...closed, innerEnd: tok.start, end: tok.end });
         }
     }
 
@@ -3143,12 +3174,14 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
     let activePreviewFlush = null;
 
     tabManual.onclick = () => {
+        if (tabManual.classList.contains('active')) return;
         tabManual.classList.add('active');
         tabAuto.classList.remove('active');
         renderManualTab();
     };
 
     tabAuto.onclick = () => {
+        if (tabAuto.classList.contains('active')) return;
         activePreviewFlush?.();
         tabAuto.classList.add('active');
         tabManual.classList.remove('active');

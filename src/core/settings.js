@@ -34,15 +34,13 @@ export const DEFAULT_TXT_EXPORT_CONFIG = {
 };
 
 export const DEFAULT_SETTINGS = {
-    // 跟手按钮与快捷键配置
+    // 跟手按钮与 QR 快捷按钮显示配置
     showQrBarButtons: true,
     showPresetMicroBtn: true,
     showWorldMicroBtn: true,
     showCharMicroBtn: true,
     showRegexMicroBtn: true,
     showThemeMicroBtn: true,
-    hotkeyChatSlim: '',   // 例如 'Alt+S'
-    hotkeyTxtExport: '',  // 例如 'Alt+E'
 
     // 静默导入拦截与删卡联动开关
     interceptPresetImport: true,
@@ -52,6 +50,7 @@ export const DEFAULT_SETTINGS = {
     promptWorldOnCharDelete: true,
     similarityThreshold: 0.55,
     startupPluginSelfCheck: true,
+    acknowledgedOverlapPlugins: [], // 用户已确认保留共存的功能重叠扩展目录名（避免每次启动重复提醒）
     autoUpdateCheck: true,
     silentRegexGuard: true,
     scannedRegexFingerprints: [],
@@ -105,6 +104,10 @@ let fallbackStore = null;
 // 已补全过默认值的设置对象缓存：getSettings 调用极其频繁（MutationObserver 节流回调中），避免每次深度遍历
 const mergedRefs = new WeakSet();
 
+export function resetSettingsRuntimeCache() {
+    fallbackStore = null;
+}
+
 /**
  * 获取当前插件设置对象（自动补全缺失默认值）
  */
@@ -118,6 +121,8 @@ export function getSettings() {
             mergedRefs.add(current);
         } else if (!mergedRefs.has(current)) {
             deepMergeDefaults(current, DEFAULT_SETTINGS);
+            delete current.hotkeyChatSlim;
+            delete current.hotkeyTxtExport;
             delete current.trimOptions?.extraCleanKeys;
             if (current.characterProfiles && typeof current.characterProfiles === 'object') {
                 for (const p of Object.values(current.characterProfiles)) {

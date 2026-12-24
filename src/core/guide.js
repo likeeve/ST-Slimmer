@@ -1,6 +1,6 @@
 /**
  * 使用指南（分步引导小窗）
- * - 扩展页折叠栏标题处的「指南」小按钮随时打开
+ * - 扩展页折叠栏标题处的「?」（使用指南）图标随时打开
  * - 初次载入插件（或指南版本更新）时自动弹出一次
  */
 
@@ -15,12 +15,12 @@ const GUIDE_PAGES = [
         icon: 'fa-broom',
         title: `欢迎使用${EXTENSION_DISPLAY_NAME}`,
         html: `
-            <p class="sts-guide-lead">给酒馆减负：清理臃肿的聊天记录，合并重复的角色卡、世界书、预设、正则与美化主题，并排查插件冲突和残留缓存。</p>
+            <p class="sts-guide-lead">给酒馆减负：清理臃肿的聊天记录，合并重复的角色卡、世界书、预设、正则与美化主题，并梳理插件占用与残留缓存。</p>
             <div class="sts-guide-grid">
                 <div class="sts-guide-tile"><i class="fa-solid fa-scissors"></i><b>会话瘦身</b><span>裁掉思维链、状态栏、废稿 swipe 与内嵌大图</span></div>
                 <div class="sts-guide-tile"><i class="fa-solid fa-box-archive"></i><b>存档与导出</b><span>全馆存档体积排行、免打开裁剪、导出纯净 TXT</span></div>
                 <div class="sts-guide-tile"><i class="fa-solid fa-layer-group"></i><b>资产清理</b><span>批量删除与导入查重合并，使用中的项目自动加锁</span></div>
-                <div class="sts-guide-tile"><i class="fa-solid fa-stethoscope"></i><b>缓存与插件</b><span>僵尸配置、浏览器缓存残留、插件冲突与负载</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-stethoscope"></i><b>缓存与插件</b><span>僵尸配置、浏览器缓存残留、插件占用与重叠梳理</span></div>
             </div>
             <div class="sts-alert sts-alert-good">自动裁剪出厂<b>全部关闭</b>；任何删除、裁剪前都会汇总确认，可以放心探索。</div>
         `,
@@ -30,12 +30,11 @@ const GUIDE_PAGES = [
         title: '从哪里打开',
         html: `
             <ul class="sts-guide-steps">
-                ${step('fa-puzzle-piece', `<b>扩展页</b>：「${EXTENSION_DISPLAY_NAME}」折叠栏 → <b>打开总控台</b>。下方分组可点开，按需关闭各个入口。`)}
-                ${step('fa-bolt', '<b>快捷输入栏</b>：聊天内显示「瘦身」「导出TXT」，首页显示「聊天管理」。按钮变成「瘦身 · 自动」表示本会话已开启自动裁剪。')}
-                ${step('fa-wand-magic-sparkles', '<b>魔棒菜单</b>：输入框左侧魔棒内同样有对应入口。')}
+                ${step('fa-puzzle-piece', `<b>扩展页</b>：「${EXTENSION_DISPLAY_NAME}」折叠栏 → <b>总控台</b>。下方可直接开关「QR 按钮」，或点开「面板图标」「查重与联动」分组按需关闭各个入口。`)}
+                ${step('fa-bolt', '<b>QR 快捷按钮</b>：聊天内显示「瘦身」「导出TXT」，非聊天页显示「聊天管理」（已兼容注册至 <b>QR助手</b>）；按钮变成「瘦身 · 自动」表示本会话已开启自动裁剪。')}
+                ${step('fa-wand-magic-sparkles', '<b>魔棒菜单</b>：输入框左侧魔棒内同样有总控台入口。')}
                 ${step('fa-list-check', '<b>原生面板小图标</b>：预设、世界书、角色列表、美化主题按钮旁的同风格图标，正则面板的「查重」按钮，点开即是对应清理窗。')}
                 ${step('fa-terminal', '<b>斜杠命令</b>：<code>/slimmer</code>，可加 <code>chat</code> <code>txt</code> <code>storage</code> <code>doctor</code> <code>guide</code>。')}
-                ${step('fa-keyboard', '<b>快捷键</b>：在扩展页「快捷键」分组里点输入框，直接按下组合键（如 <span class="sts-kbd">Alt+S</span>）即可录制。')}
             </ul>
         `,
     },
@@ -82,11 +81,11 @@ const GUIDE_PAGES = [
         html: `
             <ul class="sts-guide-steps">
                 ${step('fa-database', '<b>缓存残留清理</b>：清理删角色或卸插件后留下的死记录、浏览器 5MB 缓存、旧快照与缩略图。拿不准的项目默认上锁防误删。')}
-                ${step('fa-heart-pulse', '<b>插件体检（人话版）</b>：列出重复安装和功能有交叉的插件作排查参考——<b>平时聊天正常就完全不用管</b>；也可查看各插件占用并一键开关或卸载。')}
+                ${step('fa-heart-pulse', '<b>插件体检与占用排行</b>：客观标出重复安装、功能相近或共用指令与界面的扩展与脚本，附带各自加载体积与缓存占用，方便按需开关省内存，习惯搭配共存也可自由保留。')}
                 ${step('fa-bell', '<b>免梯更新提醒</b>：发布新版本时会自动弹窗提醒一次（不开梯子也能检测），也可随时点扩展页「检查更新」。')}
                 ${step('fa-circle-question', '<b>随处小问号</b>：看不懂的地方点旁边的 <b>?</b> 就有简短白话说明。')}
             </ul>
-            <div class="sts-alert">随时点扩展页标题旁的「指南」或输入 <code>/slimmer guide</code> 再次查看。插件纯前端运行，遇到问题在「管理扩展」中停用即可完全还原。</div>
+            <div class="sts-alert">随时点扩展页标题旁的「?」（使用指南）图标或输入 <code>/slimmer guide</code> 再次查看。插件纯前端运行，遇到问题在「管理扩展」中停用即可完全还原。</div>
         `,
     },
 ];

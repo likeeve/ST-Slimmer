@@ -5,8 +5,6 @@
 
 import { fnv1aHash } from './context.js';
 
-export { fnv1aHash };
-
 // 常见泛化命名（单独出现时禁止仅凭名字归为同源组，避免不同作者的「写卡预设」「状态栏」「世界书」误聚为一团）
 export const GENERIC_ASSET_SKELETONS = new Set([
     'default', 'preset', 'presets', 'world', 'worldbook', 'lorebook', 'theme', 'regex', 'character',
@@ -579,7 +577,7 @@ export async function clusterSimilarItems(items, {
                 simMatrix.set(pairKey(i, j), sim);
                 edges.push({ i, j, sim });
             }
-            if (yieldIfNeeded) await yieldIfNeeded();
+            if (yieldIfNeeded && ((j & 63) === 0)) await yieldIfNeeded();
         }
     }
 

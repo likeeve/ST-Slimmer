@@ -12,15 +12,17 @@ import {
     byteLength,
     escapeHtml,
     formatBytes,
-    getArchiveCacheEpoch,
     getSTContext,
+    isTargetActiveChat,
     notify,
+    parseSizeToBytes,
     resumeNativeFileInput,
     safeAsync,
     safeImport,
     sanitizeFileName,
 } from '../core/context.js';
 import { normalizeCharacterCardObject, parseCharacterFile } from '../core/png-parser.js';
+import { deleteScanSnapshot, readScanSnapshot, writeScanSnapshot } from '../core/scan-store.js';
 import { getSettings } from '../core/settings.js';
 import {
     GENERIC_ASSET_SKELETONS,
@@ -31,9 +33,11 @@ import {
     normalizeSkeletonName,
 } from '../core/similarity.js';
 import {
+    confirmModal,
     createCheckItem,
     createCustomSelect,
     createFrameYielder,
+    formatSizeHtml,
     openModal,
     renderManualScanStandby,
     renderMergeGroupSelector,
@@ -42,7 +46,12 @@ import {
 } from '../core/ui-modal.js';
 import {
     ensureArchiveStatsLoaded,
+    getCachedArchiveStatsByAvatar,
+    getCachedArchivesByAvatarMap,
+    hydrateDashboardSnapshots,
+    refreshDirtyArchivesIfNeeded,
     setCachedCharacterCardTotalBytes,
+    syncArchiveSnapshotAfterMutation,
 } from './dashboard.js';
 import {
     buildWorldbookBindingIndex,
@@ -169,9 +178,9 @@ async function cleanupCharLoreForAvatars(avatars, collectExtraBooks = null) {
     return cleaned;
 }
 
-async function deleteCharactersBatch(avatars) {
+async function deleteCharactersBatch(avatars, { deleteChats = true, deleteChatsByAvatar = null } = {}) {
     const list = Array.isArray(avatars) ? avatars.filter(Boolean) : [];
-    if (!list.length) return { deletedCount: 0, failedCount: 0 };
+    if (!list.length) return { deletedCount: 0, failedCount: 0, deletedAvatars: [] };
 
     const scriptMod = await safeImport(SCRIPT_MODULE);
     const nativeDelete = typeof scriptMod?.deleteCharacter === 'function' ? scriptMod.deleteCharacter : null;
@@ -183,14 +192,17 @@ async function deleteCharactersBatch(avatars) {
     batchDeletingInProgress = true;
     try {
         for (const avatar of list) {
+            const shouldDeleteChats = deleteChatsByAvatar instanceof Map
+                ? Boolean(deleteChatsByAvatar.get(avatar))
+                : Boolean(deleteChats);
             try {
                 let ok = false;
                 if (nativeDelete) {
-                    ok = (await nativeDelete(avatar, { deleteChats: true })) !== false;
+                    ok = (await nativeDelete(avatar, { deleteChats: shouldDeleteChats })) !== false;
                 } else {
                     await apiPost('/api/characters/delete', {
                         avatar_url: avatar,
-                        delete_chats: true,
+                        delete_chats: shouldDeleteChats,
                     });
                     if (curCtx?.tagMap) delete curCtx.tagMap[avatar];
                     ok = true;
@@ -221,14 +233,20 @@ async function deleteCharactersBatch(avatars) {
                 try { await curCtx.getCharacters(); } catch {}
             }
         }
-        let nextCardSum = 0;
-        for (const v of pngByteCache.values()) nextCardSum += v;
-        setCachedCharacterCardTotalBytes(nextCardSum);
+        if (pngByteCache.size > 0) {
+            const liveCharsNow = Array.isArray(getSTContext()?.characters) ? getSTContext().characters : [];
+            let nextCardSum = 0;
+            for (const c of liveCharsNow) {
+                if (c?.avatar) nextCardSum += pngByteCache.get(c.avatar) || estimateCharDataBytes(c);
+            }
+            setCachedCharacterCardTotalBytes(nextCardSum);
+        }
     }
 
     return {
         deletedCount: deletedAvatars.length,
         failedCount: list.length - deletedAvatars.length,
+        deletedAvatars,
     };
 }
 
@@ -238,8 +256,8 @@ async function deleteCharactersBatch(avatars) {
 function describeBookSharing(info, deletingAvatars) {
     const survivingChars = [...info.mainChars, ...info.extraChars].filter(c => !deletingAvatars.has(c.avatar));
     const sharedReasons = [];
-    if (info.isGlobal) sharedReasons.push('全局启用中');
-    if (info.personas.length) sharedReasons.push(`人设(${info.personas.join(',')})使用中`);
+    if (info.isGlobal) sharedReasons.push('全局启用');
+    if (info.personas.length) sharedReasons.push(`人设(${info.personas.join(',')})`);
     if (survivingChars.length) {
         const uniqueSurviving = [...new Set(survivingChars.map(c => c.name))];
         sharedReasons.push(`与 ${uniqueSurviving.slice(0, 3).join('、')}${uniqueSurviving.length > 3 ? ' 等' : ''} 共用`);
@@ -251,26 +269,839 @@ function describeBookSharing(info, deletingAvatars) {
 }
 
 /**
- * 分析一批待删角色所关联的世界书：区分「该批角色独占（推荐删）」与「仍被其他存活角色或全局共用（谨慎删）」
+ * 分析一批待删角色所关联的世界书，同时返回按角色 avatar 归属的映射
  */
 async function analyzeLorebooksForDeletingCharacters(deletingAvatars) {
     const deletingSet = new Set(deletingAvatars);
     const bindingIndex = await buildWorldbookBindingIndex({ preloadShallow: true });
     const candidateBooks = [];
+    const booksByAvatar = new Map();
 
     for (const [, info] of bindingIndex) {
         if (info.name === 'Default') continue;
         const linkedToDeleting = [...info.mainChars, ...info.extraChars].filter(c => deletingSet.has(c.avatar));
         if (!linkedToDeleting.length) continue;
 
-        candidateBooks.push({
+        const ownerAvatars = [...new Set(linkedToDeleting.map(c => c.avatar))];
+        const rec = {
             name: info.name,
             ...describeBookSharing(info, deletingSet),
             ownerNames: [...new Set(linkedToDeleting.map(c => c.name))],
-        });
+            ownerAvatars,
+            _bindingInfo: info,
+        };
+        candidateBooks.push(rec);
+        for (const av of ownerAvatars) {
+            if (!booksByAvatar.has(av)) booksByAvatar.set(av, []);
+            booksByAvatar.get(av).push(rec);
+        }
     }
 
-    return candidateBooks;
+    return { candidateBooks, booksByAvatar };
+}
+
+/**
+ * 按需加载所选角色名下的聊天存档清单（支持 forceNetwork 强制向后端读取实时存档列表，杜绝遗漏新创建的对话）
+ */
+async function loadChatsForSelectedCharacters(avatars, { forceNetwork = false } = {}) {
+    let cachedMap = null;
+    if (!forceNetwork) {
+        await hydrateDashboardSnapshots();
+        await refreshDirtyArchivesIfNeeded();
+        cachedMap = getCachedArchivesByAvatarMap();
+    }
+    const ctx = getSTContext();
+    const charByAvatar = new Map(
+        (Array.isArray(ctx?.characters) ? ctx.characters : [])
+            .filter(c => c?.avatar)
+            .map(c => [c.avatar, c]),
+    );
+    const result = new Map();
+    const missing = [];
+
+    for (const av of avatars) {
+        if (!forceNetwork && cachedMap?.has(av)) {
+            const list = [...cachedMap.get(av)].sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0));
+            result.set(av, list);
+        } else {
+            missing.push(av);
+        }
+    }
+
+    if (missing.length > 0) {
+        await runBoundedPool(missing, async (av) => {
+            const charObj = charByAvatar.get(av);
+            const curChat = String(charObj?.chat || '').replace(/\.jsonl$/i, '').trim();
+            const items = [];
+            try {
+                const res = await apiPost('/api/characters/chats', { avatar_url: av }, { timeoutMs: 18000 });
+                const list = Array.isArray(res)
+                    ? res
+                    : (res && typeof res === 'object' && res.error !== true ? Object.values(res) : []);
+                for (const row of list) {
+                    if (!row || typeof row !== 'object') continue;
+                    const cleanId = String(row.file_id || row.file_name || '').replace(/\.jsonl$/i, '').trim();
+                    if (!cleanId) continue;
+                    const sizeStr = String(row.file_size || '0 B');
+                    items.push({
+                        uid: `char:${av}::${cleanId}`,
+                        isGroup: false,
+                        charName: charObj?.name || av,
+                        avatar: av,
+                        chatId: cleanId,
+                        sizeStr,
+                        sizeBytes: parseSizeToBytes(sizeStr),
+                        floors: Number(row.chat_items) || 0,
+                        isCurrentOfOwner: cleanId === curChat,
+                    });
+                }
+            } catch {}
+            items.sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0));
+            result.set(av, items);
+        }, { concurrency: 5 });
+    }
+
+    return result;
+}
+
+/**
+ * 角色卡多选清理弹窗（常规 iOS + Pearcleaner 钻取流程：选「全部删除」直接弹窗确认；选「有需要保留的部分」进入调整界面，确认后再弹窗）
+ * @returns {Promise<boolean>} 是否已执行清理
+ */
+async function openCharacterDeleteOptionsModal(selectedAvatars, chosenItems) {
+    return new Promise((resolve) => {
+        let settled = false;
+        let busy = false;
+        const finish = (done) => {
+            if (settled) return;
+            settled = true;
+            resolve(Boolean(done));
+        };
+
+        const defaultTitleHtml = `<i class="fa-solid fa-user-check"></i><span>清理选项 · ${chosenItems.length} 张角色卡</span>`;
+        const keepTitleHtml = `<i class="fa-solid fa-sliders"></i><span>勾选保留项</span>`;
+
+        const { body, footer, close, setTitle, setBackAction } = openModal({
+            title: defaultTitleHtml,
+            onClose: () => finish(false),
+        });
+
+        let view = 'choice'; // 'choice' | 'keep'
+        let activeAvatar = chosenItems[0]?.id || '';
+        let dataReady = false;
+        let candidateBooks = [];
+        let booksByAvatar = new Map();
+        let chatsByAvatar = new Map();
+
+        const keptCards = new Set(); // 勾选保留的角色卡 avatar
+        const keptBooks = new Set(); // 勾选保留的世界书 name
+        const keptChatsByAvatar = new Map(); // avatar -> Set<chatId>
+        for (const av of selectedAvatars) keptChatsByAvatar.set(av, new Set());
+
+        const totalInitBytes = chosenItems.reduce((s, it) => s + (Number(it.sizeBytes) || 0), 0);
+
+        const dataPromise = Promise.all([
+            analyzeLorebooksForDeletingCharacters(selectedAvatars).catch(() => ({ candidateBooks: [], booksByAvatar: new Map() })),
+            loadChatsForSelectedCharacters(selectedAvatars, { forceNetwork: true }).catch(() => new Map()),
+        ]).then(([loreRes, chatsMap]) => {
+            candidateBooks = loreRes.candidateBooks;
+            booksByAvatar = loreRes.booksByAvatar;
+            chatsByAvatar = chatsMap;
+            // 共用世界书默认勾上保留（与「全部删除」跳过共用世界书保持完全一致：啥也不额外勾时效果等于全删）
+            for (const b of candidateBooks) {
+                if (!b.isExclusive) keptBooks.add(b.name);
+            }
+            dataReady = true;
+        });
+
+        const getEffectiveBookSharing = (b, mode = 'keep') => {
+            if (!b?._bindingInfo || mode === 'all' || keptCards.size === 0) {
+                return { isExclusive: b.isExclusive, sharedWarning: b.sharedWarning };
+            }
+            const effectiveDeletingSet = new Set(selectedAvatars.filter(av => !keptCards.has(av)));
+            return describeBookSharing(b._bindingInfo, effectiveDeletingSet);
+        };
+
+        const countCardKeptItems = (av) => {
+            let cnt = keptCards.has(av) ? 1 : 0;
+            cnt += keptChatsByAvatar.get(av)?.size || 0;
+            for (const b of (booksByAvatar.get(av) || [])) {
+                if (getEffectiveBookSharing(b, 'keep').isExclusive && keptBooks.has(b.name)) cnt++;
+            }
+            return cnt;
+        };
+
+        const countUserKeptItems = () => {
+            let cnt = keptCards.size;
+            for (const set of keptChatsByAvatar.values()) cnt += set.size;
+            for (const b of candidateBooks) {
+                if (getEffectiveBookSharing(b, 'keep').isExclusive && keptBooks.has(b.name)) cnt++;
+            }
+            return cnt;
+        };
+
+        const hasAnyDeletionTargetInKeepMode = () => {
+            for (const av of selectedAvatars) {
+                if (!keptCards.has(av)) return true;
+                const allC = chatsByAvatar.get(av) || [];
+                const keptC = keptChatsByAvatar.get(av) || new Set();
+                if (allC.some(c => !keptC.has(c.chatId) && !c.isCurrentOfOwner && !isTargetActiveChat(c))) return true;
+            }
+            for (const b of candidateBooks) {
+                if (!keptBooks.has(b.name)) return true;
+            }
+            return false;
+        };
+
+        const calcEstimatedFreedBytes = (targetMode) => {
+            let bytes = 0;
+            for (const it of chosenItems) {
+                const av = it.id;
+                if (targetMode === 'all' || !keptCards.has(av)) {
+                    bytes += Number(it.cardBytes) || 0;
+                }
+                const list = chatsByAvatar.get(av) || [];
+                const keptSet = keptChatsByAvatar.get(av) || new Set();
+                for (const ch of list) {
+                    if (targetMode === 'all') {
+                        bytes += ch.sizeBytes || 0;
+                    } else if (!keptSet.has(ch.chatId) && !(keptCards.has(av) && (ch.isCurrentOfOwner || isTargetActiveChat(ch)))) {
+                        bytes += ch.sizeBytes || 0;
+                    }
+                }
+            }
+            return bytes;
+        };
+
+        const summarizeCleanupPlan = (execMode) => {
+            let delCards = 0;
+            let delChats = 0;
+            let keptChatCnt = 0;
+            for (const av of selectedAvatars) {
+                const allChats = chatsByAvatar.get(av) || [];
+                if (execMode === 'all') {
+                    delCards++;
+                    delChats += allChats.length;
+                } else {
+                    const cardKept = keptCards.has(av);
+                    const keptSet = keptChatsByAvatar.get(av) || new Set();
+                    if (!cardKept) delCards++;
+                    for (const ch of allChats) {
+                        const isProtected = cardKept && (ch.isCurrentOfOwner || isTargetActiveChat(ch));
+                        if (keptSet.has(ch.chatId) || isProtected) keptChatCnt++;
+                        else delChats++;
+                    }
+                }
+            }
+            const booksToDel = execMode === 'all'
+                ? candidateBooks.filter(b => b.isExclusive)
+                : candidateBooks.filter(b => !keptBooks.has(b.name));
+            const sharedAutoKept = candidateBooks.filter(b => !getEffectiveBookSharing(b, execMode).isExclusive && (execMode === 'all' || keptBooks.has(b.name)));
+            const exclKeptCnt = execMode === 'all'
+                ? 0
+                : candidateBooks.filter(b => getEffectiveBookSharing(b, 'keep').isExclusive && keptBooks.has(b.name)).length;
+            const freedBytes = calcEstimatedFreedBytes(execMode);
+            return {
+                delCards,
+                delChats,
+                booksToDel,
+                keptCardCnt: execMode === 'all' ? 0 : keptCards.size,
+                keptChatCnt,
+                exclKeptCnt,
+                sharedAutoKeptCnt: sharedAutoKept.length,
+                freedBytes,
+            };
+        };
+
+        const promptFinalConfirmAndExecute = async (execMode) => {
+            if (busy) return;
+            if (!dataReady) {
+                busy = true;
+                renderView();
+                await dataPromise;
+                busy = false;
+                if (!body.isConnected) return;
+                renderView();
+            }
+
+            const plan = summarizeCleanupPlan(execMode);
+            const isEffectivelyAll = execMode === 'all'
+                || (plan.keptCardCnt === 0 && plan.keptChatCnt === 0 && plan.exclKeptCnt === 0);
+
+            const delParts = [];
+            if (plan.delCards > 0) delParts.push(`<strong>${plan.delCards}</strong> 张角色卡`);
+            if (plan.delChats > 0) delParts.push(`<strong>${plan.delChats}</strong> 份聊天档`);
+            if (plan.booksToDel.length > 0) delParts.push(`<strong>${plan.booksToDel.length}</strong> 本世界书`);
+
+            const keepParts = [];
+            if (plan.keptCardCnt > 0) keepParts.push(`${plan.keptCardCnt} 张角色卡`);
+            if (plan.keptChatCnt > 0) keepParts.push(`${plan.keptChatCnt} 份聊天档`);
+            if (plan.exclKeptCnt > 0) keepParts.push(`${plan.exclKeptCnt} 本独占世界书`);
+
+            const namesPreview = chosenItems
+                .filter(it => execMode === 'all' || !keptCards.has(it.id))
+                .slice(0, 12)
+                .map(it => `<li>${escapeHtml(it.name)}</li>`)
+                .join('');
+            const moreCards = plan.delCards > 12 ? `<li>…等共 ${plan.delCards} 张角色卡</li>` : '';
+
+            const spaceLine = plan.freedBytes > 0
+                ? `<div style="margin-top:3px;">预计释放约 <strong>${formatBytes(plan.freedBytes)}</strong> 空间</div>`
+                : '';
+            const keepLine = keepParts.length > 0
+                ? `<div class="sts-hint" style="margin-top:3px;">已按勾选保留：${keepParts.join('、')}</div>`
+                : (execMode === 'keep' ? `<div class="sts-hint" style="margin-top:3px;">未勾选保留项，将按全部删除执行</div>` : '');
+            const sharedLine = plan.sharedAutoKeptCnt > 0
+                ? `<div class="sts-hint" style="margin-top:2px;">共用的 ${plan.sharedAutoKeptCnt} 本世界书已自动跳过保留</div>`
+                : '';
+
+            const ok = await confirmModal({
+                title: isEffectivelyAll ? '确认全部删除' : '确认执行清理',
+                messageHtml: `即将永久删除 ${delParts.join('、')}，不可恢复：${spaceLine}${keepLine}${sharedLine}${namesPreview ? `<ul style="margin:8px 0 2px;padding-left:20px;max-height:150px;overflow:auto;">${namesPreview}${moreCards}</ul>` : ''}`,
+                confirmText: isEffectivelyAll ? `确认全部删除` : `确认清理`,
+                danger: true,
+            });
+            if (!ok || !body.isConnected) return;
+
+            await executeCleanup(execMode);
+        };
+
+        const executeCleanup = async (execMode) => {
+            if (busy || !dataReady) return;
+            busy = true;
+            renderFooter();
+
+            try {
+                const curCtx = getSTContext();
+                const activeFgAvatar = curCtx?.characters?.[curCtx?.characterId]?.avatar || '';
+
+                const avatarsToDelete = [];
+                const deleteChatsByAvatar = new Map();
+                const removedChatUids = [];
+                let deletedExtraChats = 0;
+
+                if (execMode === 'all') {
+                    for (const av of selectedAvatars) {
+                        avatarsToDelete.push(av);
+                        deleteChatsByAvatar.set(av, true);
+                    }
+                } else {
+                    for (const av of selectedAvatars) {
+                        const cardKept = keptCards.has(av);
+                        const allChats = chatsByAvatar.get(av) || [];
+                        const keptSet = keptChatsByAvatar.get(av) || new Set();
+
+                        if (!cardKept && keptSet.size === 0) {
+                            avatarsToDelete.push(av);
+                            deleteChatsByAvatar.set(av, true);
+                            continue;
+                        }
+
+                        if (!cardKept && activeFgAvatar && activeFgAvatar === av) {
+                            try { curCtx?.clearChat?.(); } catch {}
+                        }
+
+                        for (const ch of allChats) {
+                            if (keptSet.has(ch.chatId)) continue;
+                            if (cardKept && (ch.isCurrentOfOwner || isTargetActiveChat(ch))) continue;
+                            try {
+                                await apiPost('/api/chats/delete', {
+                                    chatfile: `${ch.chatId}.jsonl`,
+                                    avatar_url: av,
+                                });
+                                removedChatUids.push(ch.uid);
+                                deletedExtraChats++;
+                            } catch (err) {
+                                console.warn(`[ST-Slimmer] 删除未保留存档 ${ch.chatId} 失败:`, err);
+                            }
+                        }
+
+                        if (!cardKept) {
+                            avatarsToDelete.push(av);
+                            deleteChatsByAvatar.set(av, false);
+                        }
+                    }
+                }
+
+                const rawBooksToDelete = execMode === 'all'
+                    ? candidateBooks.filter(b => b.isExclusive)
+                    : candidateBooks.filter(b => !keptBooks.has(b.name));
+
+                let deletedChars = 0;
+                let failedChars = 0;
+                let deletedAvatarList = [];
+                if (avatarsToDelete.length > 0) {
+                    const res = await deleteCharactersBatch(avatarsToDelete, { deleteChatsByAvatar });
+                    deletedChars = res.deletedCount;
+                    failedChars = res.failedCount;
+                    deletedAvatarList = res.deletedAvatars;
+                }
+
+                const attemptedDeleteSet = new Set(avatarsToDelete);
+                const succeededDeleteSet = new Set(deletedAvatarList);
+                // 若某张待删角色卡删除失败，保护其名下关联的世界书不被提前误删
+                const booksToDelete = rawBooksToDelete
+                    .filter(b => !b.ownerAvatars.some(av => attemptedDeleteSet.has(av) && !succeededDeleteSet.has(av)))
+                    .map(b => b.name);
+
+                let deletedBooks = 0;
+                if (booksToDelete.length > 0 && (deletedChars > 0 || avatarsToDelete.length === 0)) {
+                    const wbRes = await deleteWorldbooksBatch(booksToDelete);
+                    deletedBooks = wbRes.okCount;
+                    const deletedBookSet = new Set(booksToDelete.filter(n => !wbRes.failed.includes(n)));
+                    if (wbRes.failed.length) {
+                        notify('warning', `部分世界书删除失败：${wbRes.failed.join('、')}`);
+                    }
+                    // 若用户在保留角色卡的同时主动取消保留了该卡绑定的世界书，同步解绑悬空引用
+                    if (execMode === 'keep' && deletedBookSet.size > 0 && keptCards.size > 0) {
+                        const liveCharsAfter = Array.isArray(getSTContext()?.characters) ? getSTContext().characters : [];
+                        const wiMod = await safeImport(WORLD_INFO_MODULE);
+                        const charLore = Array.isArray(wiMod?.world_info?.charLore) ? wiMod.world_info.charLore : null;
+                        let loreMutated = false;
+                        for (const keptAv of keptCards) {
+                            const cObj = liveCharsAfter.find(x => x?.avatar === keptAv);
+                            const wName = getCharWorldName(cObj);
+                            if (cObj && wName && deletedBookSet.has(wName)) {
+                                try {
+                                    await apiPost('/api/characters/merge-attributes', {
+                                        avatar: keptAv,
+                                        data: { extensions: { world: '' } },
+                                    });
+                                    if (cObj.data?.extensions) cObj.data.extensions.world = '';
+                                    if (cObj.extensions) cObj.extensions.world = '';
+                                    if ('world' in cObj) cObj.world = '';
+                                } catch {}
+                            }
+                            if (charLore) {
+                                const bare = String(keptAv).replace(/\.png$/i, '');
+                                for (let i = charLore.length - 1; i >= 0; i--) {
+                                    const entry = charLore[i];
+                                    if (entry?.name !== keptAv && entry?.name !== bare) continue;
+                                    if (Array.isArray(entry.extraBooks)) {
+                                        const beforeLen = entry.extraBooks.length;
+                                        entry.extraBooks = entry.extraBooks.filter(eb => !deletedBookSet.has(eb));
+                                        if (entry.extraBooks.length !== beforeLen) loreMutated = true;
+                                        if (entry.extraBooks.length === 0) charLore.splice(i, 1);
+                                    }
+                                }
+                            }
+                        }
+                        if (loreMutated) {
+                            try { getSTContext()?.saveSettingsDebounced?.(); } catch {}
+                        }
+                    }
+                }
+
+                const completelyWipedAvatars = deletedAvatarList.filter(av => deleteChatsByAvatar.get(av) === true);
+                if (deletedAvatarList.length > 0 || removedChatUids.length > 0) {
+                    bumpArchiveCacheEpoch();
+                    syncArchiveSnapshotAfterMutation({
+                        removedAvatars: completelyWipedAvatars,
+                        removedChatUids,
+                    });
+                }
+
+                const removedUidSet = new Set(removedChatUids);
+                const liveChatStatsOverride = new Map();
+                for (const [av, list] of chatsByAvatar) {
+                    if (succeededDeleteSet.has(av)) continue;
+                    const survivingChats = list.filter(ch => !removedUidSet.has(ch.uid));
+                    liveChatStatsOverride.set(av, {
+                        chatCount: survivingChats.length,
+                        chatBytes: survivingChats.reduce((s, ch) => s + (ch.sizeBytes || 0), 0),
+                    });
+                }
+
+                if (deletedAvatarList.length > 0 || removedChatUids.length > 0 || deletedBooks > 0) {
+                    pruneCharacterSnapshotAfterMutation(deletedAvatarList, removedChatUids, liveChatStatsOverride);
+                }
+
+                const msgParts = [];
+                if (deletedChars > 0) msgParts.push(`${deletedChars} 张角色卡`);
+                if (deletedExtraChats > 0) msgParts.push(`${deletedExtraChats} 份聊天档`);
+                if (deletedBooks > 0) msgParts.push(`${deletedBooks} 本世界书`);
+                if (msgParts.length > 0) {
+                    notify('success', `已清理 ${msgParts.join('、')}`);
+                }
+                if (failedChars > 0) {
+                    notify('error', `${failedChars} 张角色卡删除失败，详见控制台`);
+                }
+
+                finish(msgParts.length > 0);
+                close();
+            } catch (err) {
+                busy = false;
+                renderFooter();
+                notify('error', `清理失败：${err?.message || err}`);
+            }
+        };
+
+        const renderChoiceBody = () => {
+            const stage = document.createElement('div');
+            stage.className = 'sts-view-stage sts-char-del-choices';
+
+            const displayBytes = dataReady ? calcEstimatedFreedBytes('all') : totalInitBytes;
+
+            const allBtn = document.createElement('button');
+            allBtn.type = 'button';
+            allBtn.className = 'sts-char-del-card is-all';
+            allBtn.disabled = busy;
+            allBtn.innerHTML = `
+                <span class="sts-char-del-card-icon"><i class="fa-solid fa-trash-can"></i></span>
+                <span class="sts-char-del-card-main">
+                    <span class="sts-char-del-card-title">全部删除</span>
+                    <span class="sts-char-del-card-sub">角色卡、聊天档与独占世界书一并删除</span>
+                </span>
+                <span class="sts-char-del-card-right">
+                    <span data-sts-all-stat>${displayBytes > 0 ? formatBytes(displayBytes) : `${chosenItems.length} 张`}</span>
+                    <i class="fa-solid fa-chevron-right sts-char-del-card-chevron"></i>
+                </span>
+            `;
+            allBtn.onclick = () => promptFinalConfirmAndExecute('all');
+
+            const keepBtn = document.createElement('button');
+            keepBtn.type = 'button';
+            keepBtn.className = 'sts-char-del-card is-keep';
+            keepBtn.disabled = busy;
+            keepBtn.innerHTML = `
+                <span class="sts-char-del-card-icon"><i class="fa-solid fa-sliders"></i></span>
+                <span class="sts-char-del-card-main">
+                    <span class="sts-char-del-card-title">有需要保留的部分</span>
+                    <span class="sts-char-del-card-sub">进入调整界面，按卡勾选想留下的存档或世界书</span>
+                </span>
+                <span class="sts-char-del-card-right">
+                    <i class="fa-solid fa-chevron-right sts-char-del-card-chevron"></i>
+                </span>
+            `;
+            keepBtn.onclick = () => {
+                if (busy) return;
+                view = 'keep';
+                renderView();
+            };
+
+            stage.append(allBtn, keepBtn);
+            body.replaceChildren(stage);
+        };
+
+        const renderKeepBody = () => {
+            const stage = document.createElement('div');
+            stage.className = 'sts-view-stage';
+
+            if (!dataReady) {
+                const loading = document.createElement('div');
+                loading.className = 'sts-empty';
+                loading.textContent = '读取关联存档与世界书…';
+                stage.appendChild(loading);
+                body.replaceChildren(stage);
+                return;
+            }
+
+            if (chosenItems.length > 1) {
+                const stripWrap = document.createElement('div');
+                stripWrap.className = 'sts-cluster-bar';
+                stripWrap.style.marginBottom = '10px';
+                const strip = document.createElement('div');
+                strip.className = 'sts-cluster-strip';
+
+                for (const item of chosenItems) {
+                    const keptCnt = countCardKeptItems(item.id);
+                    const chip = document.createElement('button');
+                    chip.type = 'button';
+                    chip.className = `sts-cluster-chip ${item.id === activeAvatar ? 'is-active' : ''}`;
+                    chip.innerHTML = `
+                        <span class="sts-cluster-chip-name">${escapeHtml(item.name)}</span>
+                        ${keptCnt > 0 ? `<span class="sts-cluster-chip-count">留 ${keptCnt}</span>` : ''}
+                    `;
+                    chip.onclick = () => {
+                        if (busy) return;
+                        activeAvatar = item.id;
+                        renderKeepBody();
+                    };
+                    strip.appendChild(chip);
+                }
+                stripWrap.appendChild(strip);
+                stage.appendChild(stripWrap);
+            }
+
+            const curItem = chosenItems.find(it => it.id === activeAvatar) || chosenItems[0];
+            if (!curItem) {
+                body.replaceChildren(stage);
+                return;
+            }
+            const av = curItem.id;
+            const cardBooks = booksByAvatar.get(av) || [];
+            const cardChats = chatsByAvatar.get(av) || [];
+            const keptChatSet = keptChatsByAvatar.get(av) || new Set();
+
+            // 1. 角色卡与世界书分组（iOS 圆角内嵌列表）
+            const assetSec = document.createElement('div');
+            assetSec.className = 'sts-char-del-section';
+            assetSec.innerHTML = `<div class="sts-char-del-section-head"><span>${cardBooks.length ? '角色与世界书' : '角色卡'}</span><span>勾选保留</span></div>`;
+            const assetList = document.createElement('div');
+            assetList.className = 'sts-list';
+            assetList.style.maxHeight = 'none';
+
+            const isCardKept = keptCards.has(av);
+            const cardRow = document.createElement('label');
+            cardRow.className = `sts-list-item ${isCardKept ? 'is-selected' : ''}`.trim();
+            cardRow.style.cursor = 'pointer';
+            const cardZone = document.createElement('span');
+            cardZone.className = 'sts-check-zone';
+            const cardCb = document.createElement('input');
+            cardCb.type = 'checkbox';
+            cardCb.checked = isCardKept;
+            cardCb.disabled = busy;
+            cardCb.onchange = () => {
+                if (cardCb.checked) {
+                    keptCards.add(av);
+                    for (const b of cardBooks) keptBooks.add(b.name);
+                } else {
+                    keptCards.delete(av);
+                }
+                renderKeepBody();
+                renderFooter();
+            };
+            cardZone.appendChild(cardCb);
+
+            const cardTypeIcon = document.createElement('span');
+            cardTypeIcon.className = 'sts-pear-type-icon';
+            cardTypeIcon.innerHTML = '<i class="fa-solid fa-id-card"></i>';
+
+            const cardMain = document.createElement('div');
+            cardMain.className = 'sts-list-main';
+            cardMain.innerHTML = `
+                <div class="sts-list-title">
+                    <span>${escapeHtml(curItem.name)}</span>
+                    <span class="sts-badge">角色卡</span>
+                    ${isCardKept ? '<span class="sts-badge sts-badge-good">保留</span>' : ''}
+                </div>
+                <div class="sts-list-sub">${escapeHtml(curItem.sub || av)}</div>
+            `;
+            const cardSize = document.createElement('div');
+            cardSize.className = 'sts-item-size';
+            cardSize.innerHTML = `<div class="sts-item-size-main">${formatSizeHtml(formatBytes(curItem.cardBytes || 0))}</div>`;
+            cardRow.append(cardZone, cardTypeIcon, cardMain, cardSize);
+            assetList.appendChild(cardRow);
+
+            for (const b of cardBooks) {
+                const isKept = keptBooks.has(b.name);
+                const liveShare = getEffectiveBookSharing(b, 'keep');
+                const row = document.createElement('label');
+                row.className = `sts-list-item ${isKept ? 'is-selected' : ''}`.trim();
+                row.style.cursor = 'pointer';
+
+                const zone = document.createElement('span');
+                zone.className = 'sts-check-zone';
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = isKept;
+                cb.disabled = busy;
+                cb.onchange = () => {
+                    if (cb.checked) keptBooks.add(b.name);
+                    else keptBooks.delete(b.name);
+                    renderKeepBody();
+                    renderFooter();
+                };
+                zone.appendChild(cb);
+
+                const wbIcon = document.createElement('span');
+                wbIcon.className = 'sts-pear-type-icon';
+                wbIcon.innerHTML = '<i class="fa-solid fa-book-atlas"></i>';
+
+                const main = document.createElement('div');
+                main.className = 'sts-list-main';
+                main.innerHTML = `
+                    <div class="sts-list-title">
+                        <span>${escapeHtml(b.name)}</span>
+                        ${liveShare.isExclusive
+                            ? '<span class="sts-badge">独占</span>'
+                            : `<span class="sts-badge sts-badge-warn" title="${escapeHtml(liveShare.sharedWarning)}">${escapeHtml(liveShare.sharedWarning)}</span>`}
+                        ${isKept ? '<span class="sts-badge sts-badge-good">保留</span>' : ''}
+                    </div>
+                `;
+                row.append(zone, wbIcon, main);
+                assetList.appendChild(row);
+            }
+            assetSec.appendChild(assetList);
+            stage.appendChild(assetSec);
+
+            // 2. 聊天存档分组（Pearcleaner 等宽体积列）
+            const chatSec = document.createElement('div');
+            chatSec.className = 'sts-char-del-section';
+            const chatHead = document.createElement('div');
+            chatHead.className = 'sts-char-del-section-head';
+            const chatTitle = document.createElement('span');
+            chatTitle.textContent = `聊天存档 (${cardChats.length})`;
+            chatHead.appendChild(chatTitle);
+
+            if (cardChats.length > 0) {
+                const allKept = cardChats.every(c => keptChatSet.has(c.chatId));
+                const toggleAllChatsBtn = document.createElement('button');
+                toggleAllChatsBtn.type = 'button';
+                toggleAllChatsBtn.className = 'sts-btn sts-btn-sm sts-pill-btn';
+                toggleAllChatsBtn.textContent = allKept ? '清空保留' : '全留存档';
+                toggleAllChatsBtn.disabled = busy;
+                toggleAllChatsBtn.onclick = () => {
+                    if (allKept) keptChatSet.clear();
+                    else for (const c of cardChats) keptChatSet.add(c.chatId);
+                    renderKeepBody();
+                    renderFooter();
+                };
+                chatHead.appendChild(toggleAllChatsBtn);
+            }
+            chatSec.appendChild(chatHead);
+
+            if (!cardChats.length) {
+                const emptyChat = document.createElement('div');
+                emptyChat.className = 'sts-empty';
+                emptyChat.style.padding = '12px';
+                emptyChat.textContent = '无聊天存档';
+                chatSec.appendChild(emptyChat);
+            } else {
+                const chatList = document.createElement('div');
+                chatList.className = 'sts-list';
+                chatList.style.maxHeight = '34vh';
+
+                for (const ch of cardChats) {
+                    const lockedKeep = keptCards.has(av) && (ch.isCurrentOfOwner || isTargetActiveChat(ch));
+                    const isKept = lockedKeep || keptChatSet.has(ch.chatId);
+                    const row = document.createElement('label');
+                    row.className = `sts-list-item ${isKept ? 'is-selected' : ''}`.trim();
+                    row.style.cursor = lockedKeep ? 'default' : 'pointer';
+
+                    const zone = document.createElement('span');
+                    zone.className = 'sts-check-zone';
+                    const cb = document.createElement('input');
+                    cb.type = 'checkbox';
+                    cb.checked = isKept;
+                    cb.disabled = busy || lockedKeep;
+                    cb.onchange = () => {
+                        if (cb.checked) keptChatSet.add(ch.chatId);
+                        else keptChatSet.delete(ch.chatId);
+                        renderKeepBody();
+                        renderFooter();
+                    };
+                    zone.appendChild(cb);
+
+                    const chatIcon = document.createElement('span');
+                    chatIcon.className = 'sts-pear-type-icon';
+                    chatIcon.innerHTML = '<i class="fa-regular fa-comments"></i>';
+
+                    const main = document.createElement('div');
+                    main.className = 'sts-list-main';
+                    main.innerHTML = `
+                        <div class="sts-list-title">
+                            <span>${escapeHtml(ch.chatId)}</span>
+                            ${ch.isCurrentOfOwner ? '<span class="sts-badge sts-badge-em">当前</span>' : ''}
+                            ${isKept ? '<span class="sts-badge sts-badge-good">保留</span>' : ''}
+                        </div>
+                    `;
+
+                    const sizeCol = document.createElement('div');
+                    sizeCol.className = 'sts-item-size';
+                    const sizeCls = ch.sizeBytes >= 5 * 1024 * 1024 ? 'is-heavy' : (ch.sizeBytes >= 1024 * 1024 ? 'is-medium' : '');
+                    sizeCol.innerHTML = `
+                        <div class="sts-item-size-main ${sizeCls}">${formatSizeHtml(formatBytes(ch.sizeBytes || 0))}</div>
+                        <div class="sts-item-size-sub">${ch.floors} 楼</div>
+                    `;
+
+                    row.append(zone, chatIcon, main, sizeCol);
+                    chatList.appendChild(row);
+                }
+                chatSec.appendChild(chatList);
+            }
+            stage.appendChild(chatSec);
+            body.replaceChildren(stage);
+        };
+
+        const goBackToChoice = () => {
+            if (busy) return;
+            view = 'choice';
+            renderView();
+        };
+
+        const renderFooter = () => {
+            footer.replaceChildren();
+
+            if (view === 'choice') {
+                setTitle?.(defaultTitleHtml);
+                setBackAction?.(null);
+
+                const status = document.createElement('span');
+                status.className = 'sts-footer-status';
+                const displayBytes = dataReady ? calcEstimatedFreedBytes('all') : totalInitBytes;
+                status.textContent = displayBytes > 0 ? `已选 ${chosenItems.length} 张 · ${formatBytes(displayBytes)}` : `已选 ${chosenItems.length} 张`;
+
+                const actions = document.createElement('div');
+                actions.className = 'sts-footer-actions';
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.className = 'sts-btn';
+                cancelBtn.textContent = '取消';
+                cancelBtn.disabled = busy;
+                cancelBtn.onclick = () => { finish(false); close(); };
+                actions.appendChild(cancelBtn);
+                footer.append(status, actions);
+                return;
+            }
+
+            setTitle?.(keepTitleHtml);
+            setBackAction?.(busy ? null : goBackToChoice, '上一步');
+
+            const status = document.createElement('span');
+            status.className = 'sts-footer-status';
+            if (dataReady) {
+                const freed = calcEstimatedFreedBytes('keep');
+                const keptCnt = countUserKeptItems();
+                status.textContent = keptCnt > 0
+                    ? `保留 ${keptCnt} 项 · 释放 ${formatBytes(freed)}`
+                    : (freed > 0 ? `释放 ${formatBytes(freed)}` : '');
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'sts-footer-actions';
+
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'sts-btn';
+            cancelBtn.textContent = '取消';
+            cancelBtn.disabled = busy;
+            cancelBtn.onclick = () => { finish(false); close(); };
+
+            const hasWork = dataReady && hasAnyDeletionTargetInKeepMode();
+            const confirmBtn = document.createElement('button');
+            confirmBtn.type = 'button';
+            confirmBtn.className = 'sts-btn sts-btn-primary';
+            confirmBtn.textContent = busy
+                ? '清理中…'
+                : (!dataReady ? '读取中…' : (!hasWork ? '已全部保留' : '确认清理'));
+            confirmBtn.disabled = busy || !hasWork;
+            confirmBtn.onclick = () => promptFinalConfirmAndExecute('keep');
+
+            actions.append(cancelBtn, confirmBtn);
+            footer.append(status, actions);
+        };
+
+        const renderView = () => {
+            if (view === 'choice') renderChoiceBody();
+            else renderKeepBody();
+            renderFooter();
+        };
+
+        renderView();
+
+        dataPromise.then(() => {
+            if (!body.isConnected) return;
+            if (view === 'choice') {
+                const statEl = body.querySelector('[data-sts-all-stat]');
+                const exactBytes = calcEstimatedFreedBytes('all');
+                if (statEl && exactBytes > 0) statEl.textContent = formatBytes(exactBytes);
+                renderFooter();
+            } else {
+                renderView();
+            }
+        });
+    });
 }
 
 /**
@@ -293,11 +1124,6 @@ async function promptDeleteLinkedWorldbooks(candidateBooks, titlePrefix = '删�
             size: 'compact',
             onClose: () => finish(0),
         });
-
-        const tip = document.createElement('div');
-        tip.className = 'sts-alert';
-        tip.innerHTML = '已删角色绑定了以下世界书。<strong>独占</strong>的已默认勾选，共用的默认不勾选。';
-        body.appendChild(tip);
 
         const listEl = document.createElement('div');
         listEl.className = 'sts-list';
@@ -372,11 +1198,222 @@ async function promptDeleteLinkedWorldbooks(candidateBooks, titlePrefix = '删�
     });
 }
 
+const CHAR_SNAPSHOT_KEY = 'characters_v1';
 let cachedCharScan = null;
-let cachedCharScanEpoch = -1;
+
+function buildDupCharGroupsFromItems(items, charByAvatar) {
+    const bySkel = new Map();
+    for (const it of items) {
+        const c = charByAvatar.get(it.id);
+        if (!c || !c.name) continue;
+        const rawClean = String(c.name).trim().toLowerCase();
+        const sk = extractAssetSeriesKey(c.name) || normalizeSkeletonName(c.name);
+        const groupKey = (sk && sk.length >= 2 && !GENERIC_ASSET_SKELETONS.has(sk))
+            ? `sk:${sk}`
+            : (rawClean ? `exact:${rawClean}` : '');
+        if (!groupKey) continue;
+        if (!bySkel.has(groupKey)) bySkel.set(groupKey, []);
+        bySkel.get(groupKey).push({ char: c, itemMeta: it });
+    }
+    return [...bySkel.values()].filter(arr => arr.length >= 2);
+}
+
+function persistCharacterSnapshot() {
+    if (!cachedCharScan) return;
+    writeScanSnapshot(CHAR_SNAPSHOT_KEY, {
+        items: cachedCharScan.items,
+        hasArchStats: Boolean(cachedCharScan.hasArchStats),
+        pngSizes: [...pngByteCache.entries()],
+    }).catch(() => {});
+}
+
+function syncCharacterItemLiveBadgesAndLocks(existing, c, activeAvatar, groupMembers) {
+    const isActiveChar = c.avatar === activeAvatar || groupMembers.has(c.avatar);
+    const fav = isCharFav(c);
+    existing.inUse = isActiveChar || fav;
+
+    const liveWorld = getCharWorldName(c);
+    const canTrustWorld = c.shallow !== true || Boolean(liveWorld);
+    const effectiveWorld = canTrustWorld
+        ? liveWorld
+        : (existing.badges?.find(b => b.type === 'good')?.text || '');
+
+    existing.hasWorld = Boolean(effectiveWorld);
+    existing.filterGroup = effectiveWorld ? 'with_world' : 'no_world';
+
+    const nextBadges = [];
+    if (isActiveChar) nextBadges.push({ text: '当前', type: 'em' });
+    if (fav) nextBadges.push({ text: '收藏', type: 'warn' });
+    if (effectiveWorld) nextBadges.push({ text: effectiveWorld, type: 'good' });
+    existing.badges = nextBadges;
+}
+
+function pruneCharacterSnapshotAfterMutation(removedAvatars = [], removedChatUids = [], liveChatStatsOverride = null) {
+    if (!cachedCharScan) return;
+    const remSet = new Set(removedAvatars);
+    if (remSet.size > 0) {
+        cachedCharScan.items = cachedCharScan.items.filter(it => !remSet.has(it.id));
+    }
+    const liveCtx = getSTContext();
+    const activeAvatar = liveCtx?.characters?.[liveCtx?.characterId]?.avatar || '';
+    const groupMembers = getActiveGroupMemberAvatars(liveCtx);
+    const charByAvatar = new Map(
+        (Array.isArray(liveCtx?.characters) ? liveCtx.characters : [])
+            .filter(c => c?.avatar)
+            .map(c => [c.avatar, c]),
+    );
+    const archMap = getCachedArchiveStatsByAvatar();
+    for (const it of cachedCharScan.items) {
+        const cObj = charByAvatar.get(it.id);
+        if (cObj) syncCharacterItemLiveBadgesAndLocks(it, cObj, activeAvatar, groupMembers);
+        const st = liveChatStatsOverride?.get(it.id) || (archMap ? (archMap.get(it.id) || { chatCount: 0, chatBytes: 0 }) : null);
+        if (st && (removedChatUids.length > 0 || remSet.size > 0 || liveChatStatsOverride?.has(it.id))) {
+            it.chatCount = st.chatCount;
+            it.chatBytes = st.chatBytes;
+            it.sizeBytes = (it.cardBytes || 0) + st.chatBytes;
+            it.sizeSub = st.chatCount > 0 ? `${st.chatCount} 档 (${formatBytes(st.chatBytes)})` : '无存档';
+        }
+    }
+    cachedCharScan.dupCharGroups = buildDupCharGroupsFromItems(cachedCharScan.items, charByAvatar);
+    persistCharacterSnapshot();
+}
 
 /**
- * 原地渲染角色卡多选删除视图（首次手动触发扫描 + 进度条 + 会话缓存，绝不在打开瞬间自动并发扫卡死界面）
+ * 零网络请求将角色扫描快照与酒馆内存实时角色列表比对（自动移除已删卡、实时补入新导入卡并后台补测体积）
+ */
+async function hydrateAndReconcileCharacterScan(onIncrementalUpdate = null) {
+    await hydrateDashboardSnapshots();
+    await refreshDirtyArchivesIfNeeded();
+    if (!cachedCharScan) {
+        const snap = await readScanSnapshot(CHAR_SNAPSHOT_KEY);
+        if (!snap?.data || !Array.isArray(snap.data.items)) return false;
+        if (Array.isArray(snap.data.pngSizes)) {
+            for (const [av, bytes] of snap.data.pngSizes) {
+                if (av && bytes > 0 && !pngByteCache.has(av)) pngByteCache.set(av, bytes);
+            }
+        }
+        cachedCharScan = {
+            items: snap.data.items,
+            dupCharGroups: [],
+            hasArchStats: Boolean(snap.data.hasArchStats),
+        };
+    }
+
+    const liveCtx = getSTContext();
+    const liveChars = Array.isArray(liveCtx?.characters) ? liveCtx.characters.filter(c => c?.avatar) : null;
+    if (!liveChars) return true;
+    if (liveChars.length === 0) {
+        const charBlock = typeof document !== 'undefined' ? document.getElementById('rm_print_characters_block') : null;
+        if (charBlock && charBlock.querySelectorAll('.character_select').length === 0 && cachedCharScan.items.length > 0) {
+            cachedCharScan.items = [];
+            cachedCharScan.dupCharGroups = [];
+            persistCharacterSnapshot();
+        }
+        return true;
+    }
+
+    const activeAvatar = liveCtx?.characters?.[liveCtx?.characterId]?.avatar || '';
+    const groupMembers = getActiveGroupMemberAvatars(liveCtx);
+    const charByAvatar = new Map(liveChars.map(c => [c.avatar, c]));
+    const archMap = getCachedArchiveStatsByAvatar();
+
+    const itemById = new Map(cachedCharScan.items.map(it => [it.id, it]));
+    const reconciled = [];
+    const newlyAddedChars = [];
+    let mutated = false;
+
+    for (const c of liveChars) {
+        const existing = itemById.get(c.avatar);
+        if (existing) {
+            const prevWorld = existing.badges?.find(b => b.type === 'good')?.text || '';
+            const prevInUse = Boolean(existing.inUse);
+            const prevName = existing.name;
+            existing.name = c.name || existing.name;
+            if (archMap) {
+                const st = archMap.get(c.avatar) || { chatCount: 0, chatBytes: 0 };
+                if (existing.chatCount !== st.chatCount || existing.chatBytes !== st.chatBytes) mutated = true;
+                existing.chatCount = st.chatCount;
+                existing.chatBytes = st.chatBytes;
+                existing.sizeBytes = (existing.cardBytes || 0) + st.chatBytes;
+                existing.sizeSub = st.chatCount > 0 ? `${st.chatCount} 档 (${formatBytes(st.chatBytes)})` : '无存档';
+                cachedCharScan.hasArchStats = true;
+            }
+            syncCharacterItemLiveBadgesAndLocks(existing, c, activeAvatar, groupMembers);
+            const nextWorld = existing.badges?.find(b => b.type === 'good')?.text || '';
+            if (prevWorld !== nextWorld || prevInUse !== Boolean(existing.inUse) || prevName !== existing.name) {
+                mutated = true;
+            }
+            reconciled.push(existing);
+        } else {
+            mutated = true;
+            newlyAddedChars.push(c);
+            const worldName = getCharWorldName(c);
+            const fav = isCharFav(c);
+            const isActiveChar = c.avatar === activeAvatar || groupMembers.has(c.avatar);
+            const badges = [];
+            if (isActiveChar) badges.push({ text: '当前', type: 'em' });
+            if (fav) badges.push({ text: '收藏', type: 'warn' });
+            if (worldName) badges.push({ text: worldName, type: 'good' });
+            const dataBytes = estimateCharDataBytes(c);
+            const cardBytes = pngByteCache.get(c.avatar) || dataBytes;
+            const st = archMap ? (archMap.get(c.avatar) || { chatCount: 0, chatBytes: 0 }) : null;
+            const chatBytes = st?.chatBytes || 0;
+            reconciled.push({
+                id: c.avatar,
+                name: c.name || c.avatar,
+                sub: c.avatar,
+                badges,
+                inUse: isActiveChar || fav,
+                hasWorld: Boolean(worldName),
+                filterGroup: worldName ? 'with_world' : 'no_world',
+                cardBytes,
+                chatBytes,
+                chatCount: st ? st.chatCount : 0,
+                sizeBytes: cardBytes + chatBytes,
+                sizeSub: st ? (st.chatCount > 0 ? `${st.chatCount} 档 (${formatBytes(st.chatBytes)})` : '无存档') : `设定 ${formatBytes(dataBytes)}`,
+            });
+        }
+    }
+
+    if (reconciled.length !== cachedCharScan.items.length) mutated = true;
+    cachedCharScan.items = reconciled;
+    cachedCharScan.dupCharGroups = buildDupCharGroupsFromItems(reconciled, charByAvatar);
+    if (mutated) persistCharacterSnapshot();
+
+    // 对外部新导入的少量角色卡在后台静默补测真实卡面与存档体积，不阻塞当前秒开列表
+    if (newlyAddedChars.length > 0 && newlyAddedChars.length <= 25) {
+        (async () => {
+            await probeCharacterPngSizes(newlyAddedChars, { concurrency: 4 });
+            const freshChats = await loadChatsForSelectedCharacters(newlyAddedChars.map(c => c.avatar), { forceNetwork: true });
+            let anyUpdated = false;
+            for (const c of newlyAddedChars) {
+                const target = cachedCharScan?.items?.find(x => x.id === c.avatar);
+                if (!target) continue;
+                if (pngByteCache.has(c.avatar)) {
+                    target.cardBytes = pngByteCache.get(c.avatar);
+                    anyUpdated = true;
+                }
+                const cList = freshChats.get(c.avatar);
+                if (Array.isArray(cList)) {
+                    target.chatCount = cList.length;
+                    target.chatBytes = cList.reduce((s, a) => s + (a.sizeBytes || 0), 0);
+                    target.sizeSub = cList.length > 0 ? `${cList.length} 档 (${formatBytes(target.chatBytes)})` : '无存档';
+                    anyUpdated = true;
+                }
+                target.sizeBytes = (target.cardBytes || 0) + (target.chatBytes || 0);
+            }
+            if (anyUpdated) {
+                persistCharacterSnapshot();
+                onIncrementalUpdate?.();
+            }
+        })().catch(() => {});
+    }
+
+    return true;
+}
+
+/**
+ * 原地渲染角色卡多选删除视图（首次扫描后持久化记忆 + 零请求名单比对 + 手动重扫）
  */
 export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose, forceScan = false } = {}) {
     footerEl.replaceChildren();
@@ -384,6 +1421,7 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose, fo
 
     const executeScan = async ({ progress, shouldAbort }) => {
         const yieldIfNeeded = createFrameYielder(12);
+        if (forceScan) pngByteCache.clear();
         progress.update(0, 100, '读取角色元数据…');
 
         const characters = await ensureAllCharactersLoaded({
@@ -411,6 +1449,7 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose, fo
 
         const [archMap] = await Promise.all([
             ensureArchiveStatsLoaded({
+                forceFresh: forceScan,
                 shouldAbort,
                 onProgress: (done, tot) => {
                     archDone = done;
@@ -434,11 +1473,12 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose, fo
         const activeAvatar = ctx?.characters?.[ctx?.characterId]?.avatar || '';
         const groupMembers = getActiveGroupMemberAvatars(ctx);
         const items = [];
-        const bySkel = new Map();
+        const charByAvatar = new Map();
 
         for (let i = 0; i < validChars.length; i++) {
             if (shouldAbort()) return;
             const c = validChars[i];
+            charByAvatar.set(c.avatar, c);
             const worldName = getCharWorldName(c);
             const fav = isCharFav(c);
             const isActiveChar = c.avatar === activeAvatar || groupMembers.has(c.avatar);
@@ -471,25 +1511,13 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose, fo
                 sizeBytes: totalBytes,
                 sizeSub,
             });
-
-            if (c.name) {
-                const rawClean = String(c.name).trim().toLowerCase();
-                const sk = extractAssetSeriesKey(c.name) || normalizeSkeletonName(c.name);
-                const groupKey = (sk && sk.length >= 2 && !GENERIC_ASSET_SKELETONS.has(sk))
-                    ? `sk:${sk}`
-                    : (rawClean ? `exact:${rawClean}` : '');
-                if (groupKey) {
-                    if (!bySkel.has(groupKey)) bySkel.set(groupKey, []);
-                    bySkel.get(groupKey).push({ char: c, itemMeta: items[items.length - 1] });
-                }
-            }
             await yieldIfNeeded();
         }
 
-        const dupCharGroups = [...bySkel.values()].filter(arr => arr.length >= 2);
+        const dupCharGroups = buildDupCharGroupsFromItems(items, charByAvatar);
         if (!shouldAbort()) {
             cachedCharScan = { items, dupCharGroups, hasArchStats: Boolean(archMap) };
-            cachedCharScanEpoch = getArchiveCacheEpoch();
+            persistCharacterSnapshot();
             renderScannedList();
         }
     };
@@ -533,7 +1561,7 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose, fo
 
         const statInfo = document.createElement('span');
         statInfo.className = 'sts-hint';
-        statInfo.innerHTML = `全馆总占用 <strong>${formatBytes(grandTotalBytes)}</strong> · 删卡连带清理关联存档`;
+        statInfo.innerHTML = `总占用 <strong>${formatBytes(grandTotalBytes)}</strong>`;
         extraHeaderActions.appendChild(statInfo);
 
         const rightBtns = document.createElement('div');
@@ -560,8 +1588,8 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose, fo
                 try {
                     const changed = await openExistingDuplicateCharMergeDialog(dupCharGroups);
                     if (changed) {
-                        cachedCharScan = null;
-                        await renderCharacterCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+                        await hydrateAndReconcileCharacterScan();
+                        renderScannedList();
                     }
                 } finally {
                     mergeBtn.disabled = false;
@@ -587,43 +1615,26 @@ export async function renderCharacterCleanupView(bodyEl, footerEl, { onClose, fo
 
         renderMultiDeleteView(bodyEl, footerEl, {
             extraHeaderActions,
-            confirmExtraHtml: '删卡会同时删除其历史聊天存档，并提示清理独占世界书。',
+            actionButtonText: '清理选项',
+            customConfirmModal: (selectedAvatars, chosenItems) => openCharacterDeleteOptionsModal(selectedAvatars, chosenItems),
             filters,
             sortOptions,
             defaultSort: 'size',
             items,
             onClose,
-            onReload: () => {
-                cachedCharScan = null;
-                return renderCharacterCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
-            },
-            onDelete: async (selectedAvatars) => {
-                let candidateBooks = [];
-                try {
-                    candidateBooks = await analyzeLorebooksForDeletingCharacters(selectedAvatars);
-                } catch (err) {
-                    console.warn('[ST-Slimmer] 分析待删角色绑定世界书失败:', err);
-                }
-
-                const { deletedCount: deletedChars, failedCount } = await deleteCharactersBatch(selectedAvatars);
-                if (deletedChars > 0) {
-                    cachedCharScan = null;
-                    bumpArchiveCacheEpoch();
-                    notify('success', `已删除 ${deletedChars} 张角色卡`);
-                }
-                if (failedCount > 0) notify('error', `${failedCount} 张角色卡删除失败，详见控制台`);
-
-                if (deletedChars > 0 && candidateBooks.length > 0 && getSettings().promptWorldOnCharDelete) {
-                    await promptDeleteLinkedWorldbooks(candidateBooks, '一并清理已删角色的绑定世界书？');
-                }
-            },
+            onReload: () => renderCharacterCleanupView(bodyEl, footerEl, { onClose, forceScan: false }),
         });
     };
 
-    const cacheValid = cachedCharScan && cachedCharScanEpoch === getArchiveCacheEpoch();
-    if (cacheValid && !forceScan) {
-        renderScannedList();
-        return () => {};
+    if (!forceScan) {
+        const hasSnapshot = await hydrateAndReconcileCharacterScan(() => {
+            if (bodyEl.isConnected && cachedCharScan) renderScannedList();
+        });
+        if (!bodyEl.isConnected) return () => {};
+        if (hasSnapshot && cachedCharScan) {
+            renderScannedList();
+            return () => {};
+        }
     }
 
     const ctx = getSTContext();
@@ -1039,6 +2050,10 @@ async function executeLosslessCharacterOverwrite({
         await apiPost('/api/characters/edit', buildForm(false), { isFormData: true });
         notify('warning', '卡面图片更新失败，已仅覆盖角色设定');
     }
+
+    pngByteCache.delete(targetChar.avatar);
+    cachedCharScan = null;
+    deleteScanSnapshot(CHAR_SNAPSHOT_KEY).catch(() => {});
 
     const ctx = getSTContext();
     let refreshedSingle = false;
@@ -1532,16 +2547,39 @@ async function openExistingDuplicateCharMergeDialog(dupGroups) {
 
                     const shouldDelete = onlyDelete || deleteCheckedCards;
                     let deletedCnt = 0;
-                    if (shouldDelete) {
-                        const delRes = await deleteCharactersBatch(checkedSources.map(s => s.char.avatar));
+                    let deletedAvatarList = [];
+                    let preDeleteBooks = [];
+                    const checkedAvatars = checkedSources.map(s => s.char.avatar).filter(Boolean);
+                    if (shouldDelete && checkedAvatars.length > 0) {
+                        if (getSettings().promptWorldOnCharDelete) {
+                            const loreRes = await analyzeLorebooksForDeletingCharacters(checkedAvatars).catch(() => ({ candidateBooks: [] }));
+                            preDeleteBooks = loreRes.candidateBooks;
+                        }
+                        const delRes = await deleteCharactersBatch(checkedAvatars);
                         deletedCnt = delRes.deletedCount;
+                        deletedAvatarList = delRes.deletedAvatars;
                     }
                     cachedCharScan = null;
+                    deleteScanSnapshot(CHAR_SNAPSHOT_KEY).catch(() => {});
                     bumpArchiveCacheEpoch();
+                    if (deletedAvatarList.length > 0) {
+                        syncArchiveSnapshotAfterMutation({ removedAvatars: deletedAvatarList });
+                    }
                     anyApplied = true;
                     notify('success', onlyDelete
                         ? `已清理 ${deletedCnt} 张重复角色卡`
                         : `已合并至「${baseMember.name}」${deletedCnt > 0 ? `并清理 ${deletedCnt} 张重复卡` : ''}`);
+
+                    if (deletedAvatarList.length > 0 && preDeleteBooks.length > 0) {
+                        const delAvSet = new Set(deletedAvatarList);
+                        const booksForPrompt = preDeleteBooks.filter(
+                            b => b.ownerAvatars.some(av => delAvSet.has(av))
+                                && !b.ownerAvatars.some(av => checkedAvatars.includes(av) && !delAvSet.has(av)),
+                        );
+                        if (booksForPrompt.length > 0) {
+                            await promptDeleteLinkedWorldbooks(booksForPrompt, '清理重复角色卡关联世界书');
+                        }
+                    }
 
                     const deletedSet = shouldDelete ? new Set(checkedSources.map(s => s.id)) : new Set();
                     const remaining = cl.members.filter(m => !deletedSet.has(m.id));
@@ -1628,11 +2666,15 @@ export async function processCharacterImport(input, file) {
         const matches = findMatchingCharacters(parsedUpload.card.name);
         if (!matches.length) return; // 无重名角色，零打扰直接走原生导入
 
-        const wiMod = await safeImport(WORLD_INFO_MODULE);
-        const globalWorlds = Array.isArray(wiMod?.selected_world_info) ? wiMod.selected_world_info : [];
-        const ctx = getSTContext();
-        const allChars = Array.isArray(ctx?.characters) ? ctx.characters : [];
-        const personaBook = ctx?.powerUserSettings?.persona_description_lorebook || '';
+        const bindingIndex = await buildWorldbookBindingIndex({ preloadShallow: true }).catch(() => null);
+        const findIndexedWorldInfo = (wName) => {
+            if (!wName || !bindingIndex) return null;
+            if (bindingIndex.has(wName)) return bindingIndex.get(wName);
+            for (const [k, info] of bindingIndex) {
+                if (isSameResourceName(k, wName)) return info;
+            }
+            return null;
+        };
 
         // 查询匹配到的同名角色各自拥有多少份聊天记录，并补全懒加载卡完整字段以便展示绑定世界书与人设差异选项
         const matchedCharacters = await Promise.all(matches.map(async ({ char, exact }) => {
@@ -1657,12 +2699,9 @@ export async function processCharacterImport(input, file) {
                 })(),
             ]);
             const wName = getCharWorldName(resolvedChar);
+            const indexedInfo = findIndexedWorldInfo(wName);
             const isWorldShared = Boolean(
-                wName && (
-                    globalWorlds.some(g => isSameResourceName(g, wName))
-                    || isSameResourceName(personaBook, wName)
-                    || allChars.some(other => other?.avatar && other.avatar !== resolvedChar.avatar && isSameResourceName(getCharWorldName(other), wName))
-                ),
+                wName && indexedInfo && !describeBookSharing(indexedInfo, new Set([resolvedChar.avatar])).isExclusive,
             );
             return { char: resolvedChar, exact, chatCount, isWorldShared };
         }));

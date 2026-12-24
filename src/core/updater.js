@@ -176,7 +176,8 @@ export function syncDrawerUpdateBadge(updateInfo = latestDetectedUpdate) {
     const btn = document.getElementById('sts-check-update-btn');
     if (!btn) return;
     let dot = btn.querySelector('.sts-update-dot');
-    const hasUpdate = Boolean(updateInfo?.hasUpdate);
+    const isSkipped = Boolean(updateInfo?.refKey && readLsSafe(LS_SKIPPED_REF_KEY) === updateInfo.refKey);
+    const hasUpdate = Boolean(updateInfo?.hasUpdate && !isSkipped);
     if (hasUpdate) {
         if (!dot) {
             dot = document.createElement('span');
@@ -187,9 +188,9 @@ export function syncDrawerUpdateBadge(updateInfo = latestDetectedUpdate) {
         btn.title = updateInfo.remoteVersion
             ? `发现新版本 v${updateInfo.remoteVersion}，点击立即更新`
             : '发现新版本提交，点击立即更新';
-    } else if (dot) {
-        dot.hidden = true;
-        btn.removeAttribute('title');
+    } else {
+        if (dot) dot.hidden = true;
+        btn.title = '检查新版本';
     }
 }
 
@@ -387,7 +388,7 @@ function waitForGenerationIdle(maxWaitMs = 300000) {
         let settleTimer = null;
         const ctx = getSTContext();
         const es = ctx?.eventSource;
-        const et = ctx?.event_types || {};
+        const et = ctx?.event_types || ctx?.eventTypes || {};
         const endEvents = [et.GENERATION_ENDED, et.GENERATION_STOPPED].filter(Boolean);
 
         const cleanupAndFinish = () => {
@@ -564,6 +565,7 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
             skipBtn.onclick = () => {
                 if (pulling) return;
                 writeLsSafe(LS_SKIPPED_REF_KEY, info.refKey);
+                syncDrawerUpdateBadge(info);
                 finish('skip');
                 close();
             };

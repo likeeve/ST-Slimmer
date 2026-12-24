@@ -22,6 +22,13 @@ import {
     safeImport,
 } from '../core/context.js';
 import {
+    SCAN_CACHE_DB_NAME,
+    clearAllScanSnapshots,
+    deleteScanSnapshot,
+    readScanSnapshot,
+    writeScanSnapshot,
+} from '../core/scan-store.js';
+import {
     GENERIC_ASSET_SKELETONS,
     extractAssetSeriesKey,
     normalizeSkeletonName,
@@ -68,7 +75,7 @@ function createRescanToolbarRow(onRescan) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'sts-btn sts-btn-sm';
-    btn.innerHTML = '<i class="fa-solid fa-rotate"></i><span>重扫</span>';
+    btn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
     btn.onclick = onRescan;
     row.appendChild(btn);
     return row;
@@ -455,36 +462,58 @@ async function scanSettingsBloat({ onProgress = null, shouldAbort = null } = {})
 async function renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanup, forceScan = false }) {
     footerEl.replaceChildren();
 
+    const persistSettingsSnap = (list) => {
+        const serializable = (Array.isArray(list) ? list : []).map(({ apply, ...rest }) => rest);
+        writeScanSnapshot('storage_settings_v1', { items: serializable }).catch(() => {});
+    };
+
     const renderScanned = (items) => {
         if (!hostEl.isConnected) return;
         const rescanRow = createRescanToolbarRow(() => {
             storageTabCache.delete('settings');
+            deleteScanSnapshot('storage_settings_v1');
             renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
         });
         renderMultiDeleteView(hostEl, footerEl, {
             extraHeaderActions: rescanRow,
             items,
             onClose,
-            onReload: () => {
-                storageTabCache.delete('settings');
-                return renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
-            },
-            onDelete: async (selectedIds, chosenItems) => {
+            onReload: () => renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: false }),
+            onDelete: async (_selectedIds, chosenItems) => {
+                // 每次实际修改 settings.json 前重新评估一次实时归属，防止中途新建/绑定标签后执行过期闭包
+                const fresh = await scanSettingsBloat({});
+                const freshById = new Map(fresh.map(x => [x.id, x]));
                 let freed = 0;
+                const deletedIds = new Set();
                 for (const it of chosenItems) {
-                    it.apply?.();
-                    freed += it.bytes || 0;
+                    const liveItem = freshById.get(it.id);
+                    if (liveItem && typeof liveItem.apply === 'function') {
+                        liveItem.apply();
+                        freed += liveItem.bytes || 0;
+                        deletedIds.add(it.id);
+                    }
                 }
-                storageTabCache.delete('settings');
+                const remaining = fresh.filter(it => !deletedIds.has(it.id));
+                storageTabCache.set('settings', remaining);
+                persistSettingsSnap(remaining);
                 getSTContext()?.saveSettingsDebounced?.();
-                notify('success', `已清理 ${chosenItems.length} 项僵尸设置，精简约 ${formatBytes(freed)}`);
+                notify('success', `已清理 ${deletedIds.size} 项僵尸设置，精简约 ${formatBytes(freed)}`);
             },
         });
     };
 
-    if (!forceScan && storageTabCache.has('settings')) {
-        renderScanned(storageTabCache.get('settings'));
-        return;
+    if (!forceScan) {
+        if (storageTabCache.has('settings')) {
+            renderScanned(storageTabCache.get('settings'));
+            return;
+        }
+        const snap = await readScanSnapshot('storage_settings_v1');
+        if (!hostEl.isConnected) return;
+        if (Array.isArray(snap?.data?.items)) {
+            storageTabCache.set('settings', snap.data.items);
+            renderScanned(snap.data.items);
+            return;
+        }
     }
 
     const standby = renderManualScanStandby(hostEl, {
@@ -505,6 +534,7 @@ async function renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanu
             }
             if (shouldAbort() || !hostEl.isConnected) return;
             storageTabCache.set('settings', items);
+            persistSettingsSnap(items);
             renderScanned(items);
         },
     });
@@ -519,15 +549,15 @@ async function renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanu
 // safeDirect: true 表示 100% 确定性缓存/历史快照（可直接全选清理）；
 // safeDirect: false 表示存在引用盲区或可能为用户故意保留的数据，默认上锁保护 (inUse: true)
 const DATA_MAID_CATEGORIES = [
-    { key: 'avatarThumbnails', label: '废弃角色缩略图缓存', group: 'thumbs', safeDirect: true, desc: '原角色卡已不存在的缩略图（100% 安全，酒馆需要时会自动重建）' },
-    { key: 'backgroundThumbnails', label: '废弃背景缩略图缓存', group: 'thumbs', safeDirect: true, desc: '原背景图已不存在的缩略图（100% 安全，需要时自动重建）' },
-    { key: 'personaThumbnails', label: '废弃人设缩略图缓存', group: 'thumbs', safeDirect: true, desc: '原人设头像已不存在的缩略图（100% 安全，需要时自动重建）' },
-    { key: 'chatBackups', label: '聊天自动备份 (.jsonl)', group: 'backups', safeDirect: true, desc: '历史自动快照与覆盖前生成的 chat_pre_overwrite_ 备份（不影响当前在用聊天）' },
-    { key: 'settingsBackups', label: '设置历史快照 (.json)', group: 'backups', safeDirect: true, desc: '自动生成的历史 settings_*.json 快照（不影响当前设置）' },
-    { key: 'chats', label: '已删角色的遗留聊天文件', group: 'orphans', safeDirect: false, lockBadge: '删卡保留档 · 默认加锁', desc: '删卡时未勾选“同时删除聊天”保留下来的记录，确认无需重导角色找回后再解锁清理' },
-    { key: 'groupChats', label: '无归属的孤立群聊文件', group: 'orphans', safeDirect: false, lockBadge: '遗留群聊 · 默认加锁', desc: '现存群聊未引用的历史群聊文件，确认无需找回后再解锁清理' },
-    { key: 'images', label: '未登记附件引用的图片', group: 'media', safeDirect: false, lockBadge: '未扫正文内链 · 默认加锁', desc: '酒馆底层仅检查 extra 附件栏与聊天背景，不扫描消息正文 HTML/Markdown <img> 或主题 CSS，默认加锁防误删' },
-    { key: 'files', label: '未登记引用的上传附件', group: 'media', safeDirect: false, lockBadge: '需人工确认 · 默认加锁', desc: 'user/files 下未在消息附件栏或知识库登记的文件，默认加锁保护' },
+    { key: 'avatarThumbnails', label: '废弃角色缩略图缓存', group: 'thumbs', safeDirect: true },
+    { key: 'backgroundThumbnails', label: '废弃背景缩略图缓存', group: 'thumbs', safeDirect: true },
+    { key: 'personaThumbnails', label: '废弃人设缩略图缓存', group: 'thumbs', safeDirect: true },
+    { key: 'chatBackups', label: '聊天自动备份 (.jsonl)', group: 'backups', safeDirect: true },
+    { key: 'settingsBackups', label: '设置历史快照 (.json)', group: 'backups', safeDirect: true },
+    { key: 'chats', label: '已删角色的遗留聊天文件', group: 'orphans', safeDirect: false, lockBadge: '删卡保留档 · 默认加锁' },
+    { key: 'groupChats', label: '无归属的孤立群聊文件', group: 'orphans', safeDirect: false, lockBadge: '遗留群聊 · 默认加锁' },
+    { key: 'images', label: '未登记附件引用的图片', group: 'media', safeDirect: false, lockBadge: '未扫正文内链 · 默认加锁' },
+    { key: 'files', label: '未登记引用的上传附件', group: 'media', safeDirect: false, lockBadge: '需人工确认 · 默认加锁' },
 ];
 
 function buildVectorPurgeCard(onRescan = null) {
@@ -547,7 +577,7 @@ function buildVectorPurgeCard(onRescan = null) {
         const rescanBtn = document.createElement('button');
         rescanBtn.type = 'button';
         rescanBtn.className = 'sts-btn sts-btn-sm';
-        rescanBtn.innerHTML = '<i class="fa-solid fa-rotate"></i><span>重扫</span>';
+        rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
         rescanBtn.onclick = onRescan;
         btnRow.appendChild(rescanBtn);
     }
@@ -593,6 +623,102 @@ async function renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, f
         releaseMaidToken();
     };
     registerCleanup?.(cleanupDataMaid);
+
+    const renderMaidItems = (items, countsByGroup) => {
+        if (!hostEl.isConnected) return;
+        const triggerRescan = () => {
+            releaseMaidToken();
+            storageTabCache.delete('maid');
+            deleteScanSnapshot('storage_maid_v1');
+            renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
+        };
+
+        renderMultiDeleteView(hostEl, footerEl, {
+            extraHeaderActions: buildVectorPurgeCard(triggerRescan),
+            filters: [
+                { value: 'all', label: `全部 (${items.length})` },
+                { value: 'backups', label: `历史备份 (${countsByGroup.backups || 0})` },
+                { value: 'thumbs', label: `废弃缩略图 (${countsByGroup.thumbs || 0})` },
+                { value: 'media', label: `图片/附件 (${countsByGroup.media || 0})` },
+                { value: 'orphans', label: `遗留聊天 (${countsByGroup.orphans || 0})` },
+            ],
+            items,
+            onClose: () => {
+                releaseMaidToken();
+                onClose?.();
+            },
+            onReload: () => renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: false }),
+            onDelete: async (selectedHashes, chosenItems) => {
+                let tokenToUse = maidToken;
+                let freshAllocatedToken = '';
+                let hashesToDelete = selectedHashes;
+                let freed = 0;
+                try {
+                    if (!tokenToUse) {
+                        const freshRes = await apiPost('/api/data-maid/report', {}, { timeoutMs: 60000 });
+                        freshAllocatedToken = freshRes?.token || '';
+                        tokenToUse = freshAllocatedToken;
+                        const freshReport = freshRes?.report || {};
+                        const hashByFileKey = new Map();
+                        for (const cat of DATA_MAID_CATEGORIES) {
+                            for (const rec of (Array.isArray(freshReport?.[cat.key]) ? freshReport[cat.key] : [])) {
+                                if (rec?.hash) {
+                                    hashByFileKey.set(`${cat.key}::${rec.parent || ''}::${rec.name || ''}`, rec.hash);
+                                }
+                            }
+                        }
+                        hashesToDelete = [];
+                        for (const it of chosenItems) {
+                            const h = it.fileKey ? hashByFileKey.get(it.fileKey) : '';
+                            if (h) {
+                                hashesToDelete.push(h);
+                                freed += it.size || 0;
+                            }
+                        }
+                    } else {
+                        freed = chosenItems.reduce((s, i) => s + (i.size || 0), 0);
+                    }
+                    if (hashesToDelete.length > 0 && tokenToUse) {
+                        await apiPost('/api/data-maid/delete', {
+                            token: tokenToUse,
+                            hashes: hashesToDelete,
+                        }, { timeoutMs: 60000 });
+                    }
+                } finally {
+                    if (freshAllocatedToken) {
+                        apiPost('/api/data-maid/finalize', { token: freshAllocatedToken }).catch(() => {});
+                    }
+                    releaseMaidToken();
+                }
+                bumpArchiveCacheEpoch();
+                const chosenIdSet = new Set(chosenItems.map(i => i.id));
+                const nextItems = items.filter(i => !chosenIdSet.has(i.id));
+                const nextCounts = { backups: 0, orphans: 0, media: 0, thumbs: 0 };
+                for (const i of nextItems) nextCounts[i.filterGroup] = (nextCounts[i.filterGroup] || 0) + 1;
+                const nextState = { items: nextItems, countsByGroup: nextCounts };
+                storageTabCache.set('maid', nextState);
+                writeScanSnapshot('storage_maid_v1', nextState).catch(() => {});
+
+                notify('success', `已清理 ${hashesToDelete.length} 个磁盘文件，释放空间 ${formatBytes(freed)}`);
+            },
+        });
+    };
+
+    if (!forceScan) {
+        if (storageTabCache.has('maid')) {
+            const c = storageTabCache.get('maid');
+            renderMaidItems(c.items, c.countsByGroup);
+            return;
+        }
+        const snap = await readScanSnapshot('storage_maid_v1');
+        if (!hostEl.isConnected) return;
+        if (Array.isArray(snap?.data?.items)) {
+            const state = { items: snap.data.items, countsByGroup: snap.data.countsByGroup || {} };
+            storageTabCache.set('maid', state);
+            renderMaidItems(state.items, state.countsByGroup);
+            return;
+        }
+    }
 
     const standby = renderManualScanStandby(hostEl, {
         buttonText: '扫描备份与孤立文件',
@@ -645,8 +771,9 @@ async function renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, f
                     countsByGroup[cat.group] = (countsByGroup[cat.group] || 0) + 1;
                     items.push({
                         id: rec.hash,
+                        fileKey: `${cat.key}::${rec.parent || ''}::${rec.name || ''}`,
                         name: rec.parent ? `${rec.parent} / ${rec.name}` : String(rec.name || rec.hash),
-                        sub: `${cat.label}${dateStr ? ` ｜ ${dateStr}` : ''}${!cat.safeDirect ? ` · ${cat.desc}` : ''}`,
+                        sub: `${cat.label}${dateStr ? ` ｜ ${dateStr}` : ''}`,
                         badges: [
                             ...(cat.safeDirect ? [{ text: '安全缓存/备份', type: 'good' }] : [{ text: cat.lockBadge || '默认加锁', type: 'warn' }]),
                             ...(isPreOverwrite ? [{ text: '覆盖前快照', type: 'em' }] : []),
@@ -664,41 +791,10 @@ async function renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, f
                 releaseMaidToken();
                 return;
             }
-
-            const triggerRescan = () => {
-                releaseMaidToken();
-                renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
-            };
-
-            renderMultiDeleteView(hostEl, footerEl, {
-                extraHeaderActions: buildVectorPurgeCard(triggerRescan),
-                filters: [
-                    { value: 'all', label: `全部 (${items.length})` },
-                    { value: 'backups', label: `历史备份 (${countsByGroup.backups})` },
-                    { value: 'thumbs', label: `废弃缩略图 (${countsByGroup.thumbs})` },
-                    { value: 'media', label: `图片/附件 (${countsByGroup.media})` },
-                    { value: 'orphans', label: `遗留聊天 (${countsByGroup.orphans})` },
-                ],
-                items,
-                onClose: () => {
-                    releaseMaidToken();
-                    onClose?.();
-                },
-                onReload: () => {
-                    releaseMaidToken();
-                    return renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
-                },
-                onDelete: async (selectedHashes, chosenItems) => {
-                    await apiPost('/api/data-maid/delete', {
-                        token: maidToken,
-                        hashes: selectedHashes,
-                    }, { timeoutMs: 60000 });
-                    bumpArchiveCacheEpoch();
-                    const freed = chosenItems.reduce((s, i) => s + (i.size || 0), 0);
-                    releaseMaidToken();
-                    notify('success', `已清理 ${selectedHashes.length} 个磁盘文件，释放空间 ${formatBytes(freed)}`);
-                },
-            });
+            const state = { items, countsByGroup };
+            storageTabCache.set('maid', state);
+            writeScanSnapshot('storage_maid_v1', state).catch(() => {});
+            renderMaidItems(items, countsByGroup);
         },
     });
     activeAbort = standby.abort;
@@ -708,6 +804,131 @@ async function renderDataMaidTab(hostEl, footerEl, { onClose, registerCleanup, f
 // ============================================================================
 // 3. 快捷回复 (Quick Replies v2) 批量清理与同名查重
 // ============================================================================
+
+async function buildQrCleanupItems(qrSets, { progress = null, shouldAbort = null } = {}) {
+    const yieldIfNeeded = createFrameYielder(12);
+    progress?.update(45, 100, '追踪挂载与子菜单调用链…');
+    const ctx = getSTContext();
+    const qrSettings = ctx?.extensionSettings?.quickReplyV2;
+    const activeGlobal = new Set(
+        (qrSettings?.config?.setList || []).map(x => (typeof x?.set === 'string' ? x.set : x?.set?.name)).filter(Boolean),
+    );
+    const activeChat = new Set(
+        (ctx?.chatMetadata?.quickReply?.setList || []).map(x => (typeof x?.set === 'string' ? x.set : x?.set?.name)).filter(Boolean),
+    );
+    const charRefs = new Map(); // qrName -> count
+    if (qrSettings?.characterConfigs && typeof qrSettings.characterConfigs === 'object') {
+        for (const cfg of Object.values(qrSettings.characterConfigs)) {
+            for (const item of cfg?.setList || []) {
+                const sn = typeof item?.set === 'string' ? item.set : item?.set?.name;
+                if (sn) charRefs.set(sn, (charRefs.get(sn) || 0) + 1);
+            }
+        }
+    }
+
+    // 递归追踪被活跃 QR 集作为右键/二级子菜单 (contextList / contextMenu) 或 /qr /run 命令调用的子集
+    const setByName = new Map(qrSets.filter(s => s?.name).map(s => [s.name, s]));
+    const nameMatchReMap = new Map();
+    for (const n of setByName.keys()) {
+        const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        nameMatchReMap.set(n, new RegExp(`(?:^|[\\s"'=|.,;:/])(${esc})(?=$|[\\s"'=|.,;:/])`));
+    }
+    const collectReferencedSetsInCommand = (rawMsg, curName, linkedSet) => {
+        const msg = String(rawMsg || '');
+        if (!msg || !/(?:^|[|\s])\/(?:qr(?:-[a-z0-9-]+)?|run)\b/i.test(msg)) return;
+        for (const [otherName, re] of nameMatchReMap) {
+            if (otherName !== curName && re.test(msg)) linkedSet.add(otherName);
+        }
+    };
+
+    const chainedUsed = new Set();
+    const bfsQueue = [...activeGlobal, ...activeChat, ...charRefs.keys()];
+    const visited = new Set(bfsQueue);
+    while (bfsQueue.length > 0) {
+        if (shouldAbort?.()) return null;
+        await yieldIfNeeded();
+        const curName = bfsQueue.shift();
+        const curSet = setByName.get(curName);
+        if (!curSet) continue;
+        const linked = new Set();
+        for (const qr of curSet.qrList || []) {
+            for (const ctxItem of qr?.contextList || []) {
+                const sub = typeof ctxItem?.set === 'string' ? ctxItem.set : ctxItem?.set?.name;
+                if (sub) linked.add(sub);
+            }
+            collectReferencedSetsInCommand(qr?.message, curName, linked);
+        }
+        for (const slot of curSet.quickReplySlots || []) {
+            for (const cm of slot?.contextMenu || []) {
+                if (cm?.preset) linked.add(cm.preset);
+            }
+            collectReferencedSetsInCommand(slot?.mes, curName, linked);
+        }
+        for (const subName of linked) {
+            if (!setByName.has(subName)) continue;
+            chainedUsed.add(subName);
+            if (!visited.has(subName)) {
+                visited.add(subName);
+                bfsQueue.push(subName);
+            }
+        }
+    }
+
+    // 按去版本号系列名统计同系列重复集（排除泛化短名）
+    const skelGroups = new Map();
+    for (const s of qrSets) {
+        if (!s?.name) continue;
+        const sk = extractAssetSeriesKey(s.name) || normalizeSkeletonName(s.name);
+        if (sk && sk.length >= 2 && !GENERIC_ASSET_SKELETONS.has(sk)) {
+            if (!skelGroups.has(sk)) skelGroups.set(sk, []);
+            skelGroups.get(sk).push(s.name);
+        }
+    }
+
+    const validQrSets = qrSets.filter(s => s?.name);
+    const items = [];
+    for (let i = 0; i < validQrSets.length; i++) {
+        if (shouldAbort?.()) return null;
+        const s = validQrSets[i];
+        const name = s.name;
+        const isGlobal = activeGlobal.has(name);
+        const isChat = activeChat.has(name);
+        const cCount = charRefs.get(name) || 0;
+        const isChained = !isGlobal && !isChat && cCount === 0 && chainedUsed.has(name);
+        const inUse = isGlobal || isChat || cCount > 0 || isChained;
+        const btnCount = Array.isArray(s.qrList) ? s.qrList.length : (Array.isArray(s.quickReplySlots) ? s.quickReplySlots.length : 0);
+        const bytes = byteLength(JSON.stringify(s));
+        const sk = extractAssetSeriesKey(name) || normalizeSkeletonName(name);
+        const isDup = Boolean(sk && !GENERIC_ASSET_SKELETONS.has(sk) && (skelGroups.get(sk)?.length || 0) > 1);
+
+        const badges = [{ text: `${btnCount} 个按钮` }];
+        if (isGlobal) badges.unshift({ text: '全局挂载', type: 'good' });
+        if (isChat) badges.unshift({ text: '当前会话', type: 'em' });
+        if (cCount > 0) badges.push({ text: `${cCount} 角色绑定`, type: 'good' });
+        if (isChained) badges.unshift({ text: '子菜单/脚本联动', type: 'good' });
+        if (isDup) badges.push({ text: '同系列多版本', type: 'warn' });
+
+        items.push({
+            id: name,
+            name,
+            sub: '',
+            badges,
+            inUse,
+            isDup,
+            systemLocked: name === 'Default',
+            filterGroup: isDup ? 'dup' : (inUse ? 'used' : 'idle'),
+            bytes,
+            sizeBytes: bytes,
+        });
+        if ((i & 15) === 0) {
+            progress?.update(70 + Math.round(((i + 1) / Math.max(1, validQrSets.length)) * 30), 100, `测算体积与查重 (${i + 1}/${validQrSets.length})…`);
+            await yieldIfNeeded();
+        }
+    }
+
+    items.sort((a, b) => Number(a.inUse) - Number(b.inUse) || b.bytes - a.bytes);
+    return items;
+}
 
 async function renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanup, forceScan = false }) {
     footerEl.replaceChildren();
@@ -719,6 +940,7 @@ async function renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanu
         const usedCount = items.filter(i => i.inUse).length;
         const rescanRow = createRescanToolbarRow(() => {
             storageTabCache.delete('qr');
+            deleteScanSnapshot('storage_qr_v1');
             renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
         });
 
@@ -732,14 +954,12 @@ async function renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanu
             ],
             items,
             onClose,
-            onReload: () => {
-                storageTabCache.delete('qr');
-                return renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
-            },
+            onReload: () => renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: false }),
             onDelete: async (selectedNames) => {
                 const qrMod = await safeImport(QUICK_REPLY_MODULE);
                 const qrApi = qrMod?.quickReplyApi;
                 let okCount = 0;
+                const delSet = new Set();
                 for (const name of selectedNames) {
                     try {
                         if (typeof qrApi?.deleteSet === 'function' && typeof qrApi?.getSetByName === 'function' && qrApi.getSetByName(name)) {
@@ -748,19 +968,44 @@ async function renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanu
                             await apiPost('/api/quick-replies/delete', { name });
                         }
                         okCount++;
+                        delSet.add(name);
                     } catch (err) {
                         console.warn(`[ST-Slimmer] 删除快捷回复 ${name} 失败:`, err);
                     }
                 }
-                storageTabCache.delete('qr');
+                const nextItems = items.filter(i => !delSet.has(i.name));
+                storageTabCache.set('qr', nextItems);
+                writeScanSnapshot('storage_qr_v1', { items: nextItems }).catch(() => {});
                 if (okCount) notify('success', `已删除 ${okCount} 套快捷回复集`);
             },
         });
     };
 
-    if (!forceScan && storageTabCache.has('qr')) {
-        renderScanned(storageTabCache.get('qr'));
-        return;
+    if (!forceScan) {
+        if (storageTabCache.has('qr')) {
+            renderScanned(storageTabCache.get('qr'));
+            return;
+        }
+        const snap = await readScanSnapshot('storage_qr_v1');
+        if (!hostEl.isConnected) return;
+        if (Array.isArray(snap?.data?.items)) {
+            let items = snap.data.items;
+            const qrsMod = await safeImport(QUICK_REPLY_SET_MODULE);
+            const liveList = qrsMod?.QuickReplySet?.list;
+            if (!hostEl.isConnected) return;
+            if (Array.isArray(liveList) && liveList.length > 0) {
+                // 零网络请求基于内存实时重算挂载与子菜单联动锁，确保跨会话新挂载的快捷回复自动上锁防误删
+                const liveBuilt = await buildQrCleanupItems(liveList.map(s => (typeof s?.toJSON === 'function' ? s.toJSON() : s)));
+                if (liveBuilt) {
+                    items = liveBuilt;
+                    writeScanSnapshot('storage_qr_v1', { items }).catch(() => {});
+                }
+            }
+            if (!hostEl.isConnected) return;
+            storageTabCache.set('qr', items);
+            renderScanned(items);
+            return;
+        }
     }
 
     const standby = renderManualScanStandby(hostEl, {
@@ -788,129 +1033,10 @@ async function renderQuickRepliesTab(hostEl, footerEl, { onClose, registerCleanu
             }
             if (shouldAbort() || !hostEl.isConnected) return;
 
-            const yieldIfNeeded = createFrameYielder(12);
-            progress.update(45, 100, '追踪挂载与子菜单调用链…');
-            const ctx = getSTContext();
-            const qrSettings = ctx?.extensionSettings?.quickReplyV2;
-            const activeGlobal = new Set(
-                (qrSettings?.config?.setList || []).map(x => (typeof x?.set === 'string' ? x.set : x?.set?.name)).filter(Boolean),
-            );
-            const activeChat = new Set(
-                (ctx?.chatMetadata?.quickReply?.setList || []).map(x => (typeof x?.set === 'string' ? x.set : x?.set?.name)).filter(Boolean),
-            );
-            const charRefs = new Map(); // qrName -> count
-            if (qrSettings?.characterConfigs && typeof qrSettings.characterConfigs === 'object') {
-                for (const cfg of Object.values(qrSettings.characterConfigs)) {
-                    for (const item of cfg?.setList || []) {
-                        const sn = typeof item?.set === 'string' ? item.set : item?.set?.name;
-                        if (sn) charRefs.set(sn, (charRefs.get(sn) || 0) + 1);
-                    }
-                }
-            }
-
-            // 递归追踪被活跃 QR 集作为右键/二级子菜单 (contextList / contextMenu) 或 /qr /run 命令调用的子集
-            const setByName = new Map(qrSets.filter(s => s?.name).map(s => [s.name, s]));
-            const nameMatchReMap = new Map();
-            for (const n of setByName.keys()) {
-                const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                nameMatchReMap.set(n, new RegExp(`(?:^|[\\s"'=|.,;:/])(${esc})(?=$|[\\s"'=|.,;:/])`));
-            }
-            const collectReferencedSetsInCommand = (rawMsg, curName, linkedSet) => {
-                const msg = String(rawMsg || '');
-                if (!msg || !/(?:^|[|\s])\/(?:qr(?:-[a-z0-9-]+)?|run)\b/i.test(msg)) return;
-                for (const [otherName, re] of nameMatchReMap) {
-                    if (otherName !== curName && re.test(msg)) linkedSet.add(otherName);
-                }
-            };
-
-            const chainedUsed = new Set();
-            const bfsQueue = [...activeGlobal, ...activeChat, ...charRefs.keys()];
-            const visited = new Set(bfsQueue);
-            while (bfsQueue.length > 0) {
-                if (shouldAbort()) return;
-                await yieldIfNeeded();
-                const curName = bfsQueue.shift();
-                const curSet = setByName.get(curName);
-                if (!curSet) continue;
-                const linked = new Set();
-                for (const qr of curSet.qrList || []) {
-                    for (const ctxItem of qr?.contextList || []) {
-                        const sub = typeof ctxItem?.set === 'string' ? ctxItem.set : ctxItem?.set?.name;
-                        if (sub) linked.add(sub);
-                    }
-                    collectReferencedSetsInCommand(qr?.message, curName, linked);
-                }
-                for (const slot of curSet.quickReplySlots || []) {
-                    for (const cm of slot?.contextMenu || []) {
-                        if (cm?.preset) linked.add(cm.preset);
-                    }
-                    collectReferencedSetsInCommand(slot?.mes, curName, linked);
-                }
-                for (const subName of linked) {
-                    if (!setByName.has(subName)) continue;
-                    chainedUsed.add(subName);
-                    if (!visited.has(subName)) {
-                        visited.add(subName);
-                        bfsQueue.push(subName);
-                    }
-                }
-            }
-
-            // 按去版本号系列名统计同系列重复集（排除泛化短名）
-            const skelGroups = new Map();
-            for (const s of qrSets) {
-                if (!s?.name) continue;
-                const sk = extractAssetSeriesKey(s.name) || normalizeSkeletonName(s.name);
-                if (sk && sk.length >= 2 && !GENERIC_ASSET_SKELETONS.has(sk)) {
-                    if (!skelGroups.has(sk)) skelGroups.set(sk, []);
-                    skelGroups.get(sk).push(s.name);
-                }
-            }
-
-            const validQrSets = qrSets.filter(s => s?.name);
-            const items = [];
-            for (let i = 0; i < validQrSets.length; i++) {
-                if (shouldAbort()) return;
-                const s = validQrSets[i];
-                const name = s.name;
-                const isGlobal = activeGlobal.has(name);
-                const isChat = activeChat.has(name);
-                const cCount = charRefs.get(name) || 0;
-                const isChained = !isGlobal && !isChat && cCount === 0 && chainedUsed.has(name);
-                const inUse = isGlobal || isChat || cCount > 0 || isChained;
-                const btnCount = Array.isArray(s.qrList) ? s.qrList.length : (Array.isArray(s.quickReplySlots) ? s.quickReplySlots.length : 0);
-                const bytes = byteLength(JSON.stringify(s));
-                const sk = extractAssetSeriesKey(name) || normalizeSkeletonName(name);
-                const isDup = Boolean(sk && !GENERIC_ASSET_SKELETONS.has(sk) && (skelGroups.get(sk)?.length || 0) > 1);
-
-                const badges = [{ text: `${btnCount} 个按钮` }];
-                if (isGlobal) badges.unshift({ text: '全局挂载', type: 'good' });
-                if (isChat) badges.unshift({ text: '当前会话', type: 'em' });
-                if (cCount > 0) badges.push({ text: `${cCount} 角色绑定`, type: 'good' });
-                if (isChained) badges.unshift({ text: '子菜单/脚本联动', type: 'good' });
-                if (isDup) badges.push({ text: '同系列多版本', type: 'warn' });
-
-                items.push({
-                    id: name,
-                    name,
-                    sub: inUse ? '正在使用中（默认加锁保护）' : '未挂载闲置',
-                    badges,
-                    inUse,
-                    isDup,
-                    systemLocked: name === 'Default',
-                    filterGroup: isDup ? 'dup' : (inUse ? 'used' : 'idle'),
-                    bytes,
-                    sizeBytes: bytes,
-                });
-                if ((i & 15) === 0) {
-                    progress.update(70 + Math.round(((i + 1) / Math.max(1, validQrSets.length)) * 30), 100, `测算体积与查重 (${i + 1}/${validQrSets.length})…`);
-                    await yieldIfNeeded();
-                }
-            }
-
-            items.sort((a, b) => Number(a.inUse) - Number(b.inUse) || b.bytes - a.bytes);
-            if (shouldAbort() || !hostEl.isConnected) return;
+            const items = await buildQrCleanupItems(qrSets, { progress, shouldAbort });
+            if (!items || shouldAbort() || !hostEl.isConnected) return;
             storageTabCache.set('qr', items);
+            writeScanSnapshot('storage_qr_v1', { items }).catch(() => {});
             renderScanned(items);
         },
     });
@@ -931,6 +1057,7 @@ async function renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup
         const animCount = items.filter(i => i.filterGroup === 'anim').length;
         const rescanRow = createRescanToolbarRow(() => {
             storageTabCache.delete('backgrounds');
+            deleteScanSnapshot('storage_bg_v1');
             renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
         });
 
@@ -943,32 +1070,66 @@ async function renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup
             ],
             items,
             onClose,
-            onReload: () => {
-                storageTabCache.delete('backgrounds');
-                return renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
-            },
+            onReload: () => renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: false }),
             onDelete: async (selectedFiles) => {
                 let okCount = 0;
+                const delSet = new Set();
                 for (const bg of selectedFiles) {
                     try {
                         await apiPost('/api/backgrounds/delete', { bg }, { rawText: true });
                         okCount++;
+                        delSet.add(bg);
                     } catch (err) {
                         console.warn(`[ST-Slimmer] 删除背景图 ${bg} 失败:`, err);
                     }
                 }
-                storageTabCache.delete('backgrounds');
+                const nextItems = items.filter(i => !delSet.has(i.id));
+                storageTabCache.set('backgrounds', { items: nextItems, bgMod });
+                writeScanSnapshot('storage_bg_v1', { items: nextItems }).catch(() => {});
                 if (okCount) {
                     try { await bgMod?.getBackgrounds?.(); } catch {}
-                    notify('success', `已删除 ${okCount} 张背景图（含对应缩略图缓存）`);
+                    notify('success', `已删除 ${okCount} 张背景图`);
                 }
             },
         });
     };
 
-    if (!forceScan && storageTabCache.has('backgrounds')) {
-        renderScanned(storageTabCache.get('backgrounds'));
-        return;
+    const syncLiveCurrentBackgroundLock = async (items) => {
+        const ctx = getSTContext();
+        const bgMod = await safeImport(BACKGROUNDS_MODULE);
+        const currentBg = String(bgMod?.background_settings?.name || '').trim();
+        const rawCustomBg = String(ctx?.chatMetadata?.custom_background || '').trim()
+            .replace(/^url\(\s*['"]?|['"]?\s*\)$/gi, '')
+            .replace(/^(?:.*\/)?backgrounds\//i, '')
+            .replace(/[?#].*$/, '');
+        const chatLockedBg = safeDecodeURIComponent(rawCustomBg);
+        for (const it of items) {
+            const isCur = it.id === currentBg || Boolean(chatLockedBg && chatLockedBg === it.id);
+            it.inUse = isCur;
+            const hadCur = it.badges.some(b => b.text === '当前使用');
+            if (isCur && !hadCur) it.badges.unshift({ text: '当前使用', type: 'good' });
+            else if (!isCur && hadCur) it.badges = it.badges.filter(b => b.text !== '当前使用');
+        }
+        return { items, bgMod };
+    };
+
+    if (!forceScan) {
+        if (storageTabCache.has('backgrounds')) {
+            const synced = await syncLiveCurrentBackgroundLock(storageTabCache.get('backgrounds').items);
+            if (!hostEl.isConnected) return;
+            storageTabCache.set('backgrounds', synced);
+            renderScanned(synced);
+            return;
+        }
+        const snap = await readScanSnapshot('storage_bg_v1');
+        if (!hostEl.isConnected) return;
+        if (Array.isArray(snap?.data?.items)) {
+            const synced = await syncLiveCurrentBackgroundLock(snap.data.items);
+            if (!hostEl.isConnected) return;
+            storageTabCache.set('backgrounds', synced);
+            renderScanned(synced);
+            return;
+        }
     }
 
     const standby = renderManualScanStandby(hostEl, {
@@ -1018,7 +1179,7 @@ async function renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup
                 items.push({
                     id: fn,
                     name: fn,
-                    sub: b.isAnimated ? '动态背景（通常占用体积较大）' : '静态背景图',
+                    sub: '',
                     badges,
                     inUse: isCurrent,
                     sizeBytes,
@@ -1033,6 +1194,7 @@ async function renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup
             if (shouldAbort() || !hostEl.isConnected) return;
             const cached = { items, bgMod };
             storageTabCache.set('backgrounds', cached);
+            writeScanSnapshot('storage_bg_v1', { items }).catch(() => {});
             renderScanned(cached);
         },
     });
@@ -1071,6 +1233,7 @@ const CORE_PROTECTED_LS_PATTERNS = [
 // 100% 无损可随时自动重建的纯临时缓存键（可直接勾选清理）
 const SAFE_EPHEMERAL_LS_DESC = new Map([
     ['st_slimmer_url_hash_cache_v2', '瘦身管家 · 外链图床/字体连通性探测哈希缓存（清理无损，下次外链体检按需重测）'],
+    ['st_slimmer_ext_caps_v1', '瘦身管家 · 已装插件功能特征指纹缓存（清理无损，按需增量重建）'],
     ['st_slimmer_theme_url_cache_v1', '瘦身管家 · 旧版 v1 外链探测缓存遗留（可安全清理）'],
     ['StoryStringValidationCache', '酒馆原生 · 模板字符串校验临时缓存（清理无损，自动重建）'],
     ['extension_update_nag', '酒馆原生 · 扩展更新提醒时间戳缓存（清理无损）'],
@@ -1214,6 +1377,25 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                 if (!dbName) continue;
                 idbCount++;
 
+                if (dbName === SCAN_CACHE_DB_NAME) {
+                    items.push({
+                        id: `idb:${dbName}`,
+                        kind: 'idb',
+                        rawKey: dbName,
+                        name: `[IndexedDB] ${dbName}`,
+                        sub: '瘦身管家 · 各界面扫描列表记忆快照（清理无损，下次打开按需重扫）',
+                        badges: [{ text: '安全无损缓存', type: 'good' }],
+                        inUse: false,
+                        filterGroup: 'safe',
+                        bytes: 0,
+                        remove: async () => {
+                            await clearAllScanSnapshots();
+                            return { ok: true };
+                        },
+                    });
+                    continue;
+                }
+
                 if (SYSTEM_PROTECTED_IDB_RE.test(dbName)) {
                     items.push({
                         id: `idb:${dbName}`,
@@ -1285,6 +1467,63 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
 async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerCleanup, forceScan = false }) {
     footerEl.replaceChildren();
 
+    const persistBrowserSnap = (res) => {
+        const serializableItems = (res.items || []).map(({ remove, ...rest }) => rest);
+        writeScanSnapshot('storage_browser_v1', {
+            items: serializableItems,
+            totalLsBytes: res.totalLsBytes || 0,
+            idbCount: res.idbCount || 0,
+            idbSupported: Boolean(res.idbSupported),
+        }).catch(() => {});
+    };
+
+    const reattachBrowserItemRemovers = async (res) => {
+        const ls = globalThis.localStorage;
+        let liveDbNames = null;
+        if (typeof globalThis.indexedDB?.databases === 'function') {
+            try {
+                const dbs = await globalThis.indexedDB.databases();
+                if (Array.isArray(dbs)) {
+                    liveDbNames = new Set(dbs.map(d => d?.name).filter(Boolean));
+                }
+            } catch {}
+        }
+        const liveItems = [];
+        let liveLsBytes = 0;
+        let liveIdbCount = 0;
+        for (const it of (res.items || [])) {
+            if (it.kind === 'ls') {
+                const rawVal = ls?.getItem?.(it.rawKey);
+                if (rawVal === null || rawVal === undefined) continue;
+                const liveBytes = byteLength(it.rawKey) + byteLength(rawVal);
+                liveLsBytes += liveBytes;
+                liveItems.push({
+                    ...it,
+                    bytes: liveBytes,
+                    sizeBytes: liveBytes,
+                    ...(it.systemLocked ? {} : { remove: async () => { ls?.removeItem?.(it.rawKey); return { ok: true }; } }),
+                });
+            } else if (it.kind === 'idb') {
+                if (liveDbNames && !liveDbNames.has(it.rawKey)) continue;
+                liveIdbCount++;
+                liveItems.push({
+                    ...it,
+                    ...(it.systemLocked ? {} : {
+                        remove: it.rawKey === SCAN_CACHE_DB_NAME
+                            ? () => clearAllScanSnapshots()
+                            : () => deleteIndexedDbDatabase(it.rawKey),
+                    }),
+                });
+            }
+        }
+        return {
+            items: liveItems,
+            totalLsBytes: liveLsBytes,
+            idbCount: liveDbNames ? liveDbNames.size : (liveIdbCount || res.idbCount || 0),
+            idbSupported: Boolean(res.idbSupported),
+        };
+    };
+
     const renderScanned = (scanRes) => {
         if (!hostEl.isConnected) return;
         const { items, totalLsBytes, idbCount, idbSupported } = scanRes;
@@ -1308,9 +1547,10 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
         const rescanBtn = document.createElement('button');
         rescanBtn.type = 'button';
         rescanBtn.className = 'sts-btn sts-btn-sm';
-        rescanBtn.innerHTML = '<i class="fa-solid fa-rotate"></i><span>重扫</span>';
+        rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
         rescanBtn.onclick = () => {
             storageTabCache.delete('browser');
+            deleteScanSnapshot('storage_browser_v1');
             renderBrowserStorageTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
         };
         quotaCard.querySelector('.sts-row .sts-row')?.appendChild(rescanBtn);
@@ -1329,15 +1569,14 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
             ],
             items,
             onClose,
-            onReload: () => {
-                storageTabCache.delete('browser');
-                return renderBrowserStorageTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
-            },
+            onReload: () => renderBrowserStorageTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: false }),
             onDelete: async (selectedIds, chosenItems) => {
                 let freed = 0;
                 let okCount = 0;
                 let blockedDbs = 0;
                 let failedCount = 0;
+                const deletedIdSet = new Set();
+                let clearedAllSnaps = false;
                 for (const it of chosenItems) {
                     if (typeof it.remove !== 'function') continue;
                     try {
@@ -1345,6 +1584,8 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
                         if (res?.ok) {
                             okCount++;
                             freed += it.bytes || 0;
+                            deletedIdSet.add(it.id);
+                            if (it.rawKey === SCAN_CACHE_DB_NAME) clearedAllSnaps = true;
                         } else if (res?.blocked) {
                             blockedDbs++;
                         } else {
@@ -1354,23 +1595,45 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
                         failedCount++;
                     }
                 }
-                storageTabCache.delete('browser');
+                const nextItems = items.filter(i => !deletedIdSet.has(i.id));
+                const nextRes = {
+                    items: nextItems,
+                    totalLsBytes: Math.max(0, totalLsBytes - freed),
+                    idbCount: Math.max(0, idbCount - chosenItems.filter(i => i.kind === 'idb' && deletedIdSet.has(i.id)).length),
+                    idbSupported,
+                };
+                storageTabCache.set('browser', nextRes);
+                if (!clearedAllSnaps) persistBrowserSnap(nextRes);
                 if (okCount > 0) {
                     notify('success', `已清理 ${okCount} 项浏览器存储${freed > 0 ? `（释放 localStorage ${formatBytes(freed)}）` : ''}`);
                 }
                 if (blockedDbs > 0) {
-                    notify('warning', `有 ${blockedDbs} 个 IndexedDB 数据库当前仍被页面脚本持有连接，刷新网页后即可完成释放或再次清理`);
+                    notify('warning', `有 ${blockedDbs} 个 IndexedDB 数据库仍被脚本占用，刷新网页后可释放`);
                 }
                 if (failedCount > 0) {
-                    notify('warning', `有 ${failedCount} 项存储未能成功移除`);
+                    notify('warning', `有 ${failedCount} 项存储未能移除`);
                 }
             },
         });
     };
 
-    if (!forceScan && storageTabCache.has('browser')) {
-        renderScanned(storageTabCache.get('browser'));
-        return;
+    if (!forceScan) {
+        if (storageTabCache.has('browser')) {
+            const synced = await reattachBrowserItemRemovers(storageTabCache.get('browser'));
+            if (!hostEl.isConnected) return;
+            storageTabCache.set('browser', synced);
+            renderScanned(synced);
+            return;
+        }
+        const snap = await readScanSnapshot('storage_browser_v1');
+        if (!hostEl.isConnected) return;
+        if (Array.isArray(snap?.data?.items)) {
+            const synced = await reattachBrowserItemRemovers(snap.data);
+            if (!hostEl.isConnected) return;
+            storageTabCache.set('browser', synced);
+            renderScanned(synced);
+            return;
+        }
     }
 
     const standby = renderManualScanStandby(hostEl, {
@@ -1391,6 +1654,7 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
             }
             if (shouldAbort() || !hostEl.isConnected) return;
             storageTabCache.set('browser', scanRes);
+            persistBrowserSnap(scanRes);
             renderScanned(scanRes);
         },
     });
@@ -1403,7 +1667,7 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
 // ============================================================================
 
 export async function renderStorageCleanerView(bodyEl, footerEl, { initialSubTab = 'settings', onClose } = {}) {
-    storageTabCache = new Map();
+    storageTabCache.clear();
     let subTab = initialSubTab;
     let subCleanup = null;
     let renderSeq = 0;
@@ -1420,11 +1684,11 @@ export async function renderStorageCleanerView(bodyEl, footerEl, { initialSubTab
     navBar.style.cssText = 'margin-bottom:0;flex:1 1 auto;';
 
     const STORAGE_HELP_BY_TAB = {
-        settings: '清理角色或插件删掉后留在酒馆总设置里的死记录。标绿色的<b>确定性残留</b>放心删；不确定或疑似旧插件留下的已默认上锁。',
-        browser: '浏览器给酒馆网页的小抽屉总共只有约 5MB，塞满会报错存不上设置。<b>安全缓存</b>删了会自动重建，放心清；在用和疑似旧残留默认上锁。',
-        maid: '清理酒馆自动攒下的旧聊天快照和失效缩略图（完全不影响当前聊天）。未登记图片与遗留旧聊天默认上锁防误删。',
-        qr: '正在挂载或被子菜单调用的快捷回复已自动上锁，闲置不用的可以勾选清理。',
-        backgrounds: '当前正在用的背景图已自动上锁；动态视频背景通常很占空间，不用的可以清理。',
+        settings: '清理已删角色或旧插件留在酒馆设置里的残留记录。标绿色的确定性残留可安全清理；疑似旧插件数据默认加锁。',
+        browser: 'localStorage 配额上限约 5MB，满额会导致无法保存设置。安全缓存删除后会自动重建；在用与疑似残留项默认加锁。',
+        maid: '清理历史自动快照与失效缩略图（不影响当前聊天）。未登记图片与遗留旧聊天默认加锁保护。',
+        qr: '正在挂载或被子菜单调用的快捷回复已自动加锁，闲置项可勾选清理。',
+        backgrounds: '当前使用中的背景图已自动加锁。',
     };
     const { btn: storageHelpBtn, panel: storageHelpPanel } = createHelpTipToggle(STORAGE_HELP_BY_TAB[subTab] || STORAGE_HELP_BY_TAB.settings);
     topBar.append(navBar, storageHelpBtn);

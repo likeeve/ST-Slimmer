@@ -8,6 +8,7 @@
 import {
     apiPost,
     bumpArchiveCacheEpoch,
+    consumeDirtyArchiveProfileKeys,
     escapeHtml,
     formatBytes,
     getActiveChatTarget,
@@ -19,12 +20,12 @@ import {
     parseSizeToBytes,
     safeImport,
 } from '../core/context.js';
+import { readScanSnapshot, writeScanSnapshot } from '../core/scan-store.js';
 import { getSettings, saveSettings } from '../core/settings.js';
 import { refreshQuickInputBarButtons } from '../core/shortcuts.js';
 import {
     confirmModal,
     createCustomSelect,
-    createHelpTipToggle,
     createNumberStepper,
     createScanProgressBar,
     formatSizeHtml,
@@ -32,12 +33,212 @@ import {
     runBoundedPool,
 } from '../core/ui-modal.js';
 
+const ARCHIVE_SNAPSHOT_KEY = 'archives_v1';
+
 let activeHubController = null;
 let cachedArchives = null;
 let cachedArchivesEpoch = -1;
 let cachedCharPngSummaryBytes = 0;
+let archivesHydratePromise = null;
 
 const isStubArchive = (a) => Boolean(a && (a.isEmpty || (Number(a.floors) || 0) <= 1));
+
+/**
+ * 零网络请求将存档快照与当前酒馆内存中的角色 / 群聊列表对齐：
+ * 自动剔除已被外部删除的角色或群聊存档，并实时刷新角色名与「当前默认档」标记
+ */
+function reconcileArchivesWithLiveContext(list) {
+    if (!Array.isArray(list)) return null;
+    const ctx = getSTContext();
+    const chars = Array.isArray(ctx?.characters) ? ctx.characters : null;
+    const groups = Array.isArray(ctx?.groups) ? ctx.groups : null;
+    // 若酒馆尚未完成角色列表装载（如极早期预热阶段），暂不误删角色项
+    if (!chars || (chars.length === 0 && (!groups || groups.length === 0))) {
+        return list;
+    }
+    const charByAvatar = new Map();
+    for (const c of chars) {
+        if (c?.avatar) charByAvatar.set(c.avatar, c);
+    }
+    const groupById = new Map();
+    for (const g of (groups || [])) {
+        if (g?.id) groupById.set(g.id, g);
+    }
+
+    const next = [];
+    for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.isGroup) {
+            const grp = groupById.get(item.groupId);
+            if (!grp) continue;
+            const liveSet = Array.isArray(grp.chats)
+                ? new Set(grp.chats.map(x => String(x || '').replace(/\.jsonl$/i, '').trim()).filter(Boolean))
+                : null;
+            if (liveSet && !liveSet.has(item.chatId)) continue;
+            const curChat = String(grp.chat_id || '').replace(/\.jsonl$/i, '').trim();
+            next.push({
+                ...item,
+                charName: grp.name || item.charName,
+                isCurrentOfOwner: item.chatId === curChat,
+            });
+        } else {
+            const c = charByAvatar.get(item.avatar);
+            if (!c) continue;
+            const curChat = String(c.chat || '').replace(/\.jsonl$/i, '').trim();
+            next.push({
+                ...item,
+                charName: c.name || item.charName,
+                isCurrentOfOwner: item.chatId === curChat,
+            });
+        }
+    }
+    return next;
+}
+
+function persistArchivesSnapshot() {
+    if (!Array.isArray(cachedArchives)) return;
+    const cleanList = cachedArchives.map(({ resultNote, resultBad, ...rest }) => rest);
+    writeScanSnapshot(ARCHIVE_SNAPSHOT_KEY, {
+        archives: cleanList,
+        charPngTotalBytes: cachedCharPngSummaryBytes,
+    }).catch(() => {});
+}
+
+/**
+ * 从 IndexedDB 水合上次记住的全馆存档与卡面总占用快照（0 网络请求）
+ */
+export async function hydrateDashboardSnapshots() {
+    if (Array.isArray(cachedArchives)) {
+        cachedArchives = reconcileArchivesWithLiveContext(cachedArchives);
+        return true;
+    }
+    if (!archivesHydratePromise) {
+        archivesHydratePromise = (async () => {
+            const snap = await readScanSnapshot(ARCHIVE_SNAPSHOT_KEY);
+            if (!snap?.data) return false;
+            if (typeof snap.data.charPngTotalBytes === 'number' && cachedCharPngSummaryBytes === 0) {
+                cachedCharPngSummaryBytes = Math.max(0, snap.data.charPngTotalBytes);
+            }
+            if (!Array.isArray(cachedArchives) && Array.isArray(snap.data.archives)) {
+                cachedArchives = reconcileArchivesWithLiveContext(snap.data.archives);
+                cachedArchivesEpoch = getArchiveCacheEpoch();
+            }
+            return Array.isArray(cachedArchives);
+        })().finally(() => {
+            archivesHydratePromise = null;
+        });
+    }
+    return archivesHydratePromise;
+}
+
+/**
+ * 当在馆内执行了新建/删除/裁剪会话（导致 epoch 递增）时，对所有发生过变动的角色与群聊做增量刷新，避免整馆重扫且绝不漏掉群聊与跨角色切换
+ */
+async function refreshActiveOwnerArchivesIncrementally() {
+    if (!Array.isArray(cachedArchives)) return;
+    cachedArchives = reconcileArchivesWithLiveContext(cachedArchives);
+    const dirtyKeys = new Set(consumeDirtyArchiveProfileKeys());
+    const active = getActiveChatTarget();
+    if (active?.profileKey) dirtyKeys.add(active.profileKey);
+
+    const ctx = getSTContext();
+    const chars = Array.isArray(ctx?.characters) ? ctx.characters : [];
+    const groups = Array.isArray(ctx?.groups) ? ctx.groups : [];
+
+    for (const pKey of dirtyKeys) {
+        if (pKey.startsWith('char:')) {
+            const avatar = pKey.slice(5);
+            const charObj = chars.find(c => c?.avatar === avatar);
+            if (!charObj) continue;
+            try {
+                const res = await apiPost('/api/characters/chats', { avatar_url: charObj.avatar }, { timeoutMs: 12000 });
+                const list = Array.isArray(res)
+                    ? res
+                    : (res && typeof res === 'object' && res.error !== true ? Object.values(res) : []);
+                const currentCharChat = String(charObj.chat || '').replace(/\.jsonl$/i, '').trim();
+                const freshForChar = [];
+                for (const row of list) {
+                    if (!row || typeof row !== 'object') continue;
+                    const cleanId = String(row.file_id || row.file_name || '').replace(/\.jsonl$/i, '').trim();
+                    if (!cleanId) continue;
+                    const sizeStr = String(row.file_size || '0 B');
+                    freshForChar.push({
+                        uid: `char:${charObj.avatar}::${cleanId}`,
+                        isGroup: false,
+                        charName: charObj.name || charObj.avatar,
+                        avatar: charObj.avatar,
+                        chatId: cleanId,
+                        sizeStr,
+                        sizeBytes: parseSizeToBytes(sizeStr),
+                        floors: Number(row.chat_items) || 0,
+                        isEmpty: row.is_empty === true || (Number(row.chat_items) || 0) === 0,
+                        isCurrentOfOwner: cleanId === currentCharChat,
+                        lastMes: row.last_mes || '',
+                    });
+                }
+                cachedArchives = [
+                    ...cachedArchives.filter(a => a.isGroup || a.avatar !== charObj.avatar),
+                    ...freshForChar,
+                ];
+            } catch {}
+        } else if (pKey.startsWith('group:')) {
+            const groupId = pKey.slice(6);
+            const grp = groups.find(g => String(g?.id ?? '') === groupId);
+            if (!grp || !Array.isArray(grp.chats)) continue;
+            const currentGrpChat = String(grp.chat_id || '').replace(/\.jsonl$/i, '').trim();
+            const existingByChatId = new Map(
+                cachedArchives
+                    .filter(a => a.isGroup && String(a.groupId ?? '') === groupId)
+                    .map(a => [a.chatId, a]),
+            );
+            const chatIdsToFetch = [];
+            for (const rawId of new Set(grp.chats)) {
+                const cleanId = String(rawId || '').replace(/\.jsonl$/i, '').trim();
+                if (!cleanId) continue;
+                // 新建的群聊存档或当前活跃群聊存档重新拉取真实体积与楼层
+                if (!existingByChatId.has(cleanId) || cleanId === currentGrpChat) {
+                    chatIdsToFetch.push(cleanId);
+                }
+            }
+            if (chatIdsToFetch.length > 0) {
+                await runBoundedPool(chatIdsToFetch, async (cleanId) => {
+                    try {
+                        const row = await apiPost('/api/chats/group/info', { id: cleanId }, { timeoutMs: 12000 });
+                        if (row && typeof row === 'object' && row.file_name) {
+                            const sizeStr = String(row.file_size || '0 B');
+                            existingByChatId.set(cleanId, {
+                                uid: `group:${grp.id}::${cleanId}`,
+                                isGroup: true,
+                                groupId: grp.id,
+                                charName: grp.name || String(grp.id),
+                                avatar: '',
+                                chatId: cleanId,
+                                sizeStr,
+                                sizeBytes: parseSizeToBytes(sizeStr),
+                                floors: Number(row.chat_items) || 0,
+                                isEmpty: row.is_empty === true || (Number(row.chat_items) || 0) === 0,
+                                isCurrentOfOwner: cleanId === currentGrpChat,
+                                lastMes: row.last_mes || '',
+                            });
+                        }
+                    } catch {}
+                }, { concurrency: 4 });
+                cachedArchives = [
+                    ...cachedArchives.filter(a => !(a.isGroup && String(a.groupId ?? '') === groupId)),
+                    ...existingByChatId.values(),
+                ];
+            }
+        }
+    }
+    cachedArchivesEpoch = getArchiveCacheEpoch();
+    persistArchivesSnapshot();
+}
+
+export async function refreshDirtyArchivesIfNeeded() {
+    if (Array.isArray(cachedArchives) && cachedArchivesEpoch !== getArchiveCacheEpoch()) {
+        await refreshActiveOwnerArchivesIncrementally();
+    }
+}
 
 function aggregateArchiveStatsByAvatar(list) {
     const map = new Map();
@@ -60,30 +261,72 @@ function aggregateArchiveStatsByAvatar(list) {
  */
 export function setCachedCharacterCardTotalBytes(bytes) {
     cachedCharPngSummaryBytes = Math.max(0, Number(bytes) || 0);
+    if (Array.isArray(cachedArchives)) {
+        persistArchivesSnapshot();
+    }
 }
 
 /**
- * 若全馆存档已扫描且缓存未失效，按角色 avatar 聚合返回存档数、总字节与总楼层；未扫描时返回 null
+ * 原地同步删卡 / 删部分存档后的存档缓存与 IndexedDB 快照（免整馆重扫）
+ */
+export function syncArchiveSnapshotAfterMutation({ removedAvatars = [], removedChatUids = [] } = {}) {
+    if (!Array.isArray(cachedArchives)) return;
+    const avSet = new Set(removedAvatars);
+    const uidSet = new Set(removedChatUids);
+    cachedArchives = cachedArchives.filter((a) => {
+        if (!a) return false;
+        if (uidSet.size && uidSet.has(a.uid)) return false;
+        if (!a.isGroup && avSet.size && avSet.has(a.avatar)) return false;
+        return true;
+    });
+    cachedArchivesEpoch = getArchiveCacheEpoch();
+    persistArchivesSnapshot();
+}
+
+/**
+ * 按角色 avatar 列表读取已缓存的聊天存档明细（供删卡保留面板 0ms 复用）
+ */
+export function getCachedArchivesByAvatarMap() {
+    if (!Array.isArray(cachedArchives)) return null;
+    const map = new Map();
+    for (const a of cachedArchives) {
+        if (!a || a.isGroup || !a.avatar) continue;
+        if (!map.has(a.avatar)) map.set(a.avatar, []);
+        map.get(a.avatar).push(a);
+    }
+    return map;
+}
+
+/**
+ * 若全馆存档已扫描（含跨会话快照），按角色 avatar 聚合返回存档数、总字节与总楼层；未扫描时返回 null
  * @returns {Map<string, { chatCount: number, chatBytes: number, floors: number }> | null}
  */
 export function getCachedArchiveStatsByAvatar() {
-    if (!Array.isArray(cachedArchives) || cachedArchivesEpoch !== getArchiveCacheEpoch()) {
+    if (!Array.isArray(cachedArchives)) {
         return null;
     }
+    cachedArchives = reconcileArchivesWithLiveContext(cachedArchives);
     return aggregateArchiveStatsByAvatar(cachedArchives);
 }
 
 /**
  * 确保全馆存档统计已加载并返回按角色 avatar 聚合的 Map
  */
-export async function ensureArchiveStatsLoaded({ onProgress, shouldAbort } = {}) {
-    const existing = getCachedArchiveStatsByAvatar();
-    if (existing) return existing;
+export async function ensureArchiveStatsLoaded({ onProgress, shouldAbort, forceFresh = false } = {}) {
+    if (!forceFresh) {
+        await hydrateDashboardSnapshots();
+        if (Array.isArray(cachedArchives) && cachedArchivesEpoch !== getArchiveCacheEpoch()) {
+            await refreshActiveOwnerArchivesIncrementally();
+        }
+        const existing = getCachedArchiveStatsByAvatar();
+        if (existing) return existing;
+    }
     const startEpoch = getArchiveCacheEpoch();
     const result = await scanAllTavernChats({ concurrency: 6, onProgress, shouldAbort });
     if (!shouldAbort?.() && getArchiveCacheEpoch() === startEpoch) {
         cachedArchives = result;
         cachedArchivesEpoch = startEpoch;
+        persistArchivesSnapshot();
     }
     return aggregateArchiveStatsByAvatar(result);
 }
@@ -269,7 +512,10 @@ function readQuickTavernCounts() {
         thirdPartyPlugins = document.querySelectorAll('#extensions_settings .inline-drawer, #extensions_settings2 .inline-drawer').length;
     }
 
-    const cacheFresh = Array.isArray(cachedArchives) && cachedArchivesEpoch === getArchiveCacheEpoch();
+    if (Array.isArray(cachedArchives)) {
+        cachedArchives = reconcileArchivesWithLiveContext(cachedArchives);
+    }
+    const cacheFresh = Array.isArray(cachedArchives);
     const archiveCount = cacheFresh ? cachedArchives.length : null;
     const archiveBytes = cacheFresh ? cachedArchives.reduce((s, a) => s + (a.sizeBytes || 0), 0) : 0;
 
@@ -532,11 +778,20 @@ function renderOverviewView(body, footer, { switchTo, onStatsUpdated }) {
 
     let currentCounts = readQuickTavernCounts();
     paintMetrics(currentCounts);
-    refineQuickCountsFromMemory(currentCounts).then((refined) => {
+
+    (async () => {
+        const hadMem = Array.isArray(cachedArchives);
+        const hydrated = await hydrateDashboardSnapshots();
+        if (Array.isArray(cachedArchives) && cachedArchivesEpoch !== getArchiveCacheEpoch()) {
+            await refreshActiveOwnerArchivesIncrementally();
+        }
+        const refined = await refineQuickCountsFromMemory(readQuickTavernCounts());
         currentCounts = refined;
-        paintMetrics(currentCounts);
-        onStatsUpdated?.(currentCounts);
-    }).catch(() => {});
+        if (hydrated || !hadMem || stage.isConnected) {
+            paintMetrics(currentCounts);
+            onStatsUpdated?.(currentCounts);
+        }
+    })().catch(() => {});
 
     scanBtn.onclick = async () => {
         if (scanning) {
@@ -595,7 +850,10 @@ function renderOverviewView(body, footer, { switchTo, onStatsUpdated }) {
             if (!abortScan && getArchiveCacheEpoch() === startEpoch) {
                 cachedArchives = archivesRes;
                 cachedArchivesEpoch = startEpoch;
-                if (typeof cardBytesSum === 'number') setCachedCharacterCardTotalBytes(cardBytesSum);
+                if (typeof cardBytesSum === 'number') {
+                    cachedCharPngSummaryBytes = Math.max(0, Number(cardBytesSum) || 0);
+                }
+                persistArchivesSnapshot();
             }
         } catch (err) {
             notify('error', `扫描失败：${err?.message || err}`);
@@ -621,7 +879,10 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
     const workingTrimOptions = structuredClone(settings.trimOptions);
     const workingTagRules = structuredClone(settings.tagRules || []);
 
-    const cacheFresh = Array.isArray(cachedArchives) && cachedArchivesEpoch === getArchiveCacheEpoch();
+    if (Array.isArray(cachedArchives)) {
+        cachedArchives = reconcileArchivesWithLiveContext(cachedArchives);
+    }
+    const cacheFresh = Array.isArray(cachedArchives);
     let archives = cacheFresh ? cachedArchives : [];
     const selectedUids = new Set();
     let filterType = 'all'; // 'all' | 'stub' | 'large'
@@ -727,15 +988,8 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
             ? '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>'
             : '<i class="fa-solid fa-magnifying-glass"></i><span>扫描</span>';
 
-        const { btn: archHelpBtn, panel: archHelpPanel } = createHelpTipToggle(`
-            <ul>
-                <li><b>空废档</b>：只有开场白（0~1 楼）、没真正聊过的空存档。点「全选 → 删整档」会自动跳过每个角色当前正在用的存档，不会误删。</li>
-                <li><b>配置裁剪</b>：勾选体积大的旧存档后点右下角「配置裁剪」，不用切进角色就能直接预览内容并批量瘦身。</li>
-            </ul>
-        `);
-
-        filterRow.append(searchIn, sortSel, selAllBtn, selClearBtn, scanBtn, archHelpBtn);
-        stage.append(filterRow, archHelpPanel);
+        filterRow.append(searchIn, sortSel, selAllBtn, selClearBtn, scanBtn);
+        stage.appendChild(filterRow);
 
         const step1Progress = createScanProgressBar();
         step1Progress.el.style.margin = '0 0 10px';
@@ -746,7 +1000,7 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
         stage.appendChild(listEl);
         body.appendChild(stage);
 
-        // 底栏三段式物理隔离：最左「删整档」描边弱化，中间计数，最右「配置裁剪 ▸」
+        // 底栏三段式物理隔离：最左「清理选项」描边弱化，中间计数，最右「配置裁剪 ▸」
         const splitWrap = document.createElement('div');
         splitWrap.className = 'sts-footer-split';
 
@@ -754,7 +1008,7 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
         batchDeleteBtn.type = 'button';
         batchDeleteBtn.className = 'sts-btn sts-btn-danger-outline';
         batchDeleteBtn.disabled = true;
-        batchDeleteBtn.title = '彻底删除选中的历史存档（角色当前默认存档自动保护跳过）';
+        batchDeleteBtn.title = '删除选中的历史存档（当前默认存档自动保护跳过）';
 
         const centerStatus = document.createElement('div');
         centerStatus.className = 'sts-footer-split-center';
@@ -805,7 +1059,7 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                 centerStatus.textContent = '';
             }
 
-            batchDeleteBtn.textContent = delTargets.length > 0 ? `删整档 (${delTargets.length})` : '删整档';
+            batchDeleteBtn.textContent = delTargets.length > 0 ? `清理选项 (${delTargets.length})` : '清理选项';
             batchDeleteBtn.disabled = busy || scanning || delTargets.length === 0;
 
             nextStepBtn.textContent = selCount > 0 ? `配置裁剪 (${selCount}) ▸` : '配置裁剪';
@@ -982,6 +1236,7 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                 if (!abortScan && getArchiveCacheEpoch() === startEpoch) {
                     cachedArchives = result;
                     cachedArchivesEpoch = startEpoch;
+                    persistArchivesSnapshot();
                     onStatsUpdated?.(readQuickTavernCounts());
                 }
             } catch (err) {
@@ -1046,6 +1301,7 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                     archives = archives.filter(a => !deletedSet.has(a.uid));
                     cachedArchives = archives;
                     cachedArchivesEpoch = getArchiveCacheEpoch();
+                    persistArchivesSnapshot();
                     onStatsUpdated?.(readQuickTavernCounts());
                 }
                 notify(
@@ -1466,6 +1722,7 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                 }
                 if (cachedArchives === archives) {
                     cachedArchivesEpoch = getArchiveCacheEpoch();
+                    persistArchivesSnapshot();
                 }
                 step2Progress.update(targets.length, targets.length);
                 onStatsUpdated?.(readQuickTavernCounts());
@@ -1483,6 +1740,28 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
     }
 
     renderStep1List();
+    if (!hasScanned) {
+        (async () => {
+            const ok = await hydrateDashboardSnapshots();
+            if (disposed || !ok || !Array.isArray(cachedArchives)) return;
+            if (cachedArchivesEpoch !== getArchiveCacheEpoch()) {
+                await refreshActiveOwnerArchivesIncrementally();
+            }
+            if (disposed || scanning) return;
+            archives = cachedArchives;
+            hasScanned = true;
+            onStatsUpdated?.(readQuickTavernCounts());
+            if (body.isConnected) renderStep1List();
+        })().catch(() => {});
+    } else if (cachedArchivesEpoch !== getArchiveCacheEpoch()) {
+        (async () => {
+            await refreshActiveOwnerArchivesIncrementally();
+            if (disposed || scanning || !Array.isArray(cachedArchives)) return;
+            archives = cachedArchives;
+            onStatsUpdated?.(readQuickTavernCounts());
+            if (body.isConnected) renderStep1List();
+        })().catch(() => {});
+    }
     return () => {
         disposed = true;
         abortScan = true;

@@ -56,11 +56,7 @@ export function hasNestedUnboundedQuantifier(source) {
             continue;
         }
         if (ch === '(') {
-            groupStack.push({ hasInnerUnbounded: false, hasAlternation: false });
-            continue;
-        }
-        if (ch === '|' && groupStack.length > 0) {
-            groupStack[groupStack.length - 1].hasAlternation = true;
+            groupStack.push({ hasInnerUnbounded: false });
             continue;
         }
         if ((ch === '+' || ch === '*') && groupStack.length > 0) {
@@ -150,6 +146,9 @@ const FONT_EXT_RE = /\.(?:woff2?|ttf|otf|eot)(?:$|[?#])/i;
 const STYLE_EXT_RE = /\.css(?:$|[?#])/i;
 const SCRIPT_EXT_RE = /\.m?js(?:$|[?#])/i;
 const FONT_HOST_RE = /(?:fonts\.googleapis\.com|fonts\.gstatic\.com|zeoseven\.com|font\.sec\.miui\.com|at\.alicdn\.com|use\.typekit\.net)/i;
+const EXTRACT_IMPORT_RE = /@import\s+(?:url\(\s*)?(?:"(?!data:)([^"\r\n]{1,2048})"|'(?!data:)([^'\r\n]{1,2048})'|(?!data:)([^\s)'";]{1,2048}))\s*\)?/gi;
+const EXTRACT_CSS_URL_RE = /url\(\s*(?:"(?!data:)([^"\r\n]{1,2048})"|'(?!data:)([^'\r\n]{1,2048})'|(?!data:)([^\s)'"]{1,2048}))\s*\)/gi;
+const EXTRACT_TAG_ATTR_RE = /<(link|script|img|source)\b[^>]*?\b(?:href|src)\s*=\s*(?:"(?!data:)([^"\r\n]{1,2048})"|'(?!data:)([^'\r\n]{1,2048})'|(?!data:)([^\s>"']{1,2048}))/gi;
 
 /**
  * 从 CSS 或前端正则 HTML/替换模板中提取所有外部 http(s) 资源并分类为 image / font / script
@@ -188,21 +187,21 @@ export function extractExternalAssets(rawText, { includeImages = true, includeFo
     };
 
     // 1. @import "..." / @import url(...)（零回溯跳过 data: Base64 大串并限制合法 URL 长度）
-    const importRe = /@import\s+(?:url\(\s*)?(?:"(?!data:)([^"\r\n]{1,2048})"|'(?!data:)([^'\r\n]{1,2048})'|(?!data:)([^\s)'";]{1,2048}))\s*\)?/gi;
+    EXTRACT_IMPORT_RE.lastIndex = 0;
     let m;
-    while ((m = importRe.exec(stripped)) !== null) {
+    while ((m = EXTRACT_IMPORT_RE.exec(stripped)) !== null) {
         record(m[1] || m[2] || m[3], 'font');
     }
 
     // 2. CSS url(...)（直接忽略内嵌 data:image/... 百万字符 Base64，避免大字符串拷贝卡死主线程）
-    const cssUrlRe = /url\(\s*(?:"(?!data:)([^"\r\n]{1,2048})"|'(?!data:)([^'\r\n]{1,2048})'|(?!data:)([^\s)'"]{1,2048}))\s*\)/gi;
-    while ((m = cssUrlRe.exec(stripped)) !== null) {
+    EXTRACT_CSS_URL_RE.lastIndex = 0;
+    while ((m = EXTRACT_CSS_URL_RE.exec(stripped)) !== null) {
         record(m[1] || m[2] || m[3], '');
     }
 
     // 3. HTML <link href="..."> / <script src="..."> / <img src="...">
-    const tagAttrRe = /<(link|script|img|source)\b[^>]*?\b(?:href|src)\s*=\s*(?:"(?!data:)([^"\r\n]{1,2048})"|'(?!data:)([^'\r\n]{1,2048})'|(?!data:)([^\s>"']{1,2048}))/gi;
-    while ((m = tagAttrRe.exec(stripped)) !== null) {
+    EXTRACT_TAG_ATTR_RE.lastIndex = 0;
+    while ((m = EXTRACT_TAG_ATTR_RE.exec(stripped)) !== null) {
         const tag = m[1].toLowerCase();
         const url = m[2] || m[3] || m[4];
         const hint = tag === 'link' ? 'font' : tag === 'script' ? 'script' : 'image';

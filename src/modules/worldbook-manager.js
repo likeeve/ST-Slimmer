@@ -11,7 +11,6 @@ import {
     byteLength,
     escapeHtml,
     fnv1aHash,
-    getArchiveCacheEpoch,
     getSTContext,
     notify,
     resumeNativeFileInput,
@@ -19,6 +18,7 @@ import {
     safeImport,
     sanitizeFileName,
 } from '../core/context.js';
+import { deleteScanSnapshot, readScanSnapshot, writeScanSnapshot } from '../core/scan-store.js';
 import { getSettings } from '../core/settings.js';
 import {
     GENERIC_ASSET_SKELETONS,
@@ -62,11 +62,170 @@ async function refreshWorldInfoList(wiMod) {
     return mod;
 }
 
+const WORLD_SNAPSHOT_KEY = 'worldbooks_v1';
 let unshallowInFlight = null;
 const unshallowAvatarPromises = new Map();
 let cachedWorldScan = null;
-let cachedWorldScanEpoch = -1;
-let cachedWorldBindingSig = '';
+
+function buildWorldSeriesGroups(items) {
+    const bySeries = new Map();
+    for (const it of items) {
+        if (it.systemLocked) continue;
+        const sk = extractAssetSeriesKey(it.name);
+        if (!sk || sk.length < 2 || GENERIC_ASSET_SKELETONS.has(sk)) continue;
+        if (!bySeries.has(sk)) bySeries.set(sk, []);
+        bySeries.get(sk).push(it);
+    }
+    const sameSeriesGroups = [];
+    for (const [sk, groupItems] of bySeries) {
+        if (groupItems.length < 2) continue;
+        const sorted = [...groupItems].sort((a, b) => (
+            Number(Boolean(b.inUse)) - Number(Boolean(a.inUse))
+            || b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' })
+        ));
+        sameSeriesGroups.push({
+            id: `wb_grp_${sk}`,
+            title: extractSeriesDisplayName(sorted[0].name),
+            members: sorted,
+        });
+    }
+    sameSeriesGroups.sort((a, b) => b.members.length - a.members.length || a.title.localeCompare(b.title));
+    return sameSeriesGroups;
+}
+
+function persistWorldSnapshot() {
+    if (!cachedWorldScan) return;
+    writeScanSnapshot(WORLD_SNAPSHOT_KEY, {
+        items: cachedWorldScan.items,
+    }).catch(() => {});
+}
+
+async function pruneWorldSnapshotByNames(deletedNames = []) {
+    const delSet = new Set((Array.isArray(deletedNames) ? deletedNames : []).filter(Boolean));
+    if (!delSet.size) return;
+    if (!cachedWorldScan) {
+        const snap = await readScanSnapshot(WORLD_SNAPSHOT_KEY);
+        if (snap?.data && Array.isArray(snap.data.items)) {
+            cachedWorldScan = { items: snap.data.items, sameSeriesGroups: [] };
+        }
+    }
+    if (!cachedWorldScan) return;
+    cachedWorldScan.items = cachedWorldScan.items.filter(it => !delSet.has(it.name));
+    cachedWorldScan.sameSeriesGroups = buildWorldSeriesGroups(cachedWorldScan.items);
+    persistWorldSnapshot();
+}
+
+/**
+ * 零网络请求从 IndexedDB 水合世界书快照，并与内存中的世界书清单、全局/人设/当前会话绑定实时对齐
+ */
+async function hydrateAndReconcileWorldScan() {
+    if (!cachedWorldScan) {
+        const snap = await readScanSnapshot(WORLD_SNAPSHOT_KEY);
+        if (!snap?.data || !Array.isArray(snap.data.items)) return false;
+        cachedWorldScan = {
+            items: snap.data.items,
+            sameSeriesGroups: [],
+        };
+    }
+
+    const wiMod = await getWorldInfoModule();
+    const liveNamesArr = Array.isArray(wiMod?.world_names) && wiMod.world_names.length > 0
+        ? wiMod.world_names.filter(Boolean)
+        : readDomWorldNames();
+    if (!liveNamesArr.length) {
+        cachedWorldScan.sameSeriesGroups = buildWorldSeriesGroups(cachedWorldScan.items);
+        return true;
+    }
+
+    const liveChars = Array.isArray(getSTContext()?.characters) ? getSTContext().characters : [];
+    const oldById = new Map(cachedWorldScan.items.map(it => [it.name, it]));
+    const hasNewBook = liveNamesArr.some(n => !oldById.has(n));
+    const hasShallowChars = liveChars.some(c => c?.shallow === true);
+
+    // 若出现了快照中未记录的新世界书且存在未展开的懒加载角色，自动补齐浅加载角色数据，杜绝将新卡绑定的世界书误标为「未绑定」
+    const didPreloadShallow = Boolean(hasNewBook && hasShallowChars);
+    const bindingIndex = await buildWorldbookBindingIndex({ preloadShallow: didPreloadShallow });
+    const postChars = Array.isArray(getSTContext()?.characters) ? getSTContext().characters : liveChars;
+    const shallowAvatars = new Set(postChars.filter(c => c?.avatar && c.shallow === true).map(c => c.avatar));
+    const survivingAvatars = new Set(postChars.map(c => c?.avatar).filter(Boolean));
+    const hasLiveCharLore = Array.isArray(wiMod?.world_info?.charLore);
+
+    const liveSet = new Set(liveNamesArr);
+    const nextItems = [];
+    let mutated = false;
+
+    for (const name of liveSet) {
+        const liveInfo = bindingIndex.get(name);
+        const prev = oldById.get(name);
+        if (prev && liveInfo) {
+            // 仅对仍处于 shallow 懒加载的角色保留上次深扫捕到的绑定；已载入内存的角色以实时绑定为准，确保解绑/改绑后立即解锁
+            const mergedMain = new Map();
+            const mergedExtra = new Map();
+            for (const c of (prev._mainChars || [])) {
+                if (shallowAvatars.has(c.avatar)) mergedMain.set(c.avatar, c);
+            }
+            for (const c of liveInfo.mainChars) mergedMain.set(c.avatar, c);
+            if (!hasLiveCharLore) {
+                for (const c of (prev._extraChars || [])) {
+                    if (survivingAvatars.has(c.avatar)) mergedExtra.set(c.avatar, c);
+                }
+            }
+            for (const c of liveInfo.extraChars) mergedExtra.set(c.avatar, c);
+
+            const combinedInfo = {
+                name,
+                isGlobal: liveInfo.isGlobal,
+                isChatBound: liveInfo.isChatBound,
+                personas: liveInfo.personas,
+                mainChars: [...mergedMain.values()],
+                extraChars: [...mergedExtra.values()],
+            };
+            const { isDefault, hasAnyLink, badges, sub } = summarizeWorldBindingDisplay(combinedInfo);
+            const filterGroup = (combinedInfo.isGlobal || combinedInfo.personas.length) ? 'global' : (hasAnyLink ? 'linked' : 'orphan');
+            if (Boolean(prev.inUse) !== hasAnyLink
+                || prev.filterGroup !== filterGroup
+                || prev.sub !== sub
+                || (prev._mainChars?.length || 0) !== combinedInfo.mainChars.length
+                || (prev._extraChars?.length || 0) !== combinedInfo.extraChars.length) {
+                mutated = true;
+            }
+            nextItems.push({
+                id: name,
+                name,
+                sub,
+                badges,
+                inUse: hasAnyLink,
+                systemLocked: isDefault,
+                filterGroup,
+                _mainChars: combinedInfo.mainChars,
+                _extraChars: combinedInfo.extraChars,
+            });
+        } else if (liveInfo) {
+            mutated = true;
+            const { isDefault, hasAnyLink, badges, sub } = summarizeWorldBindingDisplay(liveInfo);
+            nextItems.push({
+                id: name,
+                name,
+                sub,
+                badges,
+                inUse: hasAnyLink,
+                systemLocked: isDefault,
+                filterGroup: (liveInfo.isGlobal || liveInfo.personas.length) ? 'global' : (hasAnyLink ? 'linked' : 'orphan'),
+                _mainChars: liveInfo.mainChars,
+                _extraChars: liveInfo.extraChars,
+            });
+        } else if (prev) {
+            nextItems.push(prev);
+        }
+    }
+
+    if (nextItems.length !== cachedWorldScan.items.length) mutated = true;
+    nextItems.sort((a, b) => Number(a.inUse) - Number(b.inUse) || a.name.localeCompare(b.name));
+    cachedWorldScan.items = nextItems;
+    cachedWorldScan.sameSeriesGroups = buildWorldSeriesGroups(nextItems);
+    if (mutated) persistWorldSnapshot();
+    return true;
+}
 
 export function readDomWorldNames() {
     if (typeof document === 'undefined') return [];
@@ -77,15 +236,6 @@ export function readDomWorldNames() {
         if (val && val !== 'None' && val !== '— None —' && !names.includes(val)) names.push(val);
     });
     return names;
-}
-
-function computeLiveWorldBindingSig() {
-    const ctx = getSTContext();
-    const domNames = readDomWorldNames().join('\0');
-    const chatW = String(ctx?.chatMetadata?.world_info || '');
-    const pLore = String(ctx?.powerUserSettings?.persona_description_lorebook || '');
-    const curCharW = String(ctx?.characters?.[ctx?.characterId]?.data?.extensions?.world || '');
-    return `${domNames}@@${chatW}@@${pLore}@@${curCharW}`;
 }
 
 async function fetchCharacterFullOnce(avatar) {
@@ -239,6 +389,7 @@ export async function deleteWorldbooksBatch(names) {
     if (list.length === 1) {
         try {
             await deleteWorldbookByName(list[0]);
+            await pruneWorldSnapshotByNames([list[0]]);
             await refreshWorldInfoList();
             return { okCount: 1, failed: [] };
         } catch (err) {
@@ -287,7 +438,8 @@ export async function deleteWorldbooksBatch(names) {
     if (settingsTouched) {
         try { ctx?.saveSettingsDebounced?.(); } catch {}
     }
-    cachedWorldScan = null;
+    const deletedOk = list.filter(n => !failed.includes(n));
+    await pruneWorldSnapshotByNames(deletedOk);
     await refreshWorldInfoList(wiMod);
     return { okCount, failed };
 }
@@ -698,6 +850,8 @@ export async function renderWorldbookCleanupView(bodyEl, footerEl, { onClose, fo
                 inUse: hasAnyLink,
                 systemLocked: isDefault,
                 filterGroup: (info.isGlobal || info.personas.length) ? 'global' : (hasAnyLink ? 'linked' : 'orphan'),
+                _mainChars: info.mainChars,
+                _extraChars: info.extraChars,
             });
             processed++;
             if (processed % 25 === 0) {
@@ -707,35 +861,11 @@ export async function renderWorldbookCleanupView(bodyEl, footerEl, { onClose, fo
         }
 
         items.sort((a, b) => Number(a.inUse) - Number(b.inUse) || a.name.localeCompare(b.name));
-
-        const bySeries = new Map();
-        for (const it of items) {
-            if (it.systemLocked) continue;
-            const sk = extractAssetSeriesKey(it.name);
-            if (!sk || sk.length < 2 || GENERIC_ASSET_SKELETONS.has(sk)) continue;
-            if (!bySeries.has(sk)) bySeries.set(sk, []);
-            bySeries.get(sk).push(it);
-            await yieldIfNeeded();
-        }
-        const sameSeriesGroups = [];
-        for (const [sk, groupItems] of bySeries) {
-            if (groupItems.length < 2) continue;
-            const sorted = [...groupItems].sort((a, b) => (
-                Number(Boolean(b.inUse)) - Number(Boolean(a.inUse))
-                || b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' })
-            ));
-            sameSeriesGroups.push({
-                id: `wb_grp_${sk}`,
-                title: extractSeriesDisplayName(sorted[0].name),
-                members: sorted,
-            });
-        }
-        sameSeriesGroups.sort((a, b) => b.members.length - a.members.length || a.title.localeCompare(b.title));
+        const sameSeriesGroups = buildWorldSeriesGroups(items);
 
         if (!shouldAbort()) {
             cachedWorldScan = { items, sameSeriesGroups };
-            cachedWorldScanEpoch = getArchiveCacheEpoch();
-            cachedWorldBindingSig = computeLiveWorldBindingSig();
+            persistWorldSnapshot();
             renderScannedList();
         }
     };
@@ -795,8 +925,8 @@ export async function renderWorldbookCleanupView(bodyEl, footerEl, { onClose, fo
                         isImport: false,
                     });
                     if (changed) {
-                        cachedWorldScan = null;
-                        await renderWorldbookCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
+                        await hydrateAndReconcileWorldScan();
+                        renderScannedList();
                     }
                 } finally {
                     mergeBtn.disabled = false;
@@ -815,25 +945,22 @@ export async function renderWorldbookCleanupView(bodyEl, footerEl, { onClose, fo
             ],
             items,
             onClose,
-            onReload: () => {
-                cachedWorldScan = null;
-                return renderWorldbookCleanupView(bodyEl, footerEl, { onClose, forceScan: true });
-            },
+            onReload: () => renderWorldbookCleanupView(bodyEl, footerEl, { onClose, forceScan: false }),
             onDelete: async (selectedNames) => {
                 const { okCount, failed } = await deleteWorldbooksBatch(selectedNames);
-                cachedWorldScan = null;
                 if (failed.length > 0) notify('warning', `已清理 ${okCount} 本世界书，${failed.length} 本删除失败（详见控制台）`);
                 else notify('success', `已清理 ${okCount} 本世界书`);
             },
         });
     };
 
-    const cacheValid = cachedWorldScan
-        && cachedWorldScanEpoch === getArchiveCacheEpoch()
-        && cachedWorldBindingSig === computeLiveWorldBindingSig();
-    if (cacheValid && !forceScan) {
-        renderScannedList();
-        return () => {};
+    if (!forceScan) {
+        const hasSnap = await hydrateAndReconcileWorldScan();
+        if (!bodyEl.isConnected) return () => {};
+        if (hasSnap && cachedWorldScan) {
+            renderScannedList();
+            return () => {};
+        }
     }
 
     const domCnt = readDomWorldNames().length;
@@ -1337,21 +1464,31 @@ export async function processWorldImport(input, file) {
         bindingIndex = await buildWorldbookBindingIndex({ preloadShallow: false });
     } catch {}
 
+    const candidateMembers = candidates.map((c) => {
+        const bInfo = bindingIndex?.get(c.name);
+        const disp = bInfo ? summarizeWorldBindingDisplay(bInfo) : null;
+        return {
+            sim: c.sim,
+            meta: buildWorldClusterMemberMeta(c.name, c.data, {
+                inUse: Boolean(disp?.hasAnyLink),
+                bindBadges: disp?.badges || [],
+                bindSub: disp?.sub || '',
+            }),
+        };
+    });
+    candidateMembers.sort((a, b) => (
+        Number(Boolean(b.meta.inUse)) - Number(Boolean(a.meta.inUse))
+        || b.sim.score - a.sim.score
+        || b.meta.name.localeCompare(a.meta.name, undefined, { numeric: true, sensitivity: 'base' })
+    ));
+
     const cluster = {
         id: 'import_world_cluster',
         title: extractSeriesDisplayName(newName),
-        reason: candidates[0].sim.reason,
+        reason: candidateMembers[0].sim.reason,
         members: [
             buildWorldClusterMemberMeta(newName, newBookData, { isIncoming: true, id: '__incoming__' }),
-            ...candidates.map((c) => {
-                const bInfo = bindingIndex?.get(c.name);
-                const disp = bInfo ? summarizeWorldBindingDisplay(bInfo) : null;
-                return buildWorldClusterMemberMeta(c.name, c.data, {
-                    inUse: Boolean(disp?.hasAnyLink),
-                    bindBadges: disp?.badges || [],
-                    bindSub: disp?.sub || '',
-                });
-            }),
+            ...candidateMembers.map(cm => cm.meta),
         ],
     };
 
@@ -1364,5 +1501,6 @@ export async function processWorldImport(input, file) {
     input.value = '';
     if (res?.handled) {
         cachedWorldScan = null;
+        await hydrateAndReconcileWorldScan().catch(() => deleteScanSnapshot(WORLD_SNAPSHOT_KEY));
     }
 }

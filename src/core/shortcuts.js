@@ -1,8 +1,8 @@
 /**
- * 快捷回复栏 (#qr--bar) 原生跟随按钮 + 旧版 QuickReply 兼容 + 魔棒菜单 + /slimmer 斜杠命令 + 原生面板微图标
+ * 快捷回复栏 (#qr--bar) 原生跟随按钮 + QR助手 (qr-assistant) 注册联动 + 旧版 QuickReply 兼容 + 魔棒菜单 + /slimmer 斜杠命令 + 原生面板微图标
  */
 
-import { getActiveChatTarget, getSTContext, notify, safeAsync, safeImport } from './context.js';
+import { EXTENSION_DISPLAY_NAME, getActiveChatTarget, getSTContext, notify, safeAsync, safeImport } from './context.js';
 import { getEffectiveChatSlimConfig, getSettings } from './settings.js';
 
 const NATIVE_QR_SET_NAME = 'ST-Slimmer';
@@ -11,29 +11,32 @@ const STS_QR_COMBINED_WRAP_ATTR = 'data-sts-qr-combined-wrap';
 const STS_QR_GROUP_ID = 'sts-qr-buttons';
 const QUICK_ACTION_SPECS = [
     {
+        id: 'sts-qr-btn-manage',
         cmd: '/slimmer',
         label: '聊天管理',
         title: '打开酒馆瘦身总控台与全馆聊天管理',
         chatOnly: false,
     },
     {
+        id: 'sts-qr-btn-slim',
         cmd: '/slimmer chat',
         label: '瘦身',
         title: '当前会话瘦身',
         chatOnly: true,
     },
     {
+        id: 'sts-qr-btn-txt',
         cmd: '/slimmer txt',
         label: '导出TXT',
         title: '导出纯净小说 TXT',
         chatOnly: true,
     },
 ];
+const STS_QR_BTN_IDS = new Set(QUICK_ACTION_SPECS.map(spec => spec.id));
 
 let registeredHandlers = {};
 let lazyDrawerSyncBound = false;
 let postReadyRetryTimer = null;
-let hotkeyBound = false;
 let slashRegistered = false;
 let qrSyncInFlight = null;
 let qrWaitTimer = null;
@@ -269,8 +272,11 @@ function bindQuickActionEvents() {
 
     const resolveTargetQuickButton = (event) => {
         const t = event.target;
-        if (!qrGroupEl || !(t instanceof Element) || !qrGroupEl.contains(t)) return null;
-        return t.closest('[data-sts-quick-command]');
+        if (!(t instanceof Element)) return null;
+        const btn = t.closest('[data-sts-quick-command]');
+        if (!btn) return null;
+        const group = qrGroupEl?.isConnected ? qrGroupEl : document.getElementById(STS_QR_GROUP_ID);
+        return group?.contains(btn) ? btn : null;
     };
 
     // 对齐酒馆助手 @pointerdown.prevent：点击快捷栏按钮时不抢夺聊天输入框焦点，避免手机端软键盘闪退
@@ -395,7 +401,66 @@ function syncPopoutHostObserver(active) {
     popoutHostObserver.observe(document.body, { childList: true, subtree: false });
 }
 
+/**
+ * 对接「QR助手 (qr-assistant)」开放第三方按钮注册表 window.qrAssistantExtensionApi：
+ * 注册三个快捷按钮的 dom_id / group_name / button_name，让开启 QR助手的用户可在小火箭菜单与白名单管理中正常使用本插件按钮。
+ */
+function syncQrAssistantRegistry(enabled, slimLabel = '瘦身') {
+    const win = globalThis.window || globalThis;
+    if (!win) return;
+    if (!enabled) {
+        if (Array.isArray(win.qrAssistantExtensionApi)) {
+            const api = win.qrAssistantExtensionApi;
+            for (let i = api.length - 1; i >= 0; i--) {
+                if (STS_QR_BTN_IDS.has(api[i]?.dom_id)) api.splice(i, 1);
+            }
+        }
+        return;
+    }
+    if (!Array.isArray(win.qrAssistantExtensionApi)) {
+        win.qrAssistantExtensionApi = [];
+    }
+    const api = win.qrAssistantExtensionApi;
+    for (const spec of QUICK_ACTION_SPECS) {
+        const buttonName = spec.cmd === '/slimmer chat' ? slimLabel : spec.label;
+        const existing = api.find(item => item?.dom_id === spec.id);
+        if (existing) {
+            existing.group_name = EXTENSION_DISPLAY_NAME;
+            existing.button_name = buttonName;
+        } else {
+            api.push({
+                dom_id: spec.id,
+                group_name: EXTENSION_DISPLAY_NAME,
+                button_name: buttonName,
+            });
+        }
+    }
+}
+
+/**
+ * 若「QR助手」当前处于启用态，在按钮刚插入 DOM 时即同步预标其显隐类，避免等待其 200ms 防抖观察器导致首帧闪烁
+ */
+function applyInitialQrAssistantClass(btn, domId) {
+    if (typeof document === 'undefined' || !document.body?.classList?.contains('qra-enabled')) return;
+    const qraSettings = getSTContext()?.extensionSettings?.['qr-assistant'];
+    if (qraSettings?.enabled === false) return;
+    const whitelist = Array.isArray(qraSettings?.whitelist) ? qraSettings.whitelist : [];
+    btn.classList.add(whitelist.includes(domId) ? 'qrq-whitelisted-original' : 'qrq-hidden-by-plugin');
+}
+
+function notifyQrAssistantRefresh() {
+    const qrm = (globalThis.window || globalThis)?.quickReplyMenu;
+    if (!qrm) return;
+    try {
+        qrm.applyWhitelistDOMChanges?.();
+        if (typeof document !== 'undefined' && document.getElementById('qrq-non-whitelisted-list')) {
+            qrm.populateWhitelistManagementUI?.();
+        }
+    } catch {}
+}
+
 function unmountQuickInputActions() {
+    syncQrAssistantRegistry(false);
     if (typeof document === 'undefined') return;
     syncPopoutHostObserver(false);
     if (sendFormObserver) {
@@ -404,6 +469,7 @@ function unmountQuickInputActions() {
         observedSendFormEl = null;
     }
     const group = document.getElementById(STS_QR_GROUP_ID) || qrGroupEl;
+    const hadGroup = Boolean(group);
     const parent = group?.parentElement;
     group?.remove();
     qrGroupEl = null;
@@ -413,6 +479,7 @@ function unmountQuickInputActions() {
     document.querySelectorAll(`div[id="qr--bar"].${STS_QR_BAR_FALLBACK_CLASS}`).forEach((bar) => {
         if (bar.children.length === 0) bar.remove();
     });
+    if (hadGroup) notifyQrAssistantRefresh();
 }
 
 /**
@@ -429,7 +496,7 @@ function resolveQrButtonDestination(existingGroup = null) {
     const popoutBody = isEnabled && isPopout
         ? document.querySelector('#qr--popout > .qr--body')
         : null;
-    syncPopoutHostObserver(Boolean(popoutBody));
+    syncPopoutHostObserver(Boolean(isEnabled && isPopout));
 
     if (popoutBody) {
         qrRoot = popoutBody;
@@ -488,11 +555,13 @@ function resolveQrButtonDestination(existingGroup = null) {
 
 function createQrActionButton(spec) {
     const btn = document.createElement('div');
+    btn.id = spec.id;
     btn.className = 'qr--button menu_button interactable sts-qr-btn';
     btn.setAttribute('role', 'button');
     btn.tabIndex = 0;
     btn.dataset.stsQuickCommand = spec.cmd;
     btn.title = spec.title;
+    applyInitialQrAssistantClass(btn, spec.id);
 
     const label = document.createElement('div');
     label.className = 'qr--button-label';
@@ -511,27 +580,35 @@ function mountQuickInputActions() {
         return;
     }
 
-    ensureSendFormQrObserver();
-    bindQuickActionEvents();
-
-    let group = document.getElementById(STS_QR_GROUP_ID) || qrGroupEl;
-    const destination = resolveQrButtonDestination(group);
-    if (!destination) return;
-
-    if (!group) {
-        group = document.createElement('div');
-        group.id = STS_QR_GROUP_ID;
-        group.className = 'qr--buttons sts-qr-buttons';
-    }
-    qrGroupEl = group;
-    if (group.parentElement !== destination) {
-        destination.appendChild(group);
-    }
-
     const active = getActiveChatTarget();
     const inChat = Boolean(active);
     const eff = active ? getEffectiveChatSlimConfig(active.profileKey) : null;
     const autoEnabled = Boolean(eff?.autoEnabled);
+    const slimLabel = autoEnabled ? '瘦身 · 自动' : '瘦身';
+    syncQrAssistantRegistry(true, slimLabel);
+
+    ensureSendFormQrObserver();
+    bindQuickActionEvents();
+
+    let group = document.getElementById(STS_QR_GROUP_ID) || qrGroupEl;
+    const prevParent = group?.parentElement || null;
+    const destination = resolveQrButtonDestination(group);
+    if (!destination) return;
+
+    let structureChanged = false;
+    if (!group) {
+        group = document.createElement('div');
+        group.id = STS_QR_GROUP_ID;
+        group.className = 'qr--buttons sts-qr-buttons';
+        structureChanged = true;
+    }
+    qrGroupEl = group;
+    if (group.parentElement !== destination) {
+        destination.appendChild(group);
+        structureChanged = true;
+    } else if (prevParent !== destination) {
+        structureChanged = true;
+    }
 
     const visibleSpecs = QUICK_ACTION_SPECS.filter(spec => (spec.chatOnly ? inChat : !inChat));
     const modeKey = inChat ? 'chat' : 'home';
@@ -539,12 +616,13 @@ function mountQuickInputActions() {
     if (group.dataset.stsMode !== modeKey || group.children.length !== visibleSpecs.length) {
         group.replaceChildren(...visibleSpecs.map(spec => createQrActionButton(spec)));
         group.dataset.stsMode = modeKey;
+        structureChanged = true;
     }
 
     for (const spec of visibleSpecs) {
         const button = [...group.children].find(el => el.dataset?.stsQuickCommand === spec.cmd);
         if (!button) continue;
-        const nextLabel = spec.cmd === '/slimmer chat' && autoEnabled ? '瘦身 · 自动' : spec.label;
+        const nextLabel = spec.cmd === '/slimmer chat' ? slimLabel : spec.label;
         const nextTitle = spec.cmd === '/slimmer chat' && autoEnabled
             ? `当前会话瘦身（自动滑动裁剪已开启：保留最近 ${eff.keepFloors} 楼）`
             : spec.title;
@@ -552,6 +630,8 @@ function mountQuickInputActions() {
         if (labelEl.textContent !== nextLabel) labelEl.textContent = nextLabel;
         if (button.title !== nextTitle) button.title = nextTitle;
     }
+
+    if (structureChanged) notifyQrAssistantRefresh();
 }
 
 /** 迁移旧版自动创建的快捷回复；保留集合和用户自行加入的脚本。 */
@@ -565,6 +645,8 @@ async function syncNativeQuickReplySet(force = false) {
                 qrWaitTimer = null;
                 syncNativeQuickReplySet(false).catch(() => {});
             }, qrWaitAttempts * 800);
+        } else if (qrWaitAttempts >= 4) {
+            legacyQrMigrated = true;
         }
         return;
     }
@@ -786,41 +868,6 @@ export function syncContextualMicroButtons() {
     });
 }
 
-function matchHotkeyString(event, hotkeySpec) {
-    if (!hotkeySpec) return false;
-    const parts = hotkeySpec.toLowerCase().split('+').map(s => s.trim()).filter(Boolean);
-    if (!parts.length) return false;
-    const needAlt = parts.includes('alt') || parts.includes('option');
-    const needCtrl = parts.includes('ctrl') || parts.includes('control');
-    const needShift = parts.includes('shift');
-    const needMeta = parts.some(p => ['meta', 'cmd', 'command', 'win'].includes(p));
-    if (event.altKey !== needAlt || event.ctrlKey !== needCtrl || event.shiftKey !== needShift || event.metaKey !== needMeta) return false;
-    const mainKey = parts.find(p => !['alt', 'option', 'ctrl', 'control', 'shift', 'meta', 'cmd', 'command', 'win'].includes(p));
-    if (!mainKey) return false;
-    const code = event.code?.toLowerCase() || '';
-    return code === mainKey || code === `key${mainKey}` || code === `digit${mainKey}` || event.key?.toLowerCase() === mainKey;
-}
-
-/**
- * 将键盘事件格式化为快捷键字符串（供设置面板「按键录制」使用），如 Alt+S
- */
-export function formatHotkeyFromEvent(e) {
-    if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return '';
-    const parts = [];
-    if (e.ctrlKey) parts.push('Ctrl');
-    if (e.altKey) parts.push('Alt');
-    if (e.shiftKey) parts.push('Shift');
-    if (e.metaKey) parts.push('Meta');
-    let main = '';
-    if (/^Key[A-Z]$/.test(e.code)) main = e.code.slice(3);
-    else if (/^Digit\d$/.test(e.code)) main = e.code.slice(5);
-    else if (/^F\d{1,2}$/.test(e.code)) main = e.code;
-    else main = e.key?.length === 1 ? e.key.toUpperCase() : (e.key || '');
-    if (!main) return '';
-    parts.push(main);
-    return parts.join('+');
-}
-
 export function initShortcutsAndMicroButtons(handlers) {
     registeredHandlers = handlers || {};
     bindQrEnableWatchOnce();
@@ -828,27 +875,4 @@ export function initShortcutsAndMicroButtons(handlers) {
     registerSlashCommands();
     refreshQuickInputBarButtons(false);
     syncContextualMicroButtons();
-
-    if (hotkeyBound) return;
-    hotkeyBound = true;
-    document.addEventListener('keydown', (e) => {
-        if (e.repeat || e.isComposing) return;
-        const settings = getSettings();
-        if (!settings.hotkeyChatSlim && !settings.hotkeyTxtExport) return;
-        const el = document.activeElement;
-        if (el?.dataset?.stsHotkeyInput) return;
-        const tag = el?.tagName;
-        const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable;
-        if (typing && !e.altKey && !e.ctrlKey && !e.metaKey) return;
-        if (document.querySelector('.sts-modal-overlay')) return;
-
-        if (settings.hotkeyChatSlim && matchHotkeyString(e, settings.hotkeyChatSlim)) {
-            e.preventDefault();
-            if (getActiveChatTarget()) registeredHandlers.openCurrentChatSlim?.();
-            else registeredHandlers.openDashboard?.('chats');
-        } else if (settings.hotkeyTxtExport && matchHotkeyString(e, settings.hotkeyTxtExport)) {
-            e.preventDefault();
-            dispatchSlimmerCommand('txt');
-        }
-    });
 }
