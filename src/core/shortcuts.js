@@ -3,36 +3,20 @@
  */
 
 import { EXTENSION_DISPLAY_NAME, getActiveChatTarget, getSTContext, notify, safeAsync, safeImport } from './context.js';
-import { getEffectiveChatSlimConfig, getSettings } from './settings.js';
+import { getSettings } from './settings.js';
 
 const NATIVE_QR_SET_NAME = 'ST-Slimmer';
 const STS_QR_BAR_FALLBACK_CLASS = 'sts-qr-bar';
 const STS_QR_COMBINED_WRAP_ATTR = 'data-sts-qr-combined-wrap';
 const STS_QR_GROUP_ID = 'sts-qr-buttons';
-const QUICK_ACTION_SPECS = [
-    {
-        id: 'sts-qr-btn-manage',
-        cmd: '/slimmer',
-        label: '聊天管理',
-        title: '打开酒馆瘦身总控台与全馆聊天管理',
-        chatOnly: false,
-    },
-    {
-        id: 'sts-qr-btn-slim',
-        cmd: '/slimmer chat',
-        label: '瘦身',
-        title: '当前会话瘦身',
-        chatOnly: true,
-    },
-    {
-        id: 'sts-qr-btn-txt',
-        cmd: '/slimmer txt',
-        label: '导出TXT',
-        title: '导出纯净小说 TXT',
-        chatOnly: true,
-    },
-];
-const STS_QR_BTN_IDS = new Set(QUICK_ACTION_SPECS.map(spec => spec.id));
+const DASHBOARD_QR = {
+    id: 'sts-qr-btn-manage',
+    cmd: '/slimmer',
+    label: '总控台',
+    title: '打开酒馆瘦身管家总控台',
+};
+const RETIRED_QR_IDS = new Set(['sts-qr-btn-slim', 'sts-qr-btn-txt']);
+const LEGACY_QR_COMMANDS = new Set(['/slimmer', '/slimmer chat', '/slimmer txt']);
 
 let registeredHandlers = {};
 let lazyDrawerSyncBound = false;
@@ -257,7 +241,7 @@ function bindQuickActionEvents() {
 
     const triggerQuickButton = safeAsync(async (event, button) => {
         const command = button.dataset.stsQuickCommand;
-        if (!QUICK_ACTION_SPECS.some(spec => spec.cmd === command)) return;
+        if (command !== DASHBOARD_QR.cmd) return;
         const now = Date.now();
         if (now - lastQuickFiredAt < 240) {
             event.preventDefault();
@@ -267,7 +251,7 @@ function bindQuickActionEvents() {
         lastQuickFiredAt = now;
         event.preventDefault();
         event.stopImmediatePropagation();
-        await dispatchSlimmerCommand(command);
+        await registeredHandlers.openDashboard?.('overview');
     }, '执行瘦身快捷指令异常');
 
     const resolveTargetQuickButton = (event) => {
@@ -403,37 +387,27 @@ function syncPopoutHostObserver(active) {
 
 /**
  * 对接「QR助手 (qr-assistant)」开放第三方按钮注册表 window.qrAssistantExtensionApi：
- * 注册三个快捷按钮的 dom_id / group_name / button_name，让开启 QR助手的用户可在小火箭菜单与白名单管理中正常使用本插件按钮。
+ * 白名单以 dom_id 为键，沿用原聊天管理按钮的 ID。
  */
-function syncQrAssistantRegistry(enabled, slimLabel = '瘦身') {
+function syncQrAssistantRegistry(enabled) {
     const win = globalThis.window || globalThis;
-    if (!win) return;
-    if (!enabled) {
-        if (Array.isArray(win.qrAssistantExtensionApi)) {
-            const api = win.qrAssistantExtensionApi;
-            for (let i = api.length - 1; i >= 0; i--) {
-                if (STS_QR_BTN_IDS.has(api[i]?.dom_id)) api.splice(i, 1);
-            }
-        }
-        return;
-    }
     if (!Array.isArray(win.qrAssistantExtensionApi)) {
+        if (!enabled) return;
         win.qrAssistantExtensionApi = [];
     }
     const api = win.qrAssistantExtensionApi;
-    for (const spec of QUICK_ACTION_SPECS) {
-        const buttonName = spec.cmd === '/slimmer chat' ? slimLabel : spec.label;
-        const existing = api.find(item => item?.dom_id === spec.id);
-        if (existing) {
-            existing.group_name = EXTENSION_DISPLAY_NAME;
-            existing.button_name = buttonName;
-        } else {
-            api.push({
-                dom_id: spec.id,
-                group_name: EXTENSION_DISPLAY_NAME,
-                button_name: buttonName,
-            });
-        }
+    let current;
+    for (let i = api.length - 1; i >= 0; i--) {
+        const id = api[i]?.dom_id;
+        if (id === DASHBOARD_QR.id && enabled && !current) current = api[i];
+        else if (id === DASHBOARD_QR.id || RETIRED_QR_IDS.has(id)) api.splice(i, 1);
+    }
+    if (!enabled) return;
+    if (!current) {
+        api.push({ dom_id: DASHBOARD_QR.id, group_name: EXTENSION_DISPLAY_NAME, button_name: DASHBOARD_QR.label });
+    } else {
+        current.group_name = EXTENSION_DISPLAY_NAME;
+        current.button_name = DASHBOARD_QR.label;
     }
 }
 
@@ -580,12 +554,7 @@ function mountQuickInputActions() {
         return;
     }
 
-    const active = getActiveChatTarget();
-    const inChat = Boolean(active);
-    const eff = active ? getEffectiveChatSlimConfig(active.profileKey) : null;
-    const autoEnabled = Boolean(eff?.autoEnabled);
-    const slimLabel = autoEnabled ? '瘦身 · 自动' : '瘦身';
-    syncQrAssistantRegistry(true, slimLabel);
+    syncQrAssistantRegistry(true);
 
     ensureSendFormQrObserver();
     bindQuickActionEvents();
@@ -610,25 +579,12 @@ function mountQuickInputActions() {
         structureChanged = true;
     }
 
-    const visibleSpecs = QUICK_ACTION_SPECS.filter(spec => (spec.chatOnly ? inChat : !inChat));
-    const modeKey = inChat ? 'chat' : 'home';
-
-    if (group.dataset.stsMode !== modeKey || group.children.length !== visibleSpecs.length) {
-        group.replaceChildren(...visibleSpecs.map(spec => createQrActionButton(spec)));
-        group.dataset.stsMode = modeKey;
+    const button = group.firstElementChild;
+    if (group.children.length !== 1 || button.id !== DASHBOARD_QR.id
+        || button.dataset.stsQuickCommand !== DASHBOARD_QR.cmd
+        || button.querySelector('.qr--button-label')?.textContent !== DASHBOARD_QR.label) {
+        group.replaceChildren(createQrActionButton(DASHBOARD_QR));
         structureChanged = true;
-    }
-
-    for (const spec of visibleSpecs) {
-        const button = [...group.children].find(el => el.dataset?.stsQuickCommand === spec.cmd);
-        if (!button) continue;
-        const nextLabel = spec.cmd === '/slimmer chat' ? slimLabel : spec.label;
-        const nextTitle = spec.cmd === '/slimmer chat' && autoEnabled
-            ? `当前会话瘦身（自动滑动裁剪已开启：保留最近 ${eff.keepFloors} 楼）`
-            : spec.title;
-        const labelEl = button.querySelector('.qr--button-label') || button;
-        if (labelEl.textContent !== nextLabel) labelEl.textContent = nextLabel;
-        if (button.title !== nextTitle) button.title = nextTitle;
     }
 
     if (structureChanged) notifyQrAssistantRefresh();
@@ -657,13 +613,13 @@ async function syncNativeQuickReplySet(force = false) {
     let changed = false;
     for (const qr of set.qrList) {
         bridgeNativeQrExecution(qr);
-        if (QUICK_ACTION_SPECS.some(spec => spec.cmd === String(qr.message || '').trim().toLowerCase()) && !qr.isHidden) {
+        if (LEGACY_QR_COMMANDS.has(String(qr.message || '').trim().toLowerCase()) && !qr.isHidden) {
             qr.isHidden = true;
             changed = true;
         }
     }
     if (changed) set.rerender?.();
-    const hasCustomReplies = set.qrList.some(qr => !QUICK_ACTION_SPECS.some(spec => spec.cmd === String(qr.message || '').trim().toLowerCase()));
+    const hasCustomReplies = set.qrList.some(qr => !LEGACY_QR_COMMANDS.has(String(qr.message || '').trim().toLowerCase()));
     if (!hasCustomReplies && qrApi.listGlobalSets?.().includes(NATIVE_QR_SET_NAME)) {
         qrApi.removeGlobalSet?.(NATIVE_QR_SET_NAME);
     }

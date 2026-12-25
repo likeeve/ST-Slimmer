@@ -320,7 +320,7 @@ export function closeActiveSelectPopover(restoreFocus = false) {
 
 function scheduleAllViewportsSync() {
     if (activeSelectPopover) closeActiveSelectPopover(false);
-    if (globalViewportRafId || !openOverlays.size) return;
+    if (globalViewportRafId || !openOverlays.size || typeof requestAnimationFrame !== 'function') return;
     globalViewportRafId = requestAnimationFrame(() => {
         globalViewportRafId = 0;
         for (const ov of openOverlays) {
@@ -371,7 +371,7 @@ function untrackOpenOverlay(overlay) {
     overlayCloseMap.delete(overlay);
     if (openOverlays.size === 0 && typeof window !== 'undefined') {
         if (globalViewportRafId) {
-            cancelAnimationFrame(globalViewportRafId);
+            globalThis.cancelAnimationFrame?.(globalViewportRafId);
             globalViewportRafId = 0;
         }
         document.removeEventListener('keydown', onGlobalModalKeyDown, true);
@@ -1630,6 +1630,11 @@ export function renderManualScanStandby(container, {
                 progress: prog,
                 shouldAbort: () => aborted || !stage.isConnected,
             });
+        } catch (err) {
+            if (!aborted && stage.isConnected) {
+                console.error('[ST-Slimmer] 扫描失败', err);
+                notify('error', '扫描失败，请重试：' + (err?.message || err));
+            }
         } finally {
             running = false;
             if (stage.isConnected) {

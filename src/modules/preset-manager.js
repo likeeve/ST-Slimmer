@@ -61,7 +61,7 @@ function getPresetSelectEl() {
  * 读取当前酒馆所有对话补全 (Chat Completion / OpenAI 兼容格式) 预设清单与数据
  * 兼容内存 openai.js 模块与 /api/settings/get 返回的 JSON 字符串数组格式
  */
-export async function fetchAllChatCompletionPresets() {
+export async function fetchAllChatCompletionPresets({ forceFresh = false } = {}) {
     const oaiMod = await safeImport(OPENAI_MODULE);
     const ctx = getSTContext();
     let activeName = '';
@@ -95,13 +95,16 @@ export async function fetchAllChatCompletionPresets() {
         }
     };
 
-    if (oaiMod?.openai_settings && oaiMod?.openai_setting_names) {
+    if (!forceFresh && oaiMod?.openai_settings && oaiMod?.openai_setting_names) {
         collectFromNamesAndArray(oaiMod.openai_setting_names, oaiMod.openai_settings);
     }
 
     if (!list.length) {
         try {
             const s = await apiPost('/api/settings/get', {});
+            if (forceFresh && (!Array.isArray(s?.openai_settings) || !s?.openai_setting_names)) {
+                throw new Error('酒馆未返回有效的预设列表');
+            }
             collectFromNamesAndArray(s?.openai_setting_names || {}, s?.openai_settings || []);
             if (!activeName) {
                 // /api/settings/get 返回的 settings 字段是 JSON 字符串，需要先解析
@@ -109,7 +112,9 @@ export async function fetchAllChatCompletionPresets() {
                 const savedName = stSettings?.oai_settings?.preset_settings_openai ?? stSettings?.preset_settings_openai;
                 if (savedName) activeName = String(savedName);
             }
-        } catch {}
+        } catch (err) {
+            if (forceFresh) throw err;
+        }
     }
 
     return { list, activeName };
@@ -152,11 +157,20 @@ async function syncPresetMemory(name, presetData) {
         return;
     }
 
+    const syncLiveActiveExtensions = () => {
+        const live = oaiMod?.oai_settings;
+        if (live && live.preset_settings_openai === name && presetData?.extensions && typeof presetData.extensions === 'object') {
+            live.extensions = structuredClone(presetData.extensions);
+            getSTContext()?.saveSettingsDebounced?.();
+        }
+    };
+
     if (!names || typeof names !== 'object' || !Array.isArray(arr)) return;
     if (Array.isArray(names)) {
         const existingIdx = names.indexOf(name);
         if (existingIdx !== -1) {
             arr[existingIdx] = presetData;
+            syncLiveActiveExtensions();
         } else {
             const idx = arr.length;
             arr.push(presetData);
@@ -175,11 +189,7 @@ async function syncPresetMemory(name, presetData) {
         arr[names[name]] = presetData;
         // 若改的是当前正在使用的预设，同步其扩展字段（如预设绑定正则 regex_scripts）到实时设置，
         // 否则酒馆下次保存设置/更新预设时会把已删除的绑定正则写回去
-        const live = oaiMod?.oai_settings;
-        if (live && live.preset_settings_openai === name && presetData?.extensions && typeof presetData.extensions === 'object') {
-            live.extensions = structuredClone(presetData.extensions);
-            getSTContext()?.saveSettingsDebounced?.();
-        }
+        syncLiveActiveExtensions();
         return;
     }
     const idx = arr.length;
@@ -783,7 +793,7 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
     const executeScan = async ({ progress, shouldAbort }) => {
         const yieldIfNeeded = createFrameYielder(12);
         progress.setIndeterminate('读取预设列表…');
-        const { list, activeName } = await fetchAllChatCompletionPresets();
+        const { list, activeName } = await fetchAllChatCompletionPresets({ forceFresh: forceScan });
         if (shouldAbort()) return;
 
         const items = [];
@@ -821,6 +831,7 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
             };
             persistPresetSnapshot();
             renderScannedList();
+            if (forceScan) notify('success', `已重扫 ${items.length} 个预设`);
         }
     };
 

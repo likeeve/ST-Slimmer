@@ -4,66 +4,11 @@
  * 只有当用户真正选择文件导入或点击删除角色时，才按需动态 import 对应的业务模块！
  */
 
-import { apiPost, bindFileInputInterceptor, fnv1aHash, getSTContext, isGenerating, safeAsync, safeImport } from './context.js';
+import { apiPost, bindFileInputInterceptor, getSTContext, isGenerating, safeAsync, safeImport } from './context.js';
 import { getSettings } from './settings.js';
 
 let interceptorsBound = false;
 let presetSwitchGuardTimer = null;
-
-/**
- * 启动期与切预设期的极轻量指纹前置比对：
- * 若当前「全局 + 预设 + 角色」已启用正则指纹已在 scannedRegexFingerprints 中（或当前无任何启用正则），
- * 直接在 0.05ms 内短路返回，彻底免去动态拉入 200KB+ 正则/美化/弹窗模块与全预设 JSON 解析！
- */
-function canSkipActiveRegexGuardFast() {
-    const ctx = getSTContext();
-    if (!ctx) return false;
-    const pm = ctx.getPresetManager?.('openai') || ctx.getPresetManager?.();
-    if (!pm || typeof pm.readPresetExtensionField !== 'function') return false;
-
-    let activePresetName = '';
-    if (typeof document !== 'undefined') {
-        const sel = document.getElementById('settings_preset_openai');
-        if (sel instanceof HTMLSelectElement) {
-            activePresetName = sel.options[sel.selectedIndex]?.textContent?.trim() || '';
-        }
-    }
-    if (!activePresetName) {
-        try { activePresetName = pm.getSelectedPresetName?.() || ''; } catch {}
-    }
-
-    let presetScripts = [];
-    try {
-        const raw = pm.readPresetExtensionField({ path: 'regex_scripts' });
-        if (Array.isArray(raw)) presetScripts = raw;
-    } catch {
-        return false;
-    }
-
-    const globals = Array.isArray(ctx.extensionSettings?.regex) ? ctx.extensionSettings.regex : [];
-    const charObj = (ctx.characterId != null && !ctx.groupId) ? ctx.characters?.[ctx.characterId] : null;
-    const charAvatar = charObj?.avatar || '';
-    const charScripts = Array.isArray(charObj?.data?.extensions?.regex_scripts)
-        ? charObj.data.extensions.regex_scripts
-        : [];
-
-    const scopeKey = `p:${activePresetName}|c:${charAvatar}`;
-    const parts = [scopeKey];
-    const appendEnabled = (arr) => {
-        for (const s of arr) {
-            if (!s || s.disabled) continue;
-            parts.push(`${s.id || ''}:${String(s.findRegex || '').trim()}:${String(s.replaceString || '').length}`);
-        }
-    };
-    appendEnabled(globals);
-    appendEnabled(presetScripts);
-    appendEnabled(charScripts);
-
-    if (parts.length === 1) return true; // 当前无任何启用中的正则，无需加载重型检测模块
-    const fp = `${scopeKey}#${fnv1aHash(parts.join('|'))}`;
-    const scanned = getSettings().scannedRegexFingerprints;
-    return Array.isArray(scanned) && scanned.includes(fp);
-}
 
 function scheduleLazyRegexGuard(delayMs = 2500) {
     clearTimeout(presetSwitchGuardTimer);
@@ -73,9 +18,10 @@ function scheduleLazyRegexGuard(delayMs = 2500) {
     presetSwitchGuardTimer = setTimeout(async () => {
         presetSwitchGuardTimer = null;
         if (!getSettings().silentRegexGuard || isGenerating()) return;
-        // 先用零模块依赖的同步指纹校验已检缓存：已扫过的预设直接 0 模块加载跳过！
-        if (canSkipActiveRegexGuardFast()) return;
         try {
+            const { readRegexScope } = await import('./regex-scope.js');
+            const scope = await readRegexScope();
+            if (!scope.enabled || getSettings().scannedRegexFingerprints.includes(scope.fingerprint)) return;
             const { scheduleSilentActiveRegexGuard } = await import('../modules/regex-theme-manager.js');
             // 外层已完成 2.5s 静止等待，内层以短空闲延迟进入互斥与指纹核验
             scheduleSilentActiveRegexGuard(120);
@@ -197,6 +143,8 @@ export function initLazyInterceptors() {
     }
 
     const oaiPresetEvent = ctx?.event_types?.OAI_PRESET_CHANGED_AFTER || ctx?.eventTypes?.OAI_PRESET_CHANGED_AFTER;
+    const chatEvent = ctx?.event_types?.CHAT_CHANGED || ctx?.eventTypes?.CHAT_CHANGED;
+    if (ctx?.eventSource && chatEvent) ctx.eventSource.on(chatEvent, () => scheduleLazyRegexGuard());
     if (ctx?.eventSource && oaiPresetEvent) {
         ctx.eventSource.on(oaiPresetEvent, () => scheduleLazyRegexGuard(2500));
     }

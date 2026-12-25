@@ -36,6 +36,9 @@ export const DEFAULT_TXT_EXPORT_CONFIG = {
 export const DEFAULT_SETTINGS = {
     // 跟手按钮与 QR 快捷按钮显示配置
     showQrBarButtons: true,
+    performanceEnabled: true,
+    showPerfOrb: false,
+    perfOrbPos: { left: 0.9, top: 0.65 },
     showPresetMicroBtn: true,
     showWorldMicroBtn: true,
     showCharMicroBtn: true,
@@ -54,6 +57,7 @@ export const DEFAULT_SETTINGS = {
     autoUpdateCheck: true,
     silentRegexGuard: true,
     scannedRegexFingerprints: [],
+    ignoredRegexIssues: [],
 
     // 聊天记录裁剪全局默认配置（自动裁剪默认严格关闭！）
     autoTrimGlobalEnabled: false,
