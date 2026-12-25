@@ -126,18 +126,6 @@ export function analyzeRegexScriptRisk(script, { runMicroBench = true } = {}) {
     return { level: 'ok', tag: '', detail: '' };
 }
 
-/**
- * 为一组启用中的正则计算确定性指纹（用于「每个预设/正则集只静默扫一次，除非更新」）
- */
-export function computeActiveRegexFingerprint(scopeKey, scripts) {
-    const parts = [scopeKey];
-    for (const s of (Array.isArray(scripts) ? scripts : [])) {
-        if (!s || s.disabled) continue;
-        parts.push(`${s.id || ''}:${String(s.findRegex || '').trim()}:${String(s.replaceString || '').length}`);
-    }
-    return `${scopeKey}#${fnv1aHash(parts.join('|'))}`;
-}
-
 // ============================================================================
 // 2. 前端正则 & 美化 CSS 外链图床 / 字体 / 脚本提取与坏链剥离
 // ============================================================================

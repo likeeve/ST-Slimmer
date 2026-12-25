@@ -13,6 +13,7 @@ import {
     safeImport,
 } from './src/core/context.js';
 import { initLazyInterceptors } from './src/core/interceptors.js';
+import { monitor, markAppReady } from './src/core/performance.js';
 import { clearAllScanSnapshots } from './src/core/scan-store.js';
 import {
     getEffectiveChatSlimConfig,
@@ -29,9 +30,19 @@ import {
     syncContextualMicroButtons,
 } from './src/core/shortcuts.js';
 
+let syncOrb;
+async function syncPerformance() {
+    const settings = getSettings();
+    monitor(settings.performanceEnabled);
+    if (settings.showPerfOrb && !syncOrb) {
+        syncOrb = (await import('./src/modules/perf-view.js')).syncOrb;
+    }
+    syncOrb?.(() => actionHandlers.openDashboard());
+}
+
 // 精准路由拆分 + 按需懒加载重型视图模块（显著减轻酒馆启动期脚本编译与内存开销）：
-// - 扩展页总控按钮 & 未进聊天时的快捷按钮 → 打开完整总控台 (openSlimmerDashboard，带全模块平滑切换)
-// - 其他跟手图标与聊天内快捷按钮 → 只弹出对应单一功能的纯粹精简小窗！
+// - 扩展页总控按钮与 QR 按钮始终打开总控台总览
+// - 面板跟手图标打开对应功能小窗
 const actionHandlers = {
     openDashboard: async (tab = 'overview') => {
         const { openSlimmerDashboard } = await import('./src/modules/dashboard.js');
@@ -39,7 +50,7 @@ const actionHandlers = {
     },
     openCurrentChatSlim: async () => {
         const { openCurrentChatSlimmerModal } = await import('./src/modules/chat-slimmer.js');
-        return openCurrentChatSlimmerModal({ onStateChanged: () => refreshQuickInputBarButtons(false) });
+        return openCurrentChatSlimmerModal();
     },
     openNovelExport: async () => {
         const { openNovelExportModal } = await import('./src/modules/novel-exporter.js');
@@ -176,12 +187,20 @@ function mountExtensionSettingsDrawer() {
                     </button>
                 </div>
                 <div class="sts-drawer-card">
-                    <label class="sts-drawer-row sts-drawer-row-toggle" title="聊天页显示「瘦身 / 导出TXT」，非聊天页显示「聊天管理」（兼容 QR助手）">
+                    <div class="sts-entry-pair">
+                    <label class="sts-drawer-row sts-drawer-row-toggle" title="在快捷回复栏显示「总控台」（兼容 QR 助手）">
                         <input type="checkbox" class="sts-switch-input" data-sts-key="showQrBarButtons">
                         <span class="sts-row-badge"><i class="fa-solid fa-bolt"></i></span>
                         <span class="sts-row-label">QR 按钮</span>
                         <span class="sts-switch" aria-hidden="true"></span>
                     </label>
+                    <label class="sts-drawer-row sts-drawer-row-toggle" title="自由拖动并记住位置，点开查看近期波动">
+                        <input type="checkbox" class="sts-switch-input" data-sts-key="showPerfOrb">
+                        <span class="sts-row-badge"><i class="fa-regular fa-circle"></i></span>
+                        <span class="sts-row-label">悬浮球</span>
+                        <span class="sts-switch" aria-hidden="true"></span>
+                    </label>
+                    </div>
                     ${groupsHtml}
                 </div>
             </div>
@@ -240,6 +259,7 @@ function mountExtensionSettingsDrawer() {
         cb.addEventListener('change', () => {
             getSettings()[key] = cb.checked;
             saveSettings();
+            if (key === 'showPerfOrb') return void safeAsync(syncPerformance, '悬浮球加载失败')();
             refreshSectionMeta();
             refreshQuickInputBarButtons(true);
             syncContextualMicroButtons();
@@ -264,6 +284,7 @@ function bindTavernEvents() {
     }, '更新快捷栏状态异常');
 
     const onAppReady = safeAsync(async () => {
+        markAppReady();
         await refreshQuickInputBarButtons(false);
         syncContextualMicroButtons();
         schedulePostReadyAnchorSync();
@@ -416,12 +437,14 @@ async function shouldRunStartupOverlapSelfCheck() {
  * 对接酒馆官方 manifest.hooks.clean 数据清理钩子：用户点击原生清理或卸载时彻底清除本插件配置与本地缓存
  */
 export async function cleanSlimmerExtensionData() {
+    monitor(false);
     const ctx = getSTContext();
     if (ctx?.extensionSettings) {
         delete ctx.extensionSettings[EXTENSION_ID];
         ctx.saveSettingsDebounced?.();
     }
     resetSettingsRuntimeCache();
+    syncOrb?.(() => actionHandlers.openDashboard());
     try {
         const ls = globalThis.localStorage;
         if (ls) {
@@ -513,10 +536,11 @@ async function bootstrapSlimmer() {
     bootstrapped = true;
     // 每个初始化步骤独立隔离：单个模块失败不影响其余功能
     const steps = [
+        ['酒馆事件', bindTavernEvents],
         ['挂载扩展页面板', mountExtensionSettingsDrawer],
         ['快捷入口', () => initShortcutsAndMicroButtons(actionHandlers)],
         ['按需导入与删卡代理', initLazyInterceptors],
-        ['酒馆事件', bindTavernEvents],
+        ['运行监测', syncPerformance],
         ['启动弹窗', scheduleStartupPopups],
     ];
     for (const [name, fn] of steps) {

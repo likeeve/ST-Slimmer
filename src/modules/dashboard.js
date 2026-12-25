@@ -5,6 +5,7 @@
  * - 全馆存档两步走向导：第一步纯粹选档列表（底栏左右高危物理隔离），第二步可视化范围卡与裁剪规则配置
  */
 
+import { mountPerformance } from './perf-view.js';
 import {
     apiPost,
     bumpArchiveCacheEpoch,
@@ -22,7 +23,6 @@ import {
 } from '../core/context.js';
 import { readScanSnapshot, writeScanSnapshot } from '../core/scan-store.js';
 import { getSettings, saveSettings } from '../core/settings.js';
-import { refreshQuickInputBarButtons } from '../core/shortcuts.js';
 import {
     confirmModal,
     createCustomSelect,
@@ -575,6 +575,7 @@ function renderOverviewView(body, footer, { switchTo, onStatsUpdated }) {
     const stage = document.createElement('div');
     stage.className = 'sts-view-stage';
 
+    const detachPerformance = mountPerformance(stage);
     // 1. 空间与资产概览卡 (.sts-overview-hero)
     const hero = document.createElement('div');
     hero.className = 'sts-overview-hero';
@@ -866,7 +867,7 @@ function renderOverviewView(body, footer, { switchTo, onStatsUpdated }) {
         }
     };
 
-    return () => { abortScan = true; };
+    return () => { abortScan = true; detachPerformance(); };
 }
 
 /**
@@ -1988,7 +1989,6 @@ export function openSlimmerDashboard(arg = 'overview') {
                         cleanup = renderCurrentChatSlimmerView(viewBody, viewFooter, {
                             onClose: null,
                             onJumpClose: close,
-                            onStateChanged: () => refreshQuickInputBarButtons(false),
                         });
                         break;
                     }

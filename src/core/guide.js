@@ -30,8 +30,8 @@ const GUIDE_PAGES = [
         title: '从哪里打开',
         html: `
             <ul class="sts-guide-steps">
-                ${step('fa-puzzle-piece', `<b>扩展页</b>：「${EXTENSION_DISPLAY_NAME}」折叠栏 → <b>总控台</b>。下方可直接开关「QR 按钮」，或点开「面板图标」「查重与联动」分组按需关闭各个入口。`)}
-                ${step('fa-bolt', '<b>QR 快捷按钮</b>：聊天内显示「瘦身」「导出TXT」，非聊天页显示「聊天管理」（已兼容注册至 <b>QR助手</b>）；按钮变成「瘦身 · 自动」表示本会话已开启自动裁剪。')}
+                ${step('fa-puzzle-piece', `<b>扩展页</b>：「${EXTENSION_DISPLAY_NAME}」折叠栏 → <b>总控台</b>。下方可直接开关「QR 按钮」与「悬浮球」，或点开「面板图标」「查重与联动」分组按需关闭各个入口。`)}
+                ${step('fa-bolt', '<b>QR 快捷按钮</b>：所有页面统一显示「总控台」。使用 QR 助手时，可将「总控台」加入白名单，固定显示在输入栏。')}
                 ${step('fa-wand-magic-sparkles', '<b>魔棒菜单</b>：输入框左侧魔棒内同样有总控台入口。')}
                 ${step('fa-list-check', '<b>原生面板小图标</b>：预设、世界书、角色列表、美化主题按钮旁的同风格图标，正则面板的「查重」按钮，点开即是对应清理窗。')}
                 ${step('fa-terminal', '<b>斜杠命令</b>：<code>/slimmer</code>，可加 <code>chat</code> <code>txt</code> <code>storage</code> <code>doctor</code> <code>guide</code>。')}
