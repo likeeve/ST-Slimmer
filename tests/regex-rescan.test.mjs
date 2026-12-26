@@ -77,7 +77,7 @@ test('preset changes invalidate results independently of counts, guard and healt
     await new Promise(resolve => setImmediate(resolve));
     assert.ok(root.find('当前配置尚未扫描'));
     assert.ok(!root.find('未发现重复'));
-    assert.ok(!root.find('前端美化未限制最大深度'));
+    assert.ok(!root.find('美化未限制楼层数'));
     await root.find('立即重扫').click();
     assert.ok(root.find('1 条正则中未发现重复'));
     assert.equal(requests, 1);
@@ -96,7 +96,7 @@ test('preset changes invalidate results independently of counts, guard and healt
     assert.equal(root.children[0], stage);
     assert.equal(requests, 2);
     assert.ok(root.find('2 条正则中未发现重复'));
-    assert.ok(!root.find('前端美化未限制最大深度'));
+    assert.ok(!root.find('美化未限制楼层数'));
     assert.match(messages.at(-1), /已重扫/);
     await renderRegexCleanupView(root, new View(), { initialTab: 'preset_internal' });
     assert.ok(root.find('2 条正则中未发现重复'));

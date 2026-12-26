@@ -3332,6 +3332,11 @@ body.qra-enabled #qr--bar.sts-qr-bar:not(:has(.qrq-whitelisted-original)) {
 }
 #sts-perf-orb[data-level="1"] { background-color: #ffc34cc9; }
 #sts-perf-orb[data-level="2"] { background-color: #ff983bd9; }
+#sts-perf-orb[data-unread="true"]::after {
+    content: ""; position: absolute; top: 1px; right: 1px;
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #ffc34c; box-shadow: 0 0 0 1px #42310c88;
+}
 .sts-orb-pop {
     position: fixed; z-index: 2147482901; width: min(236px, 100vw - 60px);
     padding: 12px; border: 1px solid var(--sts-border-soft); border-radius: 20px;

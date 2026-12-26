@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { addInterval, newSession, session, series, loadStats, monitor, errorGroup, markAppReady } from '../src/core/performance.js';
-import { syncOrb } from '../src/modules/perf-view.js';
+import { acknowledgePerformance, addInterval, newSession, session, series, loadStats, monitor, errorGroup, markAppReady } from '../src/core/performance.js';
+import { mountPerformance, syncOrb } from '../src/modules/perf-view.js';
 import { getSettings } from '../src/core/settings.js';
-import { configuration, runtimeSections, scripts, extensions } from '../src/modules/perf-report.js';
+import { environment, incidentLines, configuration, runtimeSections, scripts, extensions } from '../src/modules/perf-report.js';
 
 test('long tasks span real seconds and preserve missing intervals', () => {
     const data = newSession();
@@ -88,6 +88,12 @@ test('lifecycle, generation, visibility, bounded errors, teardown and restart', 
         assert.equal(loadStats(time + 2999).level, 2);
         assert.equal(loadStats(time + 3000).level, 0);
         assert.equal(task(60, 4000), 0);
+        assert.equal(task(1600, 11000), 2);
+        assert.equal(task(60, 5000), 0);
+        assert.equal(loadStats().total, 1660);
+        assert.equal(task(750, 11000), 0);
+        assert.equal(task(60, 4000), 0);
+        assert.equal(task(60, 4000), 0);
         assert.equal(task(800, 11000), 0);
         assert.equal(task(800), 2);
         assert.equal(task(250, 11000), 0);
@@ -137,6 +143,10 @@ test('lifecycle, generation, visibility, bounded errors, teardown and restart', 
         time += 1320;
         tick();
         assert.equal(session.events.at(-1).duration,320);
+        time += 3000;
+        tick();
+        assert.equal(loadStats().level, 0);
+        assert.match(runtimeSections()['负荷判定（最近 10 秒）'].join(' '), /超额回调延迟估计.*长动画帧　不可用/);
     } finally { monitor(false); }
 });
 
@@ -204,4 +214,142 @@ test('orb keeps drag offset, relative position, and visible bounds', t => {
     orb.onpointerdown(pointer(205,210));
     orb.onpointermove(pointer(-10,900));
     assert.deepEqual(orb.style, { left:'0px', top:'400px' });
+});
+
+test('host detection uses declared markers and strips revision, branch and unknown text', () => {
+    const api = { getContext() {} };
+    const ctx = { eventSource: { on() {} }, eventTypes: { APP_READY: 'ready' }, powerUserSettings: {} };
+    const mod = { getExtensionManifest: () => ({version: '1.2.6'}) };
+    const version = 'SillyTavern 1.20.1 private';
+    const report = environment(ctx, version, mod, { SillyTavern: api }).join(' ');
+    assert.match(report, /原生特征.*1.20.1.*1.2.6/);
+    assert.doesNotMatch(report, /private/);
+    assert.match(environment(ctx, version, mod, { Luker: api })[0], /非原生/);
+    assert.match(environment(null, version, null, {})[0], /无法确认/);
+    assert.match(environment(ctx, 'TauriTavern', null, {})[0], /非原生/);
+});
+
+test('incident evidence merges overlapping signals and limits nearby context', () => {
+    const rows = incidentLines([
+        { at: 5000, duration: 900, label: '交互响应' },
+        { at: 5010, duration: 870, label: '页面长任务' },
+    ], [{ at: 5890, label: '历史消息已插入' }, { at: 20000, label: '较晚操作' }],
+    [{ at: 4000, floors: 10, nodes: 200, frames: 1 }, { at: 7000, floors: 20, nodes: 350, frames: 2 }]);
+    assert.equal(rows.length, 4);
+    assert.match(rows[0], /900 ms.*870 ms/);
+    assert.match(rows[1], /历史消息已插入/);
+    assert.doesNotMatch(rows.join(' '), /较晚操作|1770/);
+    assert.match(rows[2], /10 楼/);
+    assert.match(rows[3], /20 楼/);
+});
+
+test('independent observers, scene baseline, recovery, acknowledgement and cleanup', async t => {
+    const perf = await import('../src/core/performance.js?metrics');
+    let time = 0, tick;
+    const handlers = new Map();
+    class Observer {
+        static supportedEntryTypes = ['longtask','long-animation-frame','event'];
+        constructor(fn) { this.fn = fn; }
+        observe({type}) {
+            this.type = type;
+            handlers.set(type, (...entries) => this.fn({ getEntries: () => entries }));
+        }
+        disconnect() { handlers.delete(this.type); }
+    }
+    const doc = new EventTarget();
+    const env = { window: new EventTarget(), document: doc, performance: { now: () => time },
+        PerformanceObserver: Observer, setInterval(fn) { tick = fn; } };
+    for (const [key, value] of Object.entries(env)) {
+        const original = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value });
+        t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
+    }
+    try {
+        perf.monitor(true);
+        assert.equal(handlers.size, 3);
+        const task = handlers.get('longtask');
+        for (time = 1000; time <= 55000; time += 1000) {
+            task({startTime: time - 80, duration: 80});
+            tick();
+        }
+        assert.equal(perf.loadStats().reference, 80);
+        perf.session.generation = { start: time, stream: Infinity };
+        assert.equal(perf.loadStats().reference, null);
+        perf.session.generation = null;
+        for (let i = 0; i < 3; i++) {
+            time += 1000;
+            task({ startTime: time - 250, duration: 250 });
+        }
+        assert.equal(perf.loadStats().level, 0);
+        const interaction = handlers.get('event');
+        for (const duration of [320, 304, 416]) {
+            interaction({ startTime: time - duration, duration, interactionId: 123, target: 'secret' });
+        }
+        assert.equal(perf.loadStats().interactions.length, 1);
+        assert.equal(perf.loadStats().interactions[0].duration, 416);
+        assert.doesNotMatch(JSON.stringify(perf.session.events), /secret/);
+        assert.equal(perf.loadStats().level, 0);
+        for (let id = 1; id <= 5; id++) interaction({ startTime: time - 400, duration: 400, interactionId: id });
+        assert.equal(perf.loadStats().level, 0);
+        handlers.get('long-animation-frame')({ startTime: time - 920, duration: 920 });
+        tick();
+        assert.equal(perf.loadStats().cause, '长动画帧');
+        assert.equal(perf.session.unreadAt, time);
+        perf.acknowledgePerformance();
+        time += 1000;
+        tick();
+        assert.equal(perf.session.unreadAt, null);
+        doc.hidden = true;
+        doc.dispatchEvent(new Event('visibilitychange'));
+        assert.equal(handlers.size, 0);
+        doc.hidden = false;
+        doc.dispatchEvent(new Event('visibilitychange'));
+        interaction({ startTime: time, duration: 1000, interactionId: 888 });
+        assert.equal(perf.loadStats(time + 1000).level, 0);
+        assert.equal(perf.session.interactions.length, 0);
+    } finally { perf.monitor(false); }
+    assert.equal(handlers.size, 0);
+    assert.equal(perf.session.baselines.size, 0);
+});
+
+test('overview refresh preserves text nodes and skips unchanged DOM writes', t => {
+    let writes = 0;
+    const elements = new Map();
+    class Field {
+        attrs = new Map();
+        firstChild = null;
+        get textContent() { return this.firstChild?.data ?? ''; }
+        set textContent(value) {
+            writes++;
+            this.firstChild = { nodeType: 3, get data() { return value; }, set data(next) { writes++; value = next; } };
+        }
+        getAttribute(key) { return this.attrs.get(key) ?? null; }
+        setAttribute(key, value) { writes++; this.attrs.set(key, String(value)); }
+        get hidden() { return this.attrs.has('hidden'); }
+        set hidden(flag) { writes++; if (flag) this.attrs.set('hidden', ''); else this.attrs.delete('hidden'); }
+        querySelector(sel) {
+            if (!elements.has(sel)) elements.set(sel, new Field());
+            return elements.get(sel);
+        }
+    }
+    const original = globalThis.document;
+    globalThis.document = { createElement: () => new Field(), getElementById: () => null };
+    t.after(() => {
+        if (original === undefined) delete globalThis.document;
+        else globalThis.document = original;
+        session.acknowledgedAt = -Infinity;
+    });
+    const detach = mountPerformance({ append() {} });
+    t.after(detach);
+    const note = elements.get('.sts-perf-note');
+    const node = note.firstChild;
+    writes = 0;
+    acknowledgePerformance();
+    assert.equal(writes, 0);
+    node.data = '旧状态';
+    writes = 0;
+    acknowledgePerformance();
+    assert.equal(writes, 1);
+    assert.equal(note.firstChild, node);
+    assert.equal(node.data, '监测已关闭');
 });

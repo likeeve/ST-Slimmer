@@ -104,8 +104,8 @@ export function analyzeCombinations(entries, { manual = false, ignored = [] } = 
         if (cleaners.some(e => e.active)) continue;
         const candidates = cleaners.filter(e => e.group.allowed && e.script.disabled && !e.script.promptOnly
             && Array.isArray(e.script.placement) && e.script.placement.every(p => places(s).includes(p)));
-        report('depth', candidates.length ? '可检查已关闭的历史隐藏规则' : '前端美化未限制最大深度',
-            entry, [...cleaners, entry], { candidates });
+        report('depth', candidates.length ? '可检查已关闭的历史隐藏规则' : '美化未限制楼层数',
+            entry, [...cleaners, entry], { candidates, detail: '旧消息也会套用美化，长聊天可能加载较慢。可以设置「最大深度」，只美化最近几楼。' });
     }
     return issues;
 }

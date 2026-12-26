@@ -108,7 +108,7 @@ export function analyzeRegexScriptRisk(script, { runMicroBench = true } = {}) {
 
     const rawSource = lit ? lit.source : pat;
     if (hasNestedUnboundedQuantifier(rawSource)) {
-        return { level: 'warn', tag: '高危回溯', detail: '含嵌套重复量词，未闭合流式输出时易卡顿' };
+        return { level: 'warn', tag: '生成时可能卡顿', detail: '回复还没写完时，这条正则可能反复尝试不同的匹配方式（回溯），让页面卡住。' };
     }
 
     // 对含有多个通配量词的正则做一次极短微基准采样（模拟流式生成到一半未闭合文本）
