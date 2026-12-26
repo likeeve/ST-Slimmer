@@ -190,6 +190,7 @@ export function mountCombinationPanel(root, state, entries, refresh) {
         const e = issue.entry;
         const row = el(card, 'div', '', 'sts-combo-row');
         el(row, 'strong', issue.tag);
+        if (issue.detail) el(row, 'div', issue.detail, 'sts-hint');
         el(row, 'div', name(e), 'sts-list-sub');
         if (issue.kind === 'gap') {
             const { partner, start } = issue;

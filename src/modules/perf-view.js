@@ -3,6 +3,22 @@ import { safeAsync } from '../core/context.js';
 import { applySafeThemeVariables } from '../core/ui-modal.js';
 import { monitor, monitoring, subscribePerformance, session, series, describe, loadStats, readChat } from '../core/performance.js';
 
+// 每秒替换文本节点会触发页面上的子树监听器，甚至让监测自身制造长帧。
+// 仅用于内容为纯文本的监测字段，保留原节点并跳过未变化的值。
+function updateText(el, value) {
+    const node = el.firstChild;
+    if (node?.nodeType === 3 && !node.nextSibling) {
+        if (node.data !== value) node.data = value;
+    } else if (el.textContent !== value) {
+        el.textContent = value;
+    }
+}
+
+function updateAttribute(el, name, value) {
+    const text = String(value);
+    if (el.getAttribute(name) !== text) el.setAttribute(name, text);
+}
+
 let sequence = 0;
 function chart(host, count) {
     const id = 'sts-wave-' + ++sequence;
@@ -43,9 +59,9 @@ function chart(host, count) {
             y = ny;
             if (values[i + 1] == null) fill += 'V72H' + start + 'Z';
         }
-        line.setAttribute('d', d);
-        area.setAttribute('d', fill);
-        dot.setAttribute('cy', values.at(-1) == null ? -12 : y);
+        updateAttribute(line, 'd', d);
+        updateAttribute(area, 'd', fill);
+        updateAttribute(dot, 'cy', values.at(-1) == null ? -12 : y);
         return values.length;
     };
 }
@@ -63,11 +79,14 @@ export function mountPerformance(stage) {
         <div class="sts-perf-stats"></div>
         <div class="sts-perf-note"></div>
         <button type="button" class="sts-perf-help"><i class="fa-solid fa-stethoscope"></i>
-            <span>酒馆卡顿、发热，或者运行异常？</span><b>帮我看看  ›</b>
-        </button>`;
+            <span>酒馆卡顿或运行异常？</span><b>帮我看看  ›</b>
+        </button>
+        <small class="sts-hint">监测记录仅存本页内存，关闭监测或刷新即清空。无需读取设备型号或浏览器身份。</small>`;
     stage.append(el);
     const get = sel => el.querySelector(sel);
-    const draw = chart(get('.sts-wave'), 180);
+    const wave = get('.sts-wave');
+    const scale = get('.sts-perf-scale');
+    const draw = chart(wave, 180);
     const toggle = get('.sts-perf-toggle');
     toggle.onclick = () => {
         const enabled = !monitoring();
@@ -83,18 +102,19 @@ export function mountPerformance(stage) {
     return subscribePerformance(() => {
         const enabled = monitoring();
         const { level, state, phase } = loadStats();
-        el.dataset.level = enabled ? level : 'off';
+        updateAttribute(el, 'data-level', enabled ? level : 'off');
         const title = enabled ? '关闭监测并清空本次记录' : '开启运行监测';
-        toggle.title = title;
-        toggle.setAttribute('aria-label', title);
-        toggle.textContent = enabled ? '关闭监测' : '开启监测';
-        const seconds = draw();
-        get('.sts-perf-state').textContent = enabled ? (seconds || phase ? state : '采集中') : '已关闭';
-        get('.sts-perf-scale span').textContent = seconds >= 180 ? '3 分钟前' : seconds > 1 ? (seconds - 1) + ' 秒前' : '';
+        updateAttribute(toggle, 'title', title);
+        updateAttribute(toggle, 'aria-label', title);
+        updateText(toggle, enabled ? '关闭监测' : '开启监测');
+        const seconds = enabled ? draw() : 0;
+        updateText(get('.sts-perf-state'), enabled ? (seconds || phase ? state : '采集中') : '已关闭');
+        updateText(get('.sts-perf-scale span'), seconds >= 180 ? '3 分钟前' : seconds > 1 ? (seconds - 1) + ' 秒前' : '');
         const s = enabled ? session.snapshot || initial : null;
-        get('.sts-perf-stats').textContent = s ? '已加载 ' + s.floors + ' 楼　' + s.nodes.toLocaleString() + ' 个节点　' + s.frames + ' 个嵌入页面' : '';
-        get('.sts-perf-note').textContent = describe();
-        get('.sts-wave').hidden = get('.sts-perf-scale').hidden = !enabled;
+        updateText(get('.sts-perf-stats'), s ? '已加载 ' + s.floors + ' 楼　' + s.nodes.toLocaleString() + ' 个节点　' + s.frames + ' 个嵌入页面' : '');
+        updateText(get('.sts-perf-note'), describe());
+        if (wave.hidden === enabled) wave.hidden = !enabled;
+        if (scale.hidden === enabled) scale.hidden = !enabled;
     });
 }
 
@@ -168,15 +188,16 @@ export function syncOrb(open) {
         pop = document.createElement('div');
         pop.className = 'sts-orb-pop';
         applySafeThemeVariables(pop);
-        pop.innerHTML = '<div class="sts-wave"></div><div class="sts-orb-note"></div><button type="button" class="sts-btn sts-btn-primary sts-pill-btn">打开管家 ›</button>';
+        pop.innerHTML = '<div class="sts-wave"></div><div class="sts-orb-note"></div><button type="button" class="sts-btn sts-btn-primary sts-pill-btn">查看诊断</button> <button type="button" class="sts-btn sts-pill-btn">打开管家 ›</button>';
         document.body.append(pop);
         const wave = pop.querySelector('.sts-wave');
+        const note = pop.querySelector('.sts-orb-note');
         const draw = chart(wave, 30);
         unwatch = subscribePerformance(() => {
             const enabled = monitoring();
-            wave.hidden = !enabled;
-            pop.dataset.level = enabled ? loadStats().level : 'off';
-            pop.querySelector('.sts-orb-note').textContent = '负荷波动：' + describe(30);
+            if (wave.hidden === enabled) wave.hidden = !enabled;
+            updateAttribute(pop, 'data-level', enabled ? loadStats().level : 'off');
+            updateText(note, '负荷波动：' + describe(30));
             if (enabled) draw();
         });
         const v = viewport();
@@ -192,11 +213,22 @@ export function syncOrb(open) {
         pop.style.left = v.x + clamp(x - v.x, v.width - w) + 'px';
         pop.style.top = v.y + clamp(y - v.y, v.height - h) + 'px';
         orb.setAttribute('aria-expanded', 'true');
-        pop.querySelector('button').onclick = () => { close(); open(); };
+        const [diagnose, dashboard] = pop.querySelectorAll('button');
+        diagnose.onclick = safeAsync(async () => {
+            close();
+            const { openDiagnosis } = await import('./perf-report.js');
+            openDiagnosis();
+        }, '打开运行诊断失败');
+        dashboard.onclick = () => { close(); open(); };
     };
     place();
     const unsubscribe = subscribePerformance(() => {
         const level = String(loadStats().level);
+        const unread = String(Boolean(session.unreadAt) && level === '0');
+        if (orb.dataset.unread !== unread) {
+            orb.dataset.unread = unread;
+            orb.setAttribute('aria-label', unread === 'true' ? '有未查看的运行波动' : '查看负荷波动');
+        }
         if (orb.dataset.level !== level) orb.dataset.level = level;
     });
     document.addEventListener('pointerdown', outside, true);

@@ -735,11 +735,11 @@ function currentRegexFindings(state, settings) {
         if (!active) continue;
         const risk = analyzeRegexScriptRisk(script, { runMicroBench: false });
         if (risk.level === 'broken' || risk.level === 'warn') {
-            findings.push({ scopeLabel: group.label, script, tag: risk.tag, badgeType: risk.level === 'broken' ? 'danger' : 'warn' });
+            findings.push({ scopeLabel: group.label, script, tag: risk.tag, detail: risk.level === 'warn' ? risk.detail : '', badgeType: risk.level === 'broken' ? 'danger' : 'warn' });
         }
     }
     for (const issue of analyzeCombinations(entries, { ignored: settings.ignoredRegexIssues })) {
-        if (!issue.ignored) findings.push({ scopeLabel: issue.entry.group.label, script: issue.entry.script, tag: issue.tag, badgeType: 'warn' });
+        if (!issue.ignored) findings.push({ scopeLabel: issue.entry.group.label, script: issue.entry.script, tag: issue.tag, detail: issue.detail, badgeType: 'warn' });
     }
 
     return findings;
@@ -774,7 +774,9 @@ async function runSilentActiveRegexGuard(seq) {
         size: 'compact',
     });
 
-    const listHtml = findings.slice(0, 8).map(f => `
+    const visible = findings.slice(0, 8);
+    const hints = new Set(visible.map(f => f.detail).filter(Boolean));
+    const listHtml = visible.map(f => `
         <div class="sts-list-item">
             <div class="sts-list-main">
                 <div class="sts-list-title">
@@ -789,6 +791,7 @@ async function runSilentActiveRegexGuard(seq) {
     body.innerHTML = `
         <div class="sts-hint" style="margin-bottom:6px;" title="同一配置只提醒一次">发现 ${findings.length} 项待检查：</div>
         <div class="sts-list" style="max-height:210px;">${listHtml}</div>
+        ${[...hints].map(hint => `<div class="sts-hint">${escapeHtml(hint)}</div>`).join('')}
     `;
 
     const actions = document.createElement('div');
@@ -1800,7 +1803,7 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
         const yieldIfNeeded = createFrameYielder(12);
         const riskyItems = [];
         const totalScoped = Math.max(1, allScoped.length);
-        viewProg.show(`排查回溯风险 0/${allScoped.length}`, () => { healthAborted = true; });
+        viewProg.show(`排查卡顿风险 0/${allScoped.length}`, () => { healthAborted = true; });
 
         for (let i = 0; i < allScoped.length; i++) {
             if (healthAborted || seq !== renderSeq || !contentWrap.isConnected) {
@@ -1813,16 +1816,16 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
                 riskyItems.push({ ...entry, risk });
             }
             if (i % 15 === 0 || i === allScoped.length - 1) {
-                viewProg.update(i + 1, totalScoped, `排查回溯风险 ${i + 1}/${allScoped.length}`);
+                viewProg.update(i + 1, totalScoped, `排查卡顿风险 ${i + 1}/${allScoped.length}`);
             }
             await yieldIfNeeded();
         }
 
         const riskCard = document.createElement('div');
         riskCard.className = 'sts-card';
-        riskCard.innerHTML = `<div class="sts-section-title" title="范围：全局 + 当前预设 + 当前角色">损坏与高危回溯正则</div>`;
+        riskCard.innerHTML = `<div class="sts-section-title" title="范围：全局 + 当前预设 + 当前角色">正则错误与卡顿风险</div>`;
         if (!riskyItems.length) {
-            appendHtml(riskCard, `<div style="font-size:13px;color:var(--sts-good);">未发现语法报错或高危回溯正则。</div>`);
+            appendHtml(riskCard, `<div style="font-size:13px;color:var(--sts-good);">未发现正则错误或卡顿风险。</div>`);
         } else {
             for (const item of riskyItems) {
                 const row = document.createElement('div');

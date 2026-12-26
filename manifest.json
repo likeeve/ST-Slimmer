@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "likeeve",
-    "version": "1.2.6",
+    "version": "1.2.7",
     "homePage": "https://github.com/likeeve/ST-Slimmer",
     "description": "全方位酒馆瘦身管家：运行监测与诊断、会话裁剪与滑动窗口自动裁剪、Base64大图无损转存、纯净小说TXT导出、全馆存档排行、角色卡/世界书/预设/正则/主题查重合并与体检清理、深度缓存残留瘦身、插件负载与重叠体检。",
     "hooks": {
