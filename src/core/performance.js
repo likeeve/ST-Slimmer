@@ -3,6 +3,8 @@ import { getSTContext } from './context.js';
 const SECOND = 1000;
 const WINDOW = 10 * SECOND;
 const RECOVERY = 3 * SECOND;
+// 允许每秒采样少量抖动，避免把相隔两三秒的独立操作串成一次持续波动。
+const MAX_GAP = 1250;
 // 就绪事件只触发一次，关闭再开启监测时仍需知道酒馆是否已启动。
 let readyAt = null;
 export function markAppReady() {
@@ -26,7 +28,7 @@ export function newSession() {
     return {
         points: new Map(), events: [], errors: new Map(), snapshot: null, unreadAt: null, acknowledgedAt: -Infinity, lastProbe: -Infinity, learnedAt: null,
         start: null, elapsed: 0, fallback: false, generation: null, lastGeneration: null,
-        frames: [], interactions: [], capabilities: {}, baselines: new Map(),
+        frames: [], interactions: [], capabilities: {}, baselines: new Map(), alertLevel: 0,
         snapshots: [], actions: [], disabled: null, theme: null, tasks: [], quietSince: 0,
     };
 }
@@ -147,12 +149,14 @@ function evaluate(list, time, minimum, threshold, estimated = false, interaction
     const samples = list.filter(e => e.end > time - WINDOW && e.end <= time).sort((a,b) => a.end - b.end);
     const significant = samples.filter(e => e.duration >= minimum);
     let first = significant.length - 1;
-    while (first > 0 && significant[first].end - significant[first - 1].end < RECOVERY) first--;
+    while (first > 0 && significant[first].end - significant[first - 1].end <= MAX_GAP) first--;
     const burst = significant.slice(first);
     const last = burst.at(-1)?.end ?? -Infinity;
     let level = 0;
+    let evidence = '';
     if (time - last < RECOVERY) {
-        const severe = burst.filter(e => time - e.end < RECOVERY);
+        // Orange still covers every significant observation in the last three seconds.
+        const severe = significant.filter(e => time - e.end < RECOVERY);
         // Different inputs can wait on the same frozen frame. Count overlapping
         // parts only once, even when those inputs carry different IDs.
         function excess(rows) {
@@ -164,11 +168,25 @@ function evaluate(list, time, minimum, threshold, estimated = false, interaction
             }
             return total;
         }
-        const sustained = last - burst[0].end >= 1500 && new Set(burst.map(e => second(e.end))).size >= 3;
-        if (!estimated && (severe.some(e => e.duration >= 850) || excess(severe) >= 1500)) level = 2;
-        else if (sustained && excess(burst) >= threshold) level = 1;
+        const span = last - burst[0].end;
+        const peak = severe.reduce((max, e) => Math.max(max, e.duration), 0);
+        const recentExcess = estimated || peak >= 850 ? 0 : excess(severe);
+        if (!estimated && peak >= 850) {
+            level = 2;
+            evidence = '单次 ' + Math.round(peak) + ' ms';
+        } else if (recentExcess >= 1500) {
+            level = 2;
+            evidence = '近 3 秒超额 ' + Math.round(recentExcess) + ' ms';
+        } else if (span >= 1500 && new Set(burst.map(e => second(e.end))).size >= 3) {
+            const amount = excess(burst);
+            if (amount >= threshold) {
+                level = 1;
+                evidence = burst.length + ' 次，跨度 ' + Math.round(span) + ' ms，超额 '
+                    + Math.round(amount) + ' ms，门槛 ' + Math.round(threshold) + ' ms';
+            }
+        }
     }
-    return { samples, level, last };
+    return { samples, level, last, evidence };
 }
 
 export function loadStats(time = now()) {
@@ -180,13 +198,14 @@ export function loadStats(time = now()) {
     const interactions = evaluate(session.interactions, time, 200, 600, false, true);
     const sources = [tasks, frames, interactions];
     const level = phase ? 0 : Math.max(...sources.map(s => s.level));
-    const cause = level ? ['主线程长任务', '长动画帧', '交互响应慢'][sources.findIndex(s => s.level === level)] : '';
+    const source = level ? sources.findIndex(s => s.level === level) : -1;
+    const cause = ['主线程长任务', '长动画帧', '交互响应慢'][source] || '';
     const total = tasks.samples.reduce((n,e) => n + e.duration, 0);
     const count = tasks.samples.length;
     const state = phase || ['平稳', '偏高', '波动明显'][level];
     return { count, total, excess: total - count * 50, peak: Math.max(0, ...tasks.samples.map(e => e.duration - 50)),
         seconds: new Set(tasks.samples.filter(e => e.duration > 50).map(e => second(e.end))).size,
-        level, state, phase, reference, threshold,
+        level, state, phase, reference, threshold, evidence: sources[source]?.evidence,
         latest: Math.max(...sources.filter(s => s.level).map(s => s.last)),
         frames: frames.samples, interactions: interactions.samples,
         cause: session.fallback && cause === '主线程长任务' ? '回调延迟估计' : cause };
@@ -307,10 +326,11 @@ function action(label) {
     record(label);
 }
 
-// The native completion event fires after insertion. Only mark the explicit
-// history button here. Automatic loads have no observable click start.
-function onHistoryClick(event) {
-    if (session.start !== null && event.target?.closest?.('#show_more_messages')) action('点击加载历史消息');
+// 仅标记明确的按钮操作，不读取扩展内容，也不把相邻的波动归因给按钮。
+function onPanelClick(event) {
+    if (session.start === null) return;
+    const button = event.target?.closest?.('#show_more_messages, #extensions-settings-button > .drawer-toggle');
+    if (button) action(button.id === 'show_more_messages' ? '点击加载历史消息' : '点击扩展面板开关');
 }
 
 function tavernEvent(key, label, dryRun) {
@@ -346,6 +366,10 @@ function sample() {
     lastTick = time;
     prune(time);
     const stats = loadStats(time);
+    if (stats.level > session.alertLevel) {
+        record((stats.level === 1 ? '黄标' : '橙标') + ' · ' + stats.cause + ' · ' + stats.evidence, time);
+    }
+    session.alertLevel = stats.level;
     if (stats.level && stats.latest > session.acknowledgedAt) {
         if (time - session.lastProbe >= 5000) {
             session.lastProbe = time;
@@ -387,6 +411,7 @@ function pause() {
     }
     for (const observer of observers.splice(0)) observer.disconnect();
     session.tasks = [];
+    session.alertLevel = 0;
     session.frames = [];
     session.interactions = [];
     session.generation = null;
@@ -443,7 +468,7 @@ export function monitor(enabled) {
     stop = () => {
         pause();
         document.removeEventListener('visibilitychange', visibility);
-        document.removeEventListener('click', onHistoryClick, true);
+        document.removeEventListener('click', onPanelClick, true);
         window.removeEventListener('error', onError, true);
         window.removeEventListener('unhandledrejection', onError);
         for (const [type, fn] of listeners) (bus?.off || bus?.removeListener)?.call(bus, type, fn);
@@ -465,6 +490,6 @@ export function monitor(enabled) {
     window.addEventListener('error', onError, true);
     window.addEventListener('unhandledrejection', onError);
     document.addEventListener('visibilitychange', visibility);
-    document.addEventListener('click', onHistoryClick, true);
+    document.addEventListener('click', onPanelClick, true);
     visibility();
 }
