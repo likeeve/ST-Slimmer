@@ -1,6 +1,7 @@
 import { getSettings, saveSettings } from '../core/settings.js';
 import { safeAsync } from '../core/context.js';
 import { applySafeThemeVariables } from '../core/ui-modal.js';
+import { baseline, compareVersions, stableVersion } from '../core/tavern-version.js';
 import { monitor, monitoring, subscribePerformance, session, series, describe, loadStats, readChat } from '../core/performance.js';
 
 // 每秒替换文本节点会触发页面上的子树监听器，甚至让监测自身制造长帧。
@@ -78,9 +79,14 @@ export function mountPerformance(stage) {
         <div class="sts-perf-scale"><span>3 分钟前</span><span>现在</span></div>
         <div class="sts-perf-stats"></div>
         <div class="sts-perf-note"></div>
-        <button type="button" class="sts-perf-help"><i class="fa-solid fa-stethoscope"></i>
-            <span>酒馆卡顿或运行异常？</span><b>帮我看看  ›</b>
-        </button>
+        <div class="sts-perf-actions">
+            <button type="button" class="sts-perf-help sts-tune-open">
+                <b><i class="fa-solid fa-bolt"></i> 宝宝配置</b><span>优化设置</span>
+            </button>
+            <button type="button" class="sts-perf-help sts-report-open">
+                <b><i class="fa-solid fa-stethoscope"></i> 帮我看看</b><span>排查卡顿</span>
+            </button>
+        </div>
         <small class="sts-hint">监测记录仅存本页内存，关闭监测或刷新即清空。无需读取设备型号或浏览器身份。</small>`;
     stage.append(el);
     const get = sel => el.querySelector(sel);
@@ -94,7 +100,17 @@ export function mountPerformance(stage) {
         saveSettings();
         monitor(enabled);
     };
-    get('.sts-perf-help').onclick = safeAsync(async () => {
+    const tuning = get('.sts-tune-open');
+    const local = stableVersion(document.getElementById('version_display')?.textContent);
+    if (local && compareVersions(local, baseline) < 0) {
+        tuning.classList.add('sts-tune-older');
+        tuning.title = '酒馆版本低于内置参考版 ' + baseline + '，建议检查更新';
+    }
+    tuning.onclick = safeAsync(async () => {
+        const { openTuning } = await import('./tuning.js');
+        openTuning();
+    }, '打开宝宝配置失败');
+    get('.sts-report-open').onclick = safeAsync(async () => {
         const { openDiagnosis } = await import('./perf-report.js');
         openDiagnosis();
     }, '打开运行诊断失败');

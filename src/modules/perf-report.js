@@ -44,6 +44,7 @@ export function runtimeSections() {
     const stats = loadStats();
     const events = session.events.slice().sort((a,b) => a.at - b.at);
     const spikes = events.filter(e => e.duration);
+    const alert = events.filter(e => /^(黄标|橙标) · /.test(e.label)).at(-1);
     const errors = Array.from(session.errors, ([key, e]) =>
         clock(e.first) + '～' + clock(e.last) + '　' + key + ' × ' + e.count);
     const last = session.lastGeneration;
@@ -52,6 +53,7 @@ export function runtimeSections() {
     const summary = monitoring() ? [
         '前台监测 ' + Math.floor(elapsed() / 1000) + ' 秒 · ' + (session.fallback ? '定时回调延迟估计' : '主线程长任务'),
         '当前状态　' + status,
+        ...(alert ? ['最近提醒　' + clock(alert.at) + ' ' + alert.label] : []),
         ...(spikes.length ? ['最近记录　' + clock(spikes.at(-1).at) + ' ' + spikes.at(-1).label + ' ' + duration(spikes.at(-1).duration)] : []),
         '本次监测保留 ' + errors.length + ' 组前端异常',
     ] : ['监测已关闭，仅提供当前快照'];
@@ -78,9 +80,9 @@ export function runtimeSections() {
             '样本场景　' + (session.generation ? (session.generation.stream === Infinity ? '生成期间' : '流式接收期间') : '生成以外'),
             '当前场景基线　' + (stats.reference == null ? '样本不足' : '平稳时每秒耗时的第 90 百分位为 ' + duration(stats.reference)),
             (session.fallback ? '回调延迟估计' : '主线程长任务') + '持续偏高门槛　' + duration(stats.threshold) + ' 超额时间。每次扣除 50 ms，启动期不计入。',
-            '持续偏高需跨至少 3 个秒段并持续至少 1.5 秒。长帧和交互各用 600 ms 超额门槛。',
+            '黄标只看同一指标最近一段连续波动。相邻结束时间相隔超过 1.25 秒即分段，需跨至少 3 个秒段且跨度至少 1.5 秒。长帧和交互各用 600 ms 超额门槛。',
             '实测单次达到 850 ms 或近 3 秒超额累计达到 1500 ms 可判为明显波动。回调延迟估计不单独触发此级别。',
-            '各指标独立判定，连续 3 秒无明显波动后恢复。十秒统计含已恢复的记录。',
+            '各指标独立判定。连续 3 秒无明显波动后恢复。十秒统计包含分散和已恢复的波动，不能直接用总和判断黄标。',
             '时间线保留 ≥100 ms 的任务、延迟和长帧，交互从 200 ms 起记录。',
         ] : [stats.state],
         '近期波动记录（最多 30 分钟 / 100 条）': events.map(e => clock(e.at) + '　' + e.label + (e.duration ? ' ' + duration(e.duration) : '')),

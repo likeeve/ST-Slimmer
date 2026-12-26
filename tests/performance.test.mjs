@@ -99,6 +99,8 @@ test('lifecycle, generation, visibility, bounded errors, teardown and restart', 
         assert.equal(task(250, 11000), 0);
         assert.equal(task(250), 0);
         assert.equal(task(250), 1);
+        tick();
+        assert.match(runtimeSections()['近期运行情况'].join(' '), /最近提醒.*黄标 · 主线程长任务 · 3 次，跨度 2000 ms，超额 600 ms/);
         assert.equal(task(50), 1);
         assert.equal(loadStats().seconds, 3);
         assert.equal(loadStats().total, 800);
@@ -276,6 +278,27 @@ test('independent observers, scene baseline, recovery, acknowledgement and clean
         perf.session.generation = { start: time, stream: Infinity };
         assert.equal(perf.loadStats().reference, null);
         perf.session.generation = null;
+        // Approximate the phone report. Its timestamps have only second precision.
+        const origin = time;
+        for (const [offset, duration] of [[100,300], [450,130], [650,159], [1040,109],
+            [3100,377], [3570,100], [6010,151], [9020,226], [10060,109]]) {
+            const startTime = origin + offset;
+            time = startTime + duration;
+            handlers.get('long-animation-frame')({ startTime, duration });
+            assert.equal(perf.loadStats().level, 0, 'separate mobile UI bursts should not turn yellow');
+            tick();
+        }
+        assert.equal(perf.session.unreadAt, null);
+        assert.equal(perf.session.frames.length, 9);
+        time += 11000;
+        for (let id = 1; id <= 4; id++) {
+            time += 2400;
+            task({ startTime: time - 320, duration: 320 });
+            handlers.get('event')({ startTime: time - 432, duration: 432, interactionId: 100 + id });
+            assert.equal(perf.loadStats().level, 0);
+        }
+        assert.equal(perf.loadStats().excess, 1080);
+        time += 11000;
         for (let i = 0; i < 3; i++) {
             time += 1000;
             task({ startTime: time - 250, duration: 250 });
@@ -294,6 +317,7 @@ test('independent observers, scene baseline, recovery, acknowledgement and clean
         handlers.get('long-animation-frame')({ startTime: time - 920, duration: 920 });
         tick();
         assert.equal(perf.loadStats().cause, '长动画帧');
+        assert.match(perf.session.events.at(-1).label, /橙标 · 长动画帧 · 单次 920 ms/);
         assert.equal(perf.session.unreadAt, time);
         perf.acknowledgePerformance();
         time += 1000;

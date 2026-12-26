@@ -1443,7 +1443,8 @@ export async function processPresetImport(input, file) {
         console.warn('[ST-Slimmer] 预设导入查重失败，已放行原生导入:', err);
     }
     if (!plan || !plan.candidates.length) {
-        resumeNativeFileInput(input, ['change']);
+        // 酒馆通过 input 读取预设文件，按原生顺序恢复 input 和 change。
+        resumeNativeFileInput(input);
         return;
     }
 
@@ -1471,7 +1472,7 @@ export async function processPresetImport(input, file) {
             isImport: true,
         });
         if (res?.action === 'coexist') {
-            resumeNativeFileInput(input, ['change']);
+            resumeNativeFileInput(input);
             return;
         }
 

@@ -120,6 +120,7 @@ const DRAWER_TOGGLE_GROUPS = [
             ['silentRegexGuard', '异常正则', 'fa-code', '切换预设后静默检测失效 / 高危正则'],
             ['startupPluginSelfCheck', '重叠自检', 'fa-stethoscope', '启动时检测新装的功能重叠扩展（已选择保留共存的不会重复弹窗）'],
             ['autoUpdateCheck', '更新提醒', 'fa-bell', '检测到新版本发布时自动弹窗提醒（免梯子可用）'],
+            ['checkTavernVersion', '酒馆版本检查', 'fa-cloud', '打开宝宝配置时自动向 GitHub 查询酒馆稳定版，成功后缓存 24 小时'],
         ],
     },
 ];
