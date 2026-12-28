@@ -224,14 +224,6 @@ export function applySafeThemeVariables(targetEl) {
 }
 
 /**
- * 空闲预热弹窗主题色采样缓存（消除首次点击按钮时的同步样式采样耗时）
- */
-export function warmModalThemeCache() {
-    if (typeof document === 'undefined' || !document.body) return;
-    try { computeThemeVariables(); } catch {}
-}
-
-/**
  * 立即刷新当前所有打开的本插件弹窗配色
  */
 export function refreshAllOpenModalThemes() {

@@ -80,3 +80,20 @@ test('disabled tools stay visible for comparison without suggesting simultaneous
     assert.deepEqual(findings[0].plugins, [a, b]);
     assert.deepEqual(analyzePluginConflicts([b]).findings[0].plugins, [b]);
 });
+
+test('installed peer clues do not implicate disabled plugins in active groups or duplicate installs', () => {
+    const a = plugin('first'), b = plugin('second'), c = plugin('third');
+    a.capabilities = b.capabilities = c.capabilities = ['persona_generation'];
+    b.isDisabled = true;
+    const inspect = (...items) => analyzePluginConflicts(items).findings;
+    const [clue] = inspect(a, b);
+    assert.equal(clue.id, 'installed_cap_persona_generation');
+    assert.equal(clue.severity, 'info');
+    assert.match(clue.reason, /已启用 1 个，已关闭 1 个/);
+    assert.deepEqual(clue.plugins, [a, b]);
+    assert.deepEqual(inspect(a, b, c).map(f => f.plugins), [[a, b, c], [a, c]]);
+    b.isDisabled = false;
+    assert.deepEqual(inspect(a, b).map(f => f.id), ['cap_grp_persona_generation']);
+    b.isSdkPlatform = true;
+    assert.deepEqual(inspect(a, b), []);
+});

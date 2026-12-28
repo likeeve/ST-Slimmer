@@ -135,7 +135,9 @@ export function mountPerformance(stage) {
         updateText(get('.sts-perf-state'), enabled ? (seconds || phase ? state : '采集中') : '已关闭');
         updateText(get('.sts-perf-scale span'), seconds >= 180 ? '3 分钟前' : seconds > 1 ? (seconds - 1) + ' 秒前' : '');
         const s = enabled ? session.snapshot || initial : null;
-        updateText(get('.sts-perf-stats'), s ? '已加载 ' + s.floors + ' 楼　' + s.nodes.toLocaleString() + ' 个节点　' + s.frames + ' 个嵌入页面' : '');
+        // 节点数是非负整数，首屏直接分组，避免首次打开时初始化地区数字格式器。
+        const nodes = s && String(s.nodes).replace(/\B(?=(?:\d{3})+(?!\d))/g, ',');
+        updateText(get('.sts-perf-stats'), s ? '已加载 ' + s.floors + ' 楼　' + nodes + ' 个节点　' + s.frames + ' 个嵌入页面' : '');
         updateText(get('.sts-perf-note'), describe(180, stats));
         if (wave.hidden === enabled) wave.hidden = !enabled;
         if (scale.hidden === enabled) scale.hidden = !enabled;

@@ -6,6 +6,7 @@ import { historyState, startHistory } from '../src/core/perf-history.js';
 import { runtimeSections } from '../src/modules/perf-report.js';
 
 test('refresh restores a bounded checkpoint, isolated from new samples', t => {
+    const localized = t.mock.method(Date.prototype, 'toLocaleString');
     const bus = new EventEmitter();
     const win = new EventTarget();
     const doc = new EventTarget();
@@ -31,6 +32,8 @@ test('refresh restores a bounded checkpoint, isolated from new samples', t => {
         bus.emit('chat', 'secret');
         time = 1000;
         tick();
+        assert.equal(localized.mock.callCount(), 0);
+        assert.match(raw, /最后保存于 \d{4}\/\d{1,2}\/\d{1,2} \d\d:\d\d:\d\d/);
         for (let i = 0; i < 100; i++) {
             win.dispatchEvent(Object.assign(new Event('error'), { lineno: i, message: 'secret' }));
         }

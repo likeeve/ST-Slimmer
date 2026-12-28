@@ -232,6 +232,19 @@ const CAPABILITY_RULES = [
             || (/\/api\/backgrounds\/delete\b/.test(src) && /\/api\/backgrounds\/all\b/.test(src)),
     },
     {
+        id: 'persona_generation',
+        label: '用户人设生成或润色',
+        withSelf: false,
+        // 同一源码窗口内同时要求用户人设编辑意图、生成调用和描述写回。
+        test: src =>
+            /(?:user|用户)\s*人设(?:生成|润色|工坊)|(?:生成|润色)\s*(?:user|用户)\s*人设|(?:generate|refine|rewrite)UserPersona\b/i.test(src)
+            && /\bawait\s+(?:[\w$]+\.)*(?:generateRaw|generateQuietPrompt|(?:run|execute|request|perform|start)[\w$]*Generation|(?:generate|refine|rewrite)UserPersona)\s*\(/i.test(src)
+            && (/#persona_description['"]\s*\)\s*\.val\(\s*[^)\s]/.test(src)
+                || /(?:const|let|var)\s+([\w$]+)\s*=\s*\$\(['"]#persona_description['"]\s*\)[\s\S]{0,240}?\1\.val\(\s*[^)\s]/.test(src)
+                || /\b(?:update|create|save|set)\w*Persona\w*\s*\([^;]{0,180}?\bdescription\s*:/i.test(src)
+                || /\bpersona_descriptions\s*\[[^\]]{1,100}\]\s*\.description\s*=(?!=)/.test(src)),
+    },
+    {
         id: 'bg_ai_generation',
         label: '后台自动 AI 生成',
         withSelf: false,
@@ -859,20 +872,30 @@ export function analyzePluginConflicts(extensions) {
     for (const [, grp] of byDisplaySkel) addDupGroup(grp);
     for (const [, grp] of byRepoUrl) addDupGroup(grp);
 
-    // 3. 多个启用中的第三方插件同时命中同一功能特征（含两个同类导出/清理工具并存，或多个后台 AI 生成工具并存）
+    // 3. 分开列出已安装的功能对照和同时启用的同类插件。
     for (const rule of CAPABILITY_RULES) {
-        const matched = extensions.filter(ext =>
+        const installed = extensions.filter(ext =>
             ext.isThirdParty
             && !ext.isSelf
-            && !ext.isDisabled
             && !isExemptFramework(ext)
             && Array.isArray(ext.capabilities)
             && ext.capabilities.includes(rule.id),
         );
+        const matched = installed.filter(ext => !ext.isDisabled);
+        // 管家自身的同类功能已在上面列出。静态对照不进入并用排查分组。
+        if (!rule.withSelf && installed.length >= 2 && matched.length < installed.length) {
+            findings.push({
+                id: `installed_cap_${rule.id}`,
+                category: `已安装的相近功能 · ${rule.label}`,
+                severity: 'info',
+                reason: `已启用 ${matched.length} 个，已关闭 ${installed.length - matched.length} 个。仅按源码对照，已关闭项不参与并用检查。`,
+                plugins: installed,
+            });
+        }
         if (matched.length >= 2) {
             findings.push({
                 id: `cap_grp_${rule.id}`,
-                category: rule.peerCategory || `多个插件可能提供「${rule.label}」`,
+                category: '同时启用 · ' + (rule.peerCategory || `多个插件可能提供「${rule.label}」`),
                 severity: 'info',
                 reason: rule.peerReason || '源码中检测到相近操作，具体用途可能不同。请核对功能和启用状态后再决定是否调整。',
                 plugins: matched,

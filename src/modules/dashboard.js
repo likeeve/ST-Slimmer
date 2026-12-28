@@ -54,7 +54,7 @@ function reconcileArchivesWithLiveContext(list) {
     const ctx = getSTContext();
     const chars = Array.isArray(ctx?.characters) ? ctx.characters : null;
     const groups = Array.isArray(ctx?.groups) ? ctx.groups : null;
-    // 若酒馆尚未完成角色列表装载（如极早期预热阶段），暂不误删角色项
+    // 若酒馆尚未完成角色列表装载，暂不误删角色项
     if (!chars || (chars.length === 0 && (!groups || groups.length === 0))) {
         return list;
     }
@@ -64,24 +64,28 @@ function reconcileArchivesWithLiveContext(list) {
     }
     const groupById = new Map();
     for (const g of (groups || [])) {
-        if (g?.id) groupById.set(g.id, g);
+        if (g?.id) groupById.set(g.id, { group: g });
     }
 
     const next = [];
     for (const item of list) {
         if (!item || typeof item !== 'object') continue;
         if (item.isGroup) {
-            const grp = groupById.get(item.groupId);
-            if (!grp) continue;
-            const liveSet = Array.isArray(grp.chats)
-                ? new Set(grp.chats.map(x => String(x || '').replace(/\.jsonl$/i, '').trim()).filter(Boolean))
-                : null;
-            if (liveSet && !liveSet.has(item.chatId)) continue;
-            const curChat = String(grp.chat_id || '').replace(/\.jsonl$/i, '').trim();
+            const entry = groupById.get(item.groupId);
+            if (!entry) continue;
+            // 同一群的所有存档共用一次索引。只在本轮核对中复用，不修改酒馆对象。
+            if (entry.liveSet === undefined) {
+                const chats = entry.group.chats;
+                entry.liveSet = Array.isArray(chats)
+                    ? new Set(chats.map(x => String(x || '').replace(/\.jsonl$/i, '').trim()).filter(Boolean))
+                    : null;
+                entry.current = String(entry.group.chat_id || '').replace(/\.jsonl$/i, '').trim();
+            }
+            if (entry.liveSet && !entry.liveSet.has(item.chatId)) continue;
             next.push({
                 ...item,
-                charName: grp.name || item.charName,
-                isCurrentOfOwner: item.chatId === curChat,
+                charName: entry.group.name || item.charName,
+                isCurrentOfOwner: item.chatId === entry.current,
             });
         } else {
             const c = charByAvatar.get(item.avatar);

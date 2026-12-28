@@ -1,5 +1,5 @@
 export const EXT_CAPABILITY_CACHE_LS_KEY = 'st_slimmer_ext_caps_v1';
-export const EXT_CAPABILITY_SCHEMA_VER = 5;
+export const EXT_CAPABILITY_SCHEMA_VER = 6;
 
 export function buildExtCapabilityCacheSig(rawName, version, jsEntry) {
     return `${String(rawName || '').trim()}@${String(version || '').trim()}:${String(jsEntry || '').trim()}`;

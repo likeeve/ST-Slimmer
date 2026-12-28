@@ -102,7 +102,7 @@ test('doctor discards legacy capability labels', t => {
         if (old) Object.defineProperty(globalThis, 'localStorage', old);
         else delete globalThis.localStorage;
     });
-    let v = 4;
+    let v = EXT_CAPABILITY_SCHEMA_VER - 1;
     const items = { example: { caps: ['chat_slim'] } };
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
         getItem: () => JSON.stringify({ v, items }),
@@ -110,4 +110,19 @@ test('doctor discards legacy capability labels', t => {
     assert.deepEqual(readExtCapabilityCacheItems(), {});
     v = EXT_CAPABILITY_SCHEMA_VER;
     assert.deepEqual(readExtCapabilityCacheItems(), items);
+});
+
+test('persona authoring needs user intent, generation and description output in the same source window', () => {
+    const ui = 'title="User人设生成/润色";';
+    const generate = 'const text = await ctx.generateRaw(prompt);';
+    const write = 'const $desc = $("#persona_description"); $desc.val(text);';
+    const hit = ['persona_generation'];
+    assert.deepEqual(detect(ui + generate + write), hit);
+    assert.deepEqual(detect('title="用户人设工坊"; const text=await runGeneration(); updatePersona(id,{description:text})'), hit);
+    assert.deepEqual(detect(ui + generate), []);
+    assert.deepEqual(detect(ui + write), []);
+    assert.deepEqual(detect(ui + 'await stopGeneration();' + write), []);
+    assert.deepEqual(detect('title="NPC润色";' + generate + write), []);
+    assert.deepEqual(detect(ui + generate + 'const box=$("#persona_description");box.val();other.val(text)'), []);
+    assert.deepEqual(detect(ui + generate + '\n/*__STS_WINDOW_SPLIT__*/\n' + write), []);
 });

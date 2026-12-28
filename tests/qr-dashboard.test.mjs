@@ -21,6 +21,8 @@ class NodeStub {
 test('QR 助手在首页、单聊、群聊和开关切换时只注册同一个总控台', async t => {
     const bar = new NodeStub();
     const clicks = [];
+    const presses = [];
+    const prepared = [];
     const opened = [];
     let time = 1000;
     t.mock.method(Date, 'now', () => time);
@@ -32,7 +34,10 @@ test('QR 助手在首页、单聊、群聊和开关切换时只注册同一个�
         Element: NodeStub,
         document: {
             documentElement: new NodeStub(), querySelector: () => null,
-            addEventListener(type, fn, capture) { if (type === 'click' && capture) clicks.push(fn); },
+            addEventListener(type, fn, capture) {
+                if (type === 'click' && capture) clicks.push(fn);
+                if (type === 'pointerdown') presses.push(fn);
+            },
             createElement: () => new NodeStub(),
             getElementById: id => bar.children.find(el => el.id === id),
             querySelectorAll: sel => sel === 'div[id="qr--bar"]' ? [bar] : [],
@@ -44,9 +49,18 @@ test('QR 助手在首页、单聊、群聊和开关切换时只注册同一个�
     Object.assign(globalThis, env);
     t.after(() => { for (const key of Object.keys(env)) delete globalThis[key]; });
 
-    initShortcutsAndMicroButtons({ openDashboard: tab => opened.push(tab) });
+    initShortcutsAndMicroButtons({
+        openDashboard: tab => opened.push(tab),
+        prepareDashboard: event => prepared.push(event.target),
+    });
     await refreshQuickInputBarButtons();
     const button = bar.firstElementChild.firstElementChild;
+    for (const press of presses) {
+        press({ target: new NodeStub(), preventDefault() {} });
+        press({ target: button, preventDefault() {} });
+    }
+    assert.deepEqual(prepared, [button]);
+    assert.deepEqual(opened, []);
     assert.equal(button.dataset.stsQuickCommand, '/slimmer');
     assert.equal(button.firstElementChild.textContent, '总控台');
     assert.deepEqual(qrList.map(q => !!q.isHidden), [true, true, true, false]);

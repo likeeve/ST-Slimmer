@@ -120,6 +120,7 @@ export function syncMagicWandMenuEntry() {
 
     const el = document.createElement('div');
     el.id = 'sts-wand-home';
+    el.onpointerdown = registeredHandlers.prepareDashboard;
     el.className = 'list-group-item flex-container flexGap5 interactable sts-wand-item';
     el.setAttribute('role', 'button');
     el.tabIndex = 0;
@@ -265,7 +266,10 @@ function bindQuickActionEvents() {
 
     // 对齐酒馆助手 @pointerdown.prevent：点击快捷栏按钮时不抢夺聊天输入框焦点，避免手机端软键盘闪退
     document.addEventListener('pointerdown', (event) => {
-        if (resolveTargetQuickButton(event)) event.preventDefault();
+        const button = resolveTargetQuickButton(event);
+        if (!button) return;
+        event.preventDefault();
+        if (button.getAttribute('aria-disabled') !== 'true') registeredHandlers.prepareDashboard?.(event);
     });
 
     // 通过自身的 DOM 标记派发事件，按钮被主题重绘或克隆后仍可使用

@@ -179,3 +179,24 @@ test('only foreground chat categories inside the sampling window survive, never 
     assert.equal(session.pluginSample.observed,sent);
     assert.doesNotMatch(JSON.stringify(session.pluginSample),/PRIVATE/);
 });
+
+test('late observer deliveries after hiding, resuming or stopping cannot mutate a new window', t => {
+    const { clock, timers, observers, bus, pending, idle, hide } = harness(t);
+    monitor(false);
+    for (let i = 0; i < 100; i++) bus.emit('change');
+    assert.equal(timers.size + observers.size + pending.size + idle.size, 0);
+    monitor(true);
+    clock.time += 70000;
+    const stale = [...observers.values()];
+    const entry = { startTime: clock.time, duration: 500, interactionId: 1 };
+    hide(true);
+    hide(false);
+    for (const send of stale) send(entry);
+    assert.equal(session.tasks.length + session.frames.length + session.interactions.length, 0);
+    const current = [...observers.values()];
+    for (const send of current) send(entry);
+    assert.equal(session.tasks.length + session.frames.length + session.interactions.length, 3);
+    monitor(false);
+    for (const send of current) send(entry);
+    assert.equal(session.events.length + session.points.size, 0);
+});

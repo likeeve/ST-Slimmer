@@ -2965,6 +2965,10 @@
     touch-action: manipulation;
 }
 .sts-qr-btn[hidden] { display: none !important; }
+/* QR 助手合并栏只放行混合容器的白名单直属子项。保留按钮自己的显隐判断。 */
+body.qra-enabled #qr--bar .qr--buttons.qrq-mixed-content > #sts-qr-buttons:has(> #sts-qr-btn-manage.qrq-whitelisted-original:not(.qrq-hidden-by-plugin)) {
+    display: contents !important;
+}
 /* 兼容「QR助手 (qr-assistant)」：当子按钮均被收纳进小火箭菜单时，隐藏空容器与自建兜底栏以避免残留空白间距 */
 body.qra-enabled .sts-qr-buttons:not(:has(> :not(.qrq-hidden-by-plugin))),
 body.qra-enabled #qr--bar.sts-qr-bar:not(:has(.qrq-whitelisted-original)) {

@@ -378,7 +378,7 @@ test('overview refresh preserves text nodes and skips unchanged DOM writes', t =
         }
     }
     const original = globalThis.document;
-    globalThis.document = { createElement: () => new Field(), getElementById: () => null };
+    globalThis.document = Object.assign(new EventTarget(), { createElement: () => new Field(), getElementById: () => null });
     t.after(() => {
         if (original === undefined) delete globalThis.document;
         else globalThis.document = original;
@@ -397,4 +397,19 @@ test('overview refresh preserves text nodes and skips unchanged DOM writes', t =
     assert.equal(writes, 1);
     assert.equal(note.firstChild, node);
     assert.equal(node.data, '监测已关闭');
+
+    const win = globalThis.window;
+    globalThis.window = new EventTarget();
+    try {
+        monitor(true);
+        session.snapshot = { floors: 25, nodes: 1234567, frames: 1 };
+        const locale = t.mock.method(Number.prototype, 'toLocaleString');
+        acknowledgePerformance();
+        assert.match(elements.get('.sts-perf-stats').textContent, /1,234,567 个节点/);
+        assert.equal(locale.mock.callCount(), 0);
+    } finally {
+        monitor(false);
+        if (win === undefined) delete globalThis.window;
+        else globalThis.window = win;
+    }
 });

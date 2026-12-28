@@ -42,12 +42,31 @@ async function syncPerformance() {
     syncOrb?.(() => actionHandlers.openDashboard());
 }
 
+// 首次按下时并行取总览的静态依赖，避免慢连接逐层等待。只在点击后创建 UI 和读取快照。
+let dashboardLoad;
+function loadDashboard() {
+    return dashboardLoad ??= Promise.all([
+        import('./src/modules/dashboard.js'),
+        import('./src/modules/perf-view.js'),
+        import('./src/core/ui-modal.js'),
+        import('./src/core/trim-range.js'),
+        import('./src/core/plugin-inventory.js'),
+        import('./src/core/tavern-version.js'),
+    ]).then(([dashboard]) => dashboard).catch(error => {
+        dashboardLoad = null;
+        throw error;
+    });
+}
+
 // 精准路由拆分 + 按需懒加载重型视图模块（显著减轻酒馆启动期脚本编译与内存开销）：
 // - 扩展页总控按钮与 QR 按钮始终打开总控台总览
 // - 面板跟手图标打开对应功能小窗
 const actionHandlers = {
+    prepareDashboard: event => {
+        if (event.button === 0 && event.isPrimary !== false) loadDashboard().catch(() => {});
+    },
     openDashboard: async (tab = 'overview') => {
-        const { openSlimmerDashboard } = await import('./src/modules/dashboard.js');
+        const { openSlimmerDashboard } = await loadDashboard();
         return openSlimmerDashboard(tab);
     },
     openCurrentChatSlim: async () => {
@@ -211,7 +230,9 @@ function mountExtensionSettingsDrawer() {
 
     hostContainer.appendChild(wrapper);
 
-    wrapper.querySelector('#sts-open-dashboard-btn').onclick = safeAsync(() => actionHandlers.openDashboard(), '打开瘦身总控台异常');
+    const dashboardBtn = wrapper.querySelector('#sts-open-dashboard-btn');
+    dashboardBtn.onpointerdown = actionHandlers.prepareDashboard;
+    dashboardBtn.onclick = safeAsync(() => actionHandlers.openDashboard(), '打开瘦身总控台异常');
     wrapper.querySelector('#sts-open-doctor-btn').onclick = safeAsync(() => actionHandlers.openPluginDoctor(), '打开插件体检异常');
 
     const updateBtn = wrapper.querySelector('#sts-check-update-btn');
@@ -292,7 +313,6 @@ function bindTavernEvents() {
         await refreshQuickInputBarButtons(false);
         syncContextualMicroButtons();
         schedulePostReadyAnchorSync();
-        scheduleIdleCorePreload();
     }, '初始化快捷栏状态异常');
 
     if (et.CHAT_CHANGED) es.on(et.CHAT_CHANGED, onChatChanged);
@@ -378,27 +398,6 @@ function runIdle(fn, delayMs, timeoutMs = 2500) {
     }, delayMs);
 }
 
-let corePreloadScheduled = false;
-/**
- * 空闲静默预热核心弹窗与总控台脚本（消除首次点击插件按钮时的现场网络加载与编译微卡顿，且绝不争抢酒馆启动期主线程）
- */
-function scheduleIdleCorePreload() {
-    if (corePreloadScheduled) return;
-    corePreloadScheduled = true;
-    runIdle(async () => {
-        try {
-            const modalMod = await import('./src/core/ui-modal.js');
-            modalMod.warmModalThemeCache?.();
-        } catch {}
-        runIdle(async () => {
-            try {
-                const dashMod = await import('./src/modules/dashboard.js');
-                await dashMod.hydrateDashboardSnapshots?.();
-            } catch {}
-        }, 450, 3000);
-    }, 1400, 3000);
-}
-
 /**
  * 首次指南关闭后或页面空闲时检查更新。
  */
@@ -443,7 +442,6 @@ async function bootstrapSlimmer() {
             console.error(`[${EXTENSION_ID}] 初始化「${name}」失败，已安全降级:`, err);
         }
     }
-    scheduleIdleCorePreload();
     console.log(`[${EXTENSION_ID}] ${EXTENSION_DISPLAY_NAME} 已安全加载完成`);
 }
 

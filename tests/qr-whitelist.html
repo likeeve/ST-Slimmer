@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>QR 助手合并栏显隐回归</title>
+<link rel="stylesheet" href="../style.css">
+<style>
+/* 模拟 QR 助手 6.3.3 的混合容器规则，刻意放在管家样式之后。 */
+body.qra-enabled .qrq-hidden-by-plugin,
+body.qra-enabled #qr--bar .qrq-mixed-content > :not(.qrq-whitelisted-original) {
+    display: none !important;
+}
+</style>
+<body class="qra-enabled">
+<div id="qr--bar">
+    <div class="qr--buttons qrq-mixed-content qrq-wrapper-visible">
+        <div id="sts-qr-buttons" class="qr--buttons sts-qr-buttons qrq-mixed-content">
+            <div id="sts-qr-btn-manage" class="sts-qr-btn qr--button">总控台</div>
+        </div>
+        <div id="sibling" class="qr--buttons">其他非白名单项</div>
+    </div>
+</div>
+<output>测试中</output>
+<script>
+const button = document.querySelector('#sts-qr-btn-manage');
+const sibling = document.querySelector('#sibling');
+const wrapper = sibling.parentElement;
+for (const combined of [true, false]) {
+    if (!combined) wrapper.replaceWith(...wrapper.children);
+    for (const white of [true, false, true]) {
+        button.classList.toggle('qrq-whitelisted-original', white);
+        button.classList.toggle('qrq-hidden-by-plugin', !white);
+        if (!!button.getClientRects().length !== white || (combined && sibling.getClientRects().length)) {
+            throw Error('显隐错误 combined=' + combined + ' white=' + white);
+        }
+    }
+}
+document.querySelector('output').textContent = '通过 6 项显隐检查';
+</script>
+</body>
+</html>

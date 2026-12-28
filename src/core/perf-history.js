@@ -47,8 +47,11 @@ export function markHistoryDirty() { dirty = true; }
 
 function summary(data) {
     const clock = at => new Date(performance.timeOrigin + at).toTimeString().slice(0, 8);
+    // 首次暂存也可能在酒馆启动时执行，避免在主线程初始化地区日期格式器。
+    const now = new Date();
+    const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].join('/');
     const lines = [
-        '最后保存于 ' + new Date().toLocaleString() + '。普通刷新也会留下记录，无法判定是否卡死。最后几秒可能缺失。',
+        '最后保存于 ' + date + ' ' + now.toTimeString().slice(0, 8) + '。普通刷新也会留下记录，无法判定是否卡死。最后几秒可能缺失。',
         '以下为上次页面的近期记录，后面的运行情况和配置属于本次页面。',
     ];
     const gen = data.generation || data.lastGeneration;
