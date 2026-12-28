@@ -1,10 +1,11 @@
+import { createPurposePicker, createRangeCard, describeTrimRange, trimRangeOptions } from '../core/trim-range.js';
 import { pluginCount } from '../core/plugin-inventory.js';
 import { countCurrentRegex } from '../core/regex-scope.js';
 /**
  * 酒馆瘦身管家 · 单窗口平滑切换总控台 (Unified Smooth-Switching Hub)
  * - 默认进入「管家总览 (Overview)」：同色系分段比例条 + 当前会话横卡 + Bento 模块网格
  * - 宽屏左侧分组侧栏（带实时数量角标），窄屏自动切换为「总览首页 + 顶栏返回」钻取式导航
- * - 全馆存档两步走向导：第一步纯粹选档列表（底栏左右高危物理隔离），第二步可视化范围卡与裁剪规则配置
+ * - 全馆存档：选档、确认用途、配置裁剪范围与规则
  */
 
 import { mountPerformance } from './perf-view.js';
@@ -28,7 +29,6 @@ import { getSettings, saveSettings } from '../core/settings.js';
 import {
     confirmModal,
     createCustomSelect,
-    createNumberStepper,
     createScanProgressBar,
     formatSizeHtml,
     openModal,
@@ -886,9 +886,6 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
     let filterType = 'all'; // 'all' | 'stub' | 'large'
     let sortBy = 'size';
     let searchQuery = '';
-    let rangeMode = 'keep_recent'; // 'keep_recent' | 'full' | 'custom'
-    let keepRecentCount = 20;
-    let customRangeStr = '0-50';
     let scanning = false;
     let abortScan = false;
     let disposed = false;
@@ -998,7 +995,6 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
         stage.appendChild(listEl);
         body.appendChild(stage);
 
-        // 底栏三段式物理隔离：最左「清理选项」描边弱化，中间计数，最右「配置裁剪 ▸」
         const splitWrap = document.createElement('div');
         splitWrap.className = 'sts-footer-split';
 
@@ -1016,7 +1012,26 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
         nextStepBtn.className = 'sts-btn sts-btn-primary';
         nextStepBtn.disabled = true;
 
-        splitWrap.append(batchDeleteBtn, centerStatus, nextStepBtn);
+        const exportBtn = document.createElement('button');
+        exportBtn.type = 'button';
+        exportBtn.className = 'sts-btn';
+        exportBtn.textContent = '导出存档';
+        exportBtn.disabled = true;
+        exportBtn.onclick = async () => {
+            if (busy || scanning || disposed) return;
+            const targets = archives.filter(item => selectedUids.has(item.uid));
+            if (!targets.length) return;
+            exportBtn.disabled = true;
+            try {
+                const { openArchiveExport } = await import('../core/archive-export.js');
+                if (!disposed && stage.isConnected && !busy && !scanning) openArchiveExport(targets);
+            } catch (err) {
+                notify('error', err.message);
+            } finally {
+                if (stage.isConnected) updateStep1Footer();
+            }
+        };
+        splitWrap.append(batchDeleteBtn, centerStatus, exportBtn, nextStepBtn);
         footer.appendChild(splitWrap);
 
         function refreshFilterTabs() {
@@ -1057,10 +1072,11 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                 centerStatus.textContent = '';
             }
 
-            batchDeleteBtn.textContent = delTargets.length > 0 ? `清理选项 (${delTargets.length})` : '清理选项';
+            batchDeleteBtn.textContent = delTargets.length > 0 ? `删除 (${delTargets.length})` : '删除';
             batchDeleteBtn.disabled = busy || scanning || delTargets.length === 0;
 
-            nextStepBtn.textContent = selCount > 0 ? `配置裁剪 (${selCount}) ▸` : '配置裁剪';
+            exportBtn.disabled = busy || scanning || !selCount;
+            nextStepBtn.textContent = '配置裁剪';
             nextStepBtn.disabled = busy || scanning || selCount === 0;
         }
 
@@ -1315,14 +1331,31 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
 
         nextStepBtn.onclick = () => {
             if (busy || scanning || !selectedUids.size) return;
-            renderStep2Configure();
+            renderBatchPurpose();
         };
 
         renderArchiveRows();
     }
 
-    // ==================== 第二步：配置裁剪方案 ====================
-    async function renderStep2Configure() {
+    function renderBatchPurpose(initial, selection = { reviews: new Map(), omitted: new Set(), versions: new Map() }) {
+        setSubViewBack?.(renderStep1List, '返回列表');
+        const stage = document.createElement('div');
+        stage.className = 'sts-view-stage';
+        const picker = createPurposePicker({
+            batch: true, count: selectedUids.size, initial, onNext: range => renderStep2Configure(range, selection),
+        });
+        stage.append(picker.el);
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.className = 'sts-btn';
+        back.textContent = '← 返回重选';
+        back.onclick = renderStep1List;
+        body.replaceChildren(stage);
+        footer.replaceChildren(back, picker.next);
+        body.scrollTop = 0;
+    }
+
+    async function renderStep2Configure(range, selection) {
         const targets = archives.filter(a => selectedUids.has(a.uid));
         if (!targets.length) {
             renderStep1List();
@@ -1332,14 +1365,14 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
         let ruleConfigCtrl = null;
         let step2Disposed = false;
         let previewTimer = null;
-        const goBackToStep1 = () => {
+        const leaveConfig = (destination) => {
             if (busy) return;
             step2Disposed = true;
             clearTimeout(previewTimer);
             ruleConfigCtrl?.flush?.();
-            renderStep1List();
+            destination();
         };
-
+        const goBackToStep1 = () => leaveConfig(renderStep1List);
         setSubViewBack?.(goBackToStep1, '返回列表');
 
         body.replaceChildren();
@@ -1369,102 +1402,12 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
             previewTimer = setTimeout(() => recomputeSamplePreview(true), 240);
         };
 
-        // 2. 三大可视化裁剪范围单选卡
-        const radioCards = document.createElement('div');
-        radioCards.className = 'sts-radio-cards';
-
-        const stepper = createNumberStepper({
-            value: keepRecentCount,
-            min: 1,
-            step: 5,
-            onChange: (val, immediate) => {
-                keepRecentCount = val;
-                if (immediate) recomputeSamplePreview(false);
-                else scheduleSamplePreview();
-            },
+        const controls = createRangeCard(range, {
+            batch: true,
+            onBack: () => leaveConfig(() => renderBatchPurpose(range.purpose, selection)),
+            onChange: immediate => immediate ? recomputeSamplePreview(false) : scheduleSamplePreview(),
         });
-
-        const customIn = document.createElement('input');
-        customIn.type = 'text';
-        customIn.className = 'sts-input';
-        customIn.placeholder = '0-100, 150-200';
-        customIn.value = customRangeStr;
-        customIn.onclick = (e) => e.stopPropagation();
-        customIn.oninput = () => {
-            customRangeStr = customIn.value;
-            scheduleSamplePreview();
-        };
-
-        const cardNodes = [];
-        const syncRadioCards = () => {
-            for (const { val, card, radio, extra } of cardNodes) {
-                const active = rangeMode === val;
-                radio.checked = active;
-                card.classList.toggle('is-active', active);
-                if (extra) extra.style.display = active ? '' : 'none';
-            }
-        };
-
-        const makeRadioCard = (val, labelText, inlineRightNode = null, expandBottomNode = null) => {
-            const card = document.createElement('div');
-            card.className = 'sts-radio-card';
-
-            const head = document.createElement('div');
-            head.className = 'sts-radio-card-head';
-
-            const lbl = document.createElement('label');
-            lbl.className = 'sts-radio-card-label';
-            const radio = document.createElement('input');
-            radio.type = 'radio';
-            radio.name = 'sts-archive-trim-scope';
-            radio.value = val;
-            radio.onchange = () => {
-                rangeMode = val;
-                syncRadioCards();
-                recomputeSamplePreview(false);
-            };
-            const sp = document.createElement('span');
-            sp.textContent = labelText;
-            lbl.append(radio, sp);
-            head.appendChild(lbl);
-
-            let extraNode = null;
-            if (inlineRightNode) {
-                head.appendChild(inlineRightNode);
-                extraNode = inlineRightNode;
-            }
-            card.appendChild(head);
-
-            if (expandBottomNode) {
-                card.appendChild(expandBottomNode);
-                extraNode = expandBottomNode;
-            }
-
-            card.onclick = () => {
-                if (busy || rangeMode === val) return;
-                rangeMode = val;
-                syncRadioCards();
-                recomputeSamplePreview(false);
-            };
-
-            cardNodes.push({ val, card, radio, extra: extraNode });
-            radioCards.appendChild(card);
-        };
-
-        const stepperWrap = document.createElement('div');
-        stepperWrap.className = 'sts-row';
-        stepperWrap.style.cssText = 'margin:0;gap:6px;';
-        const unitSp = document.createElement('span');
-        unitSp.className = 'sts-hint';
-        unitSp.textContent = '楼';
-        stepperWrap.append(stepper.el, unitSp);
-
-        makeRadioCard('keep_recent', '保留最近 N 楼，裁剪更早楼层', stepperWrap, null);
-        makeRadioCard('full', '整档全部楼层 (0 ~ 末楼)', null, null);
-        makeRadioCard('custom', '指定楼层区间', null, customIn);
-
-        syncRadioCards();
-        stage.appendChild(radioCards);
+        stage.appendChild(controls.el);
 
         // 3. 清理内容规则（精简双列胶囊开关 + 自动抽样检出标签胶囊 + 折叠自定义区间规则）
         const ruleHolder = document.createElement('div');
@@ -1493,9 +1436,10 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
 
         const noteSpan = document.createElement('span');
         noteSpan.className = 'sts-footer-meta-sub';
-        noteSpan.textContent = '直接覆盖原档 · 无备份';
+        noteSpan.textContent = '确认时可先下载备份';
 
         const startTrimBtn = document.createElement('button');
+        startTrimBtn.disabled = selCount === 1;
         startTrimBtn.type = 'button';
         startTrimBtn.className = 'sts-btn sts-btn-primary';
         startTrimBtn.textContent = `开始裁剪 (${selCount})`;
@@ -1503,45 +1447,79 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
         rightBox.append(noteSpan, startTrimBtn);
         footer.append(backBtn, rightBox);
 
+        const [backup, review, slimmer] = await Promise.all([
+            import('../core/trim-backup.js'), import('../core/trim-review.js'), import('./chat-slimmer.js'),
+        ]);
+        const { assertUnchanged, chatStamp, confirmTrim } = backup;
+        const { createReview, createArchiveChoices } = review;
         const {
             createTrimInspector,
             fetchSavedChatData,
+            readTrimBackup,
+            liveStamp,
+            parseFloorRanges,
             planChatMessagesTrim,
             renderTrimRuleConfigurator,
             trimSavedChatFile,
-        } = await import('./chat-slimmer.js');
+        } = slimmer;
         if (!ruleHolder.isConnected || disposed || step2Disposed) return;
 
+        const { versions } = selection;
         const sampledCache = new Map(); // uid -> messages[]
-        const tagSampleBatches = new Map(); // uid -> messages[]
+        // 重新选择存档后，不沿用上一批勾选的附加字段。
+        delete workingTrimOptions.dynamicExtraTargets;
+        const scanned = new Set();
 
         const buildCurrentPlanOpts = () => ({
-            scope: rangeMode === 'custom' ? 'custom' : 'all',
-            rangeText: customRangeStr,
-            protectRecentFloors: rangeMode === 'keep_recent' ? keepRecentCount : 0,
+            ...trimRangeOptions(range),
             clampCustomRange: selCount > 1,
             trimOptions: workingTrimOptions,
             tagRules: workingTagRules,
         });
 
-        async function loadArchiveMessages(item) {
-            if (sampledCache.has(item.uid)) return sampledCache.get(item.uid);
-            const cleanTarget = String(item.chatId || '').replace(/\.jsonl$/i, '');
-            const liveCtx = getSTContext();
-            if (isTargetActiveChat({ ...item, chatId: cleanTarget }) && Array.isArray(liveCtx?.chat)) {
-                sampledCache.set(item.uid, liveCtx.chat);
-                return liveCtx.chat;
-            }
-            const { messages } = await fetchSavedChatData(item);
-            if (sampledCache.size >= 6) {
-                const oldestKey = sampledCache.keys().next().value;
-                if (oldestKey && oldestKey !== previewUid) sampledCache.delete(oldestKey);
-            }
-            sampledCache.set(item.uid, messages);
-            return messages;
+        // 串行读取，快速切换时跳过已过期的预览请求。仅当前预览持有正文。
+        let pending = Promise.resolve();
+        function loadArchiveMessages(item, sample = false) {
+            const load = async () => {
+                if (disposed || step2Disposed || busy || !stage.isConnected) return;
+                if (sampledCache.has(item.uid) || (sample ? scanned.has(item.uid) : previewUid !== item.uid)) return;
+                const ctx = getSTContext();
+                const live = isTargetActiveChat(item) && Array.isArray(ctx?.chat);
+                const { header, messages } = live ? { messages: ctx.chat } : await fetchSavedChatData(item);
+                if (disposed || step2Disposed || busy || !stage.isConnected) return;
+                const version = live ? liveStamp(ctx) : chatStamp(messages, header);
+                assertUnchanged(versions.get(item.uid), version);
+                versions.set(item.uid, version);
+                if (previewUid === item.uid) sampledCache.set(item.uid, messages);
+                if (!scanned.has(item.uid) && scanned.size < 5) {
+                    ruleConfigCtrl.setSampledMessages(messages, { append: true });
+                    scanned.add(item.uid);
+                }
+            };
+            const task = pending.then(load);
+            pending = task.catch(() => {});
+            return task;
         }
 
+        const { reviews, omitted } = selection;
+        const selectedTargets = () => targets.filter(item => !omitted.has(item.uid));
+        if (selCount > 1) {
+            inspectorHolder.append(createArchiveChoices(sortedForSample, omitted, count => {
+                startTrimBtn.textContent = `开始裁剪 (${count})`;
+                startTrimBtn.disabled = !count;
+                recomputeSamplePreview(false);
+            }));
+        }
         const inspector = createTrimInspector({
+            onSelection(selected) {
+                if (selCount === 1) startTrimBtn.disabled = busy || !selected.changedFloors;
+                if (omitted.has(previewUid)) noteSpan.textContent = '当前预览档已排除';
+                else if (range.protect && sampledCache.get(previewUid)?.length <= range.count) {
+                    noteSpan.textContent = '当前预览档全部受保护，将跳过';
+                } else {
+                    noteSpan.textContent = `预览档已选 ${selected.changedFloors} 楼 · −${formatBytes(selected.savedBytes)} · 可备份`;
+                }
+            },
             archives: sortedForSample,
             initialArchiveUid: previewUid,
             defaultOpen: true,
@@ -1552,14 +1530,11 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                 if (!targetItem) return;
                 previewUid = nextUid;
                 if (!sampledCache.has(nextUid)) {
+                    sampledCache.clear();
                     inspector.setLoading(`正在读取「${targetItem.charName}」存档内容…`);
                     try {
-                        const msgs = await loadArchiveMessages(targetItem);
-                        if (disposed || step2Disposed || previewUid !== nextUid) return;
-                        if (!tagSampleBatches.has(nextUid) && msgs.length > 0 && tagSampleBatches.size < 5) {
-                            tagSampleBatches.set(nextUid, msgs);
-                            ruleConfigCtrl?.setSampledMessages([...tagSampleBatches.values()]);
-                        }
+                        await loadArchiveMessages(targetItem);
+                        if (disposed || step2Disposed || busy || previewUid !== nextUid) return;
                     } catch (err) {
                         if (!disposed && !step2Disposed && previewUid === nextUid) {
                             inspector.update({ messages: [], plan: null, archiveUid: nextUid, errorMsg: `读取预览失败：${err?.message || err}` });
@@ -1584,21 +1559,13 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
             try {
                 const plan = planChatMessagesTrim(msgs, buildCurrentPlanOpts());
                 ruleConfigCtrl?.setEmptyBlockedRules(plan.emptyBlockedByRule);
-                inspector.update({ messages: msgs, plan, archiveUid: previewUid });
-
-                if (selCount === 1) {
-                    noteSpan.textContent = plan.changedFloors > 0
-                        ? `预计 −${formatBytes(plan.savedBytes)} (${plan.changedFloors}楼) · 无备份`
-                        : '当前规则无命中 · 无备份';
-                } else {
-                    noteSpan.textContent = plan.changedFloors > 0
-                        ? `当前预览档 −${formatBytes(plan.savedBytes)} · 直接覆盖无备份`
-                        : '直接覆盖原档 · 无备份';
-                }
+                if (!reviews.has(previewUid)) reviews.set(previewUid, createReview());
+                inspector.update({ messages: msgs, plan, archiveUid: previewUid, review: reviews.get(previewUid) });
             } catch (err) {
                 ruleConfigCtrl?.setEmptyBlockedRules(new Map());
                 inspector.update({ messages: msgs, plan: null, archiveUid: previewUid, errorMsg: err.message });
-                noteSpan.textContent = '直接覆盖原档 · 无备份';
+                if (selCount === 1) startTrimBtn.disabled = true;
+                noteSpan.textContent = '确认时可先下载备份';
             }
         };
 
@@ -1620,16 +1587,14 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
 
             const firstItem = sampleCandidates[0];
             try {
-                const firstMsgs = await loadArchiveMessages(firstItem);
-                if (disposed || step2Disposed || !stage.isConnected) return;
-                if (firstMsgs.length > 0) tagSampleBatches.set(firstItem.uid, firstMsgs);
-                ruleConfigCtrl.setSampledMessages([...tagSampleBatches.values()]);
+                await loadArchiveMessages(firstItem, true);
+                if (disposed || step2Disposed || busy || !stage.isConnected) return;
                 if (previewUid === firstItem.uid) {
                     recomputeSamplePreview(false);
                 }
             } catch (err) {
                 if (disposed || step2Disposed || !stage.isConnected) return;
-                ruleConfigCtrl.setSampledMessages([]);
+                if (!scanned.size) ruleConfigCtrl.setSampledMessages([]);
                 if (previewUid === firstItem.uid) {
                     inspector.update({ messages: [], plan: null, archiveUid: firstItem.uid, errorMsg: `读取存档预览失败：${err?.message || err}` });
                 }
@@ -1639,12 +1604,8 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                 if (disposed || step2Disposed || !stage.isConnected || busy) return;
                 const item = sampleCandidates[i];
                 try {
-                    const msgs = await loadArchiveMessages(item);
-                    if (disposed || step2Disposed || !stage.isConnected) return;
-                    if (msgs.length > 0) {
-                        tagSampleBatches.set(item.uid, msgs);
-                        ruleConfigCtrl.setSampledMessages([...tagSampleBatches.values()]);
-                    }
+                    await loadArchiveMessages(item, true);
+                    if (disposed || step2Disposed || busy || !stage.isConnected) return;
                     if (previewUid === item.uid) {
                         recomputeSamplePreview(false);
                     }
@@ -1653,36 +1614,34 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
         })();
 
         startTrimBtn.onclick = async () => {
+            const targets = selectedTargets();
             if (busy || disposed || step2Disposed || !targets.length) return;
             ruleConfigCtrl?.flush?.();
-            if (rangeMode === 'custom' && !/\d/.test(customRangeStr)) {
-                notify('warning', '请填写有效的楼层区间，例如 0-100, 150-200');
-                customIn.focus();
-                return;
+            const jobPlanOpts = structuredClone(buildCurrentPlanOpts());
+            if (jobPlanOpts.scope === 'custom') {
+                try {
+                    parseFloorRanges(jobPlanOpts.rangeText, Number.MAX_SAFE_INTEGER);
+                } catch (err) {
+                    notify('warning', err.message);
+                    controls.custom.focus();
+                    return;
+                }
             }
             persistTrimSettings();
 
-            const rangeDesc = rangeMode === 'keep_recent'
-                ? `保留最近 ${keepRecentCount} 楼，裁剪更早楼层`
-                : (rangeMode === 'custom' ? `指定楼层区间（${customRangeStr}）` : '整档全部楼层 (0 ~ 末楼)');
-            const ok = await confirmModal({
-                title: '确认执行存档裁剪',
-                messageHtml: `即将按「<strong>${escapeHtml(rangeDesc)}</strong>」直接裁剪已选的 <strong>${targets.length}</strong> 份聊天存档。<br><span class="sts-hint">直接覆盖原档，无备份且不可恢复。</span>`,
-                confirmText: `确认裁剪 (${targets.length})`,
-                danger: true,
+            const jobReviews = structuredClone(reviews);
+            const rangeDesc = describeTrimRange(jobPlanOpts);
+            const valid = () => !disposed && !step2Disposed && stage.isConnected;
+            const decision = await confirmTrim({
+                summary: `${rangeDesc}。将处理 ${targets.length} 份存档，保留取消勾选和未确认的大幅删减楼层。`,
+                targets, valid,
+                read: item => readTrimBackup(item, versions.get(item.uid)),
             });
-            if (!ok || disposed || step2Disposed || !stage.isConnected) return;
-
-            const jobPlanOpts = {
-                scope: rangeMode === 'custom' ? 'custom' : 'all',
-                rangeText: customRangeStr,
-                protectRecentFloors: rangeMode === 'keep_recent' ? keepRecentCount : 0,
-                clampCustomRange: selCount > 1,
-                trimOptions: structuredClone(workingTrimOptions),
-                tagRules: structuredClone(workingTagRules),
-            };
+            if (!decision || !valid()) return;
 
             busy = true;
+            sampledCache.clear();
+            inspector.setLoading('正在裁剪…');
             backBtn.disabled = true;
             startTrimBtn.disabled = true;
             startTrimBtn.textContent = '裁剪中…';
@@ -1691,6 +1650,8 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
             step2Progress.show(`裁剪中 (0/${targets.length})…`);
 
             let successCount = 0;
+            let protectedCount = 0;
+            let heldFloors = 0;
             let failCount = 0;
             let totalSaved = 0;
 
@@ -1700,7 +1661,10 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                     const t = targets[i];
                     step2Progress.update(i, targets.length, `裁剪中 (${i + 1}/${targets.length})：${t.charName} - ${t.chatId}`);
                     try {
-                        const res = await trimSavedChatFile(t, jobPlanOpts);
+                        if (decision.errors.has(t.uid)) throw new Error('备份失败：' + decision.errors.get(t.uid));
+                        const guard = decision.guards.get(t.uid) ?? { version: versions.get(t.uid) };
+                        const res = await trimSavedChatFile(t, jobPlanOpts, jobReviews.get(t.uid), guard);
+                        heldFloors += res.heldFloors || 0;
                         t.resultBad = false;
                         if (res.changedFloors > 0) {
                             successCount++;
@@ -1709,12 +1673,14 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                             t.sizeStr = formatBytes(t.sizeBytes);
                             t.resultNote = `−${formatBytes(res.savedBytes)} (${res.changedFloors}楼)`;
                         } else {
-                            t.resultNote = '已干净';
+                            const protectedAll = jobPlanOpts.protectRecentFloors > 0 && res.totalFloors <= jobPlanOpts.protectRecentFloors;
+                            if (protectedAll) protectedCount++;
+                            t.resultNote = protectedAll ? '全部受保护，已跳过' : res.heldFloors ? `已保留 ${res.heldFloors} 楼` : '无命中';
                         }
                     } catch (err) {
                         failCount++;
                         t.resultBad = true;
-                        t.resultNote = `跳过: ${err?.message || err}`;
+                        t.resultNote = `失败 · ${err?.message || err}`;
                     }
                     await nextFrame();
                 }
@@ -1726,7 +1692,9 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
                 onStatsUpdated?.(readQuickTavernCounts());
                 notify(
                     failCount ? 'warning' : 'success',
-                    `已处理 ${successCount} 份存档，释放 ${formatBytes(totalSaved)}${failCount ? `（${failCount} 份跳过）` : ''}`,
+                    `已裁剪 ${successCount} 份 · 跳过 ${targets.length - successCount - failCount} 份 · 失败 ${failCount} 份 · 释放 ${formatBytes(totalSaved)}`
+                    + (protectedCount ? ` · ${protectedCount} 份全部受保护` : '')
+                    + (heldFloors ? ` · 另保留 ${heldFloors} 楼` : ''),
                 );
             } finally {
                 busy = false;

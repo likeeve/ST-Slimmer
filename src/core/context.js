@@ -74,8 +74,11 @@ export function getHeaders(isJson = true) {
 /**
  * 封装带超时的后端 POST 请求
  */
-export async function apiPost(url, body = {}, { timeoutMs = 60000, rawText = false, isFormData = false } = {}) {
+export async function apiPost(url, body = {}, { timeoutMs = 60000, rawText = false, isFormData = false, signal } = {}) {
     const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
     let timedOut = false;
     const timer = setTimeout(() => {
         timedOut = true;
@@ -101,6 +104,7 @@ export async function apiPost(url, body = {}, { timeoutMs = 60000, rawText = fal
         }
         throw err;
     } finally {
+        signal?.removeEventListener('abort', abort);
         clearTimeout(timer);
     }
 }
@@ -354,6 +358,7 @@ export function bindFileInputInterceptor({
     extRegex,
     isEnabled,
     onFile,
+    multiple = false,
     errorLabel = '导入查重处理异常',
     events = ['input', 'change'],
 }) {
@@ -365,7 +370,7 @@ export function bindFileInputInterceptor({
         const input = event.target;
         if (!(input instanceof HTMLInputElement) || input.type !== 'file') return;
         if (!idSet.has(input.id) || input._stsBypass) return;
-        const file = input.files?.length === 1 ? input.files[0] : null;
+        const file = (multiple || input.files?.length === 1) ? input.files?.[0] : null;
         if (!file) return;
 
         if (input._stsPendingFile === file) {
@@ -377,7 +382,7 @@ export function bindFileInputInterceptor({
         event.stopImmediatePropagation();
         if (event.type === 'change') event.preventDefault();
         input._stsPendingFile = file;
-        run(input, file).finally(() => {
+        run(input, multiple ? Array.from(input.files) : file).finally(() => {
             setTimeout(() => {
                 if (input._stsPendingFile === file) input._stsPendingFile = null;
             }, 0);

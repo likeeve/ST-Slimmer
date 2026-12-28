@@ -8,3 +8,5 @@ desktop.ini
 # Logs & temporary files
 *.log
 node_modules/
+.codex-attachments/
+.local/

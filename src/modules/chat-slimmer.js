@@ -6,6 +6,9 @@
  * - 支持当前会话即时真删、跨角色后台历史旧档直剪、以及满 K 楼 (100+n) 滑动窗口自动真删
  */
 
+import { assertUnchanged, chatStamp, confirmTrim } from '../core/trim-backup.js';
+import { createReview, createReviewList, isLargeCut, reviewedPlan } from '../core/trim-review.js';
+import { createPurposePicker, createRangeCard, describeTrimRange, trimRangeOptions } from '../core/trim-range.js';
 import {
     apiPost,
     bumpArchiveCacheEpoch,
@@ -34,9 +37,8 @@ export const BUILTIN_STORY_TAGS = new Map([
     // 思维链与规划
     ['think', 'thinking'],
     ['thinking', 'thinking'],
-    ['think_nya', 'thinking'],
     ['thought', 'thinking'],
-    ['wave_plan', 'thinking'],
+
     // 总结与记忆块
     ['summy', 'summary'],
     ['summary', 'summary'],
@@ -47,17 +49,12 @@ export const BUILTIN_STORY_TAGS = new Map([
     ['status_bar', 'status'],
     // 选项、小剧场与插件附加块
     ['options', 'other'],
-    ['wave_options', 'other'],
-    ['lin_options', 'other'],
     ['选项', 'other'],
     ['theater', 'other'],
     ['mini_theater', 'other'],
     ['小剧场', 'other'],
-    ['wave_parallel', 'other'],
-    ['wave_comment', 'other'],
     ['comment', 'other'],
     ['background', 'other'],
-    ['bbi_image', 'other'],
     ['image', 'other'],
 ]);
 
@@ -87,6 +84,14 @@ const NATIVE_EXTRA_MESSAGE_KEYS = new Set([
     'audio', 'video', 'file', 'files', 'fileLength', 'memory', 'note', 'translate',
     'tts', 'objective', 'variables', 'custom_model', 'proxy', 'include_in_prompt', 'exclude_from_prompt',
 ]);
+
+const PROTECTED_STATE_KEYS = ['TavernDB_ACU_IsolatedData', 'TavernDB_ACU_NativeSwipeState'];
+
+function selectableField(scope, key) {
+    if (!key || PROTECTED_STATE_KEYS.includes(key)) return false;
+    if (scope === 'top') return !NATIVE_TOP_MESSAGE_KEYS.has(key);
+    return scope === 'extra' && (!NATIVE_EXTRA_MESSAGE_KEYS.has(key) || key === 'reasoning_signature');
+}
 
 const XML_TAG_SOURCE = /<\/?[\p{L}\p{N}_][\p{L}\p{N}_.:-]*(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?\/?\s*>/u.source;
 const BRACKET_TAG_SOURCE = /\[\/?[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,24}\]|【\/?[\p{L}\p{N}_][\p{L}\p{N}_.:-]{0,24}】/u.source;
@@ -385,6 +390,53 @@ export function* tokenizeStory(text, extraPatternSource = '') {
     }
 }
 
+const DB_START = '<本轮用户输入>';
+const DB_END = '</本轮用户输入>';
+
+export function extractUserInput(text, opts) {
+    const start = (opts.userStart ?? DB_START).trim();
+    const end = (opts.userEnd ?? DB_END).trim();
+    const skip = reason => ({ skipped: true, reason, text, changed: false });
+    if (!start || !end || start === end) return skip('请填写两个不同的起止标记');
+    const pattern = [start, end].sort((a, b) => b.length - a.length).map(escapeRegExp).join('|');
+    const markers = [];
+    for (const token of tokenizeStory(text, pattern)) {
+        if (token.unclosedComment) return skip('注释未闭合');
+        if (token.custom) markers.push(token);
+        if (markers.length > 2) return skip('输入标记重复或嵌套');
+    }
+    if (!markers.length) return skip('未匹配输入标记');
+    const [left, right] = markers;
+    if (left.custom !== start || right?.custom !== end) return skip('输入标记不完整或顺序异常');
+    const inner = text.slice(left.end, right.start);
+    if (!hasVisibleStoryText(inner)) return skip('输入区间为空');
+    const only = opts.userOnly !== false;
+    if (only && start === DB_START && end === DB_END) {
+        const prefix = text.slice(0, left.start).trim();
+        const tail = text.slice(right.end).trim();
+        if ((prefix && prefix !== '以下是用户的本轮输入：') ||
+            (tail && !/^以下输入的代码为(?:既定事实记忆的对应索引编码|接下来剧情相关记忆条目的对应的索引编码)/u.test(tail))) {
+            return skip('输入区间外有未知文字，保留整楼');
+        }
+    }
+    const unwrap = opts.userUnwrap !== false;
+    const cuts = [];
+    if (only) {
+        const lo = unwrap ? left.end + inner.length - inner.trimStart().length : left.start;
+        const hi = unwrap ? right.start - (inner.length - inner.trimEnd().length) : right.end;
+        if (lo) cuts.push({ start: 0, end: lo });
+        if (hi < text.length) cuts.push({ start: hi, end: text.length });
+    } else if (unwrap) {
+        cuts.push({ start: left.start, end: left.end }, { start: right.start, end: right.end });
+    }
+    // 保留输入中的空行与代码排版。
+    let result = text;
+    for (let i = cuts.length - 1; i >= 0; i--) {
+        result = result.slice(0, cuts[i].start) + result.slice(cuts[i].end);
+    }
+    return { text: result, cutRanges: cuts, changed: result !== text };
+}
+
 export function hasVisibleStoryText(text) {
     return Boolean(
         String(text || '')
@@ -588,7 +640,7 @@ export function discoverXmlTagsInMessages(messages, { startFloor = 0, endFloor =
 /**
  * 抽样扫描单份或多份会话的前段与近期楼层，聚合检出标签并按命中楼层数降序排列
  */
-export function sampleDiscoverTagsInMessages(messagesOrBatches) {
+export function sampleDiscoverTagsInMessages(messagesOrBatches, { includeUser = true } = {}) {
     const batches = Array.isArray(messagesOrBatches) && Array.isArray(messagesOrBatches[0])
         ? messagesOrBatches
         : (Array.isArray(messagesOrBatches) ? [messagesOrBatches] : []);
@@ -604,10 +656,10 @@ export function sampleDiscoverTagsInMessages(messagesOrBatches) {
         if (!Array.isArray(msgs) || !msgs.length) continue;
         const len = msgs.length;
         const headEnd = Math.min(len - 1, 149);
-        mergeIn(discoverXmlTagsInMessages(msgs, { startFloor: 0, endFloor: headEnd }));
+        mergeIn(discoverXmlTagsInMessages(msgs, { includeUser, startFloor: 0, endFloor: headEnd }));
         const tailStart = Math.max(headEnd + 1, len - 200);
         if (tailStart <= len - 1) {
-            mergeIn(discoverXmlTagsInMessages(msgs, { startFloor: tailStart, endFloor: len - 1 }));
+            mergeIn(discoverXmlTagsInMessages(msgs, { includeUser, startFloor: tailStart, endFloor: len - 1 }));
         }
     }
     return new Map([...merged.entries()].sort((a, b) => (b[1].floors || 0) - (a[1].floors || 0)));
@@ -1077,15 +1129,26 @@ export function planChatMessagesTrim(messages, {
 
     // 原生思维链 extra 字段 + 用户动态勾选的非原生附加字段清理
     const dynTargets = Array.isArray(opts.dynamicExtraTargets) ? opts.dynamicExtraTargets : [];
-    const dynTopKeys = dynTargets.filter(t => String(t).startsWith('top:')).map(t => String(t).slice(4)).filter(Boolean);
-    const dynExtraKeys = dynTargets.filter(t => String(t).startsWith('extra:')).map(t => String(t).slice(6)).filter(Boolean);
+    const selectedKeys = scope => dynTargets
+        .filter(id => typeof id === 'string' && id.startsWith(scope + ':'))
+        .map(id => id.slice(scope.length + 1))
+        .filter(key => selectableField(scope, key));
+    const dynTopKeys = selectedKeys('top');
+    const dynExtraKeys = selectedKeys('extra');
     const fullExtraKeysToRemove = [...new Set([
         ...(opts.stripReasoningExtra ? REASONING_EXTRA_KEYS : []),
         ...dynExtraKeys,
     ])];
-    // 未勾选「修剪 User 消息」时，保护 User 楼层可能手动添加的原生思考备注不被误删，但显式勾选的动态未知字段仍按勾选清理
+    // User 的原生备注与 AI 思维链无关，仅响应单独勾选的字段。
     const userFloorExtraKeys = dynExtraKeys;
 
+    const trimAi = text => trimSingleMessageText(text, {
+        useBuiltInTags: opts.useBuiltInTags, stripComments: opts.stripComments, tagRules,
+    });
+    const extracting = opts.trimUserText && opts.userMode === 'extract';
+    const trimUser = text => extracting ? extractUserInput(text, opts) : trimSingleMessageText(text, {
+        useBuiltInTags: false, stripComments: opts.userStripComments === true, tagRules: opts.userRules || [],
+    });
     const edits = [];
     const skippedReport = [];
     const emptyBlockedFloors = [];
@@ -1101,17 +1164,24 @@ export function planChatMessagesTrim(messages, {
             if (!msg || typeof msg !== 'object') continue;
 
             // 保护含有数据库隔离状态快照的特殊楼层不删 swipes
-            const hasDbGuard = Object.prototype.hasOwnProperty.call(msg, 'TavernDB_ACU_IsolatedData') ||
-                Object.prototype.hasOwnProperty.call(msg, 'TavernDB_ACU_NativeSwipeState');
+            const hasDbGuard = PROTECTED_STATE_KEYS.some(key => Object.hasOwn(msg, key));
 
             const nextMsg = { ...msg };
             const isUserMsg = nextMsg.is_user === true;
-            const extraKeysForFloor = (isUserMsg && !opts.trimUserText)
+            const extraKeysForFloor = isUserMsg
                 ? userFloorExtraKeys
                 : fullExtraKeysToRemove;
+            let extracted = null;
+            if (isUserMsg && extracting) {
+                extracted = extractUserInput(typeof msg.mes === 'string' ? msg.mes : '', opts);
+                if (extracted.skipped) {
+                    skippedReport.push({ floor: idx, reason: extracted.reason });
+                    continue;
+                }
+            }
             let floorChanged = false;
             const extraNotes = [];
-            let removedDynFields = 0;
+            const removedDynFields = new Set();
             let strippedReasoning = false;
             let deletedSwipes = 0;
             let syncedSwipes = 0;
@@ -1121,7 +1191,7 @@ export function planChatMessagesTrim(messages, {
             for (const tk of dynTopKeys) {
                 if (Object.prototype.hasOwnProperty.call(nextMsg, tk)) {
                     delete nextMsg[tk];
-                    removedDynFields++;
+                    removedDynFields.add(tk);
                     floorChanged = true;
                 }
             }
@@ -1134,8 +1204,8 @@ export function planChatMessagesTrim(messages, {
                     if (Object.prototype.hasOwnProperty.call(ext, ek)) {
                         if (!copied) copied = { ...ext };
                         delete copied[ek];
-                        if (reasoningKeySet.has(ek)) strippedReasoning = true;
-                        else removedDynFields++;
+                        if (reasoningKeySet.has(ek) && !dynExtraKeys.includes(ek)) strippedReasoning = true;
+                        else removedDynFields.add('extra.' + ek);
                     }
                 }
                 return copied || ext;
@@ -1149,22 +1219,26 @@ export function planChatMessagesTrim(messages, {
 
             // 3. Swipes 未选中重生成版本清理
             const hasSwipes = Array.isArray(nextMsg.swipes) && nextMsg.swipes.length > 0;
-            let activeSwipeIdx = hasSwipes
-                ? (Number.isInteger(nextMsg.swipe_id) && nextMsg.swipe_id >= 0 && nextMsg.swipe_id < nextMsg.swipes.length ? nextMsg.swipe_id : 0)
-                : 0;
+            let activeSwipeIdx = nextMsg.swipe_id ?? (nextMsg.swipes?.length === 1 ? 0 : -1);
+            const aligned = hasSwipes && Number.isInteger(activeSwipeIdx) && activeSwipeIdx >= 0
+                && activeSwipeIdx < nextMsg.swipes.length && typeof msg.mes === 'string'
+                && nextMsg.swipes[activeSwipeIdx] === msg.mes
+                && (msg.swipe_info === undefined || (Array.isArray(msg.swipe_info)
+                    && msg.swipe_info.length === msg.swipes.length));
+            const unsafeVersions = (hasSwipes || msg.swipe_info != null) && !aligned;
+            if (unsafeVersions) {
+                skippedReport.push({ floor: idx, reason: '版本索引、正文或版本信息不一致，保留正文和版本数据' });
+            }
 
-            if (opts.swipesMode === 'delete' && hasSwipes && nextMsg.swipes.length > 1) {
+            if (opts.swipesMode === 'delete' && aligned && nextMsg.swipes.length > 1) {
                 if (hasDbGuard) {
                     skippedReport.push({ floor: idx, reason: '存在数据库状态保护字段，已跳过删除重roll版本' });
                 } else {
                     deletedSwipes = nextMsg.swipes.length - 1;
-                    // mes 才是酒馆实际显示的当前版本正文，优先以其为准
-                    const activeText = typeof nextMsg.mes === 'string' ? nextMsg.mes : nextMsg.swipes[activeSwipeIdx];
-                    nextMsg.swipes = [activeText];
+                    nextMsg.swipes = [msg.mes];
                     nextMsg.swipe_id = 0;
                     if (Array.isArray(nextMsg.swipe_info)) {
-                        // swipe_info 必须与 swipes 等长对齐，缺失对应项时置空，避免残留多余条目
-                        nextMsg.swipe_info = activeSwipeIdx < nextMsg.swipe_info.length ? [nextMsg.swipe_info[activeSwipeIdx]] : [];
+                        nextMsg.swipe_info = [nextMsg.swipe_info[activeSwipeIdx]];
                     }
                     activeSwipeIdx = 0;
                     floorChanged = true;
@@ -1172,10 +1246,10 @@ export function planChatMessagesTrim(messages, {
             }
 
             // 清理 swipe_info 中的 extra
-            if (Array.isArray(nextMsg.swipe_info) && extraKeysForFloor.length > 0) {
+            if (aligned && Array.isArray(nextMsg.swipe_info) && extraKeysForFloor.length > 0) {
                 let swipeInfoChanged = false;
                 const nextInfo = nextMsg.swipe_info.map((info, sIdx) => {
-                    if (opts.swipesMode === 'keep' && sIdx !== activeSwipeIdx) {
+                    if (opts.swipesMode !== 'sync' && sIdx !== activeSwipeIdx) {
                         return info;
                     }
                     if (!info || typeof info !== 'object') return info;
@@ -1196,17 +1270,14 @@ export function planChatMessagesTrim(messages, {
             const isAiMsg = nextMsg.is_user === false && (nextMsg.is_system !== true || Boolean(nextMsg.extra?.api) || Array.isArray(nextMsg.swipes));
             const shouldTrimText = (isAiMsg && opts.trimAiText) || (isUserMsg && opts.trimUserText);
 
-            if (shouldTrimText && typeof nextMsg.mes === 'string' && nextMsg.mes.trim()) {
+            if (!unsafeVersions && shouldTrimText && typeof nextMsg.mes === 'string' && nextMsg.mes.trim()) {
                 // 若存在独立 display_text 覆盖显示，跳过以免显示错位
-                if (typeof nextMsg.extra?.display_text === 'string' && nextMsg.extra.display_text.trim()) {
+                const hasDisplay = extra => typeof extra?.display_text === 'string' && extra.display_text.trim();
+                if (hasDisplay(nextMsg.extra) || hasDisplay(nextMsg.swipe_info?.[activeSwipeIdx]?.extra)) {
                     skippedReport.push({ floor: idx, reason: '存在独立 display_text，跳过正文修剪' });
                 } else {
-                    const ruleArg = {
-                        useBuiltInTags: opts.useBuiltInTags,
-                        stripComments: opts.stripComments,
-                        tagRules,
-                    };
-                    const mainTrim = trimSingleMessageText(nextMsg.mes, ruleArg);
+                    const trimText = isUserMsg ? trimUser : trimAi;
+                    const mainTrim = extracted || trimText(nextMsg.mes);
                     if (mainTrim.skipped) {
                         const reportEntry = {
                             floor: idx,
@@ -1216,7 +1287,7 @@ export function planChatMessagesTrim(messages, {
                         skippedReport.push(reportEntry);
                         if (mainTrim.emptyBlocked) {
                             emptyBlockedFloors.push(reportEntry);
-                            for (const rIdx of (mainTrim.blockedRuleIndices || [])) {
+                            for (const rIdx of (isUserMsg ? [] : mainTrim.blockedRuleIndices || [])) {
                                 emptyBlockedByRule.set(rIdx, (emptyBlockedByRule.get(rIdx) || 0) + 1);
                             }
                         }
@@ -1238,7 +1309,11 @@ export function planChatMessagesTrim(messages, {
                                 return swText;
                             }
                             if (opts.swipesMode !== 'sync' || typeof swText !== 'string') return swText;
-                            const subRes = trimSingleMessageText(swText, ruleArg);
+                            if (hasDisplay(nextMsg.swipe_info?.[sIdx]?.extra)) {
+                                skippedReport.push({ floor: idx, reason: `版本 ${sIdx + 1} 有独立显示文本，保留该版本正文` });
+                                return swText;
+                            }
+                            const subRes = trimText(swText);
                             if (!subRes.skipped && subRes.changed) {
                                 swipesUpdated = true;
                                 syncedSwipes++;
@@ -1257,7 +1332,7 @@ export function planChatMessagesTrim(messages, {
             // 5. 内嵌巨型 Base64 媒体转存本地文件或直接剥离
             const pendingUploads = [];
             let mediaChanged = false;
-            if (opts.inlineMediaMode && opts.inlineMediaMode !== 'keep') {
+            if (!unsafeVersions && opts.inlineMediaMode && opts.inlineMediaMode !== 'keep') {
                 if (planMessageInlineMedia(nextMsg, opts.inlineMediaMode, pendingUploads, idx)) {
                     mediaChanged = true;
                     floorChanged = true;
@@ -1275,7 +1350,7 @@ export function planChatMessagesTrim(messages, {
                 if (mediaChanged) {
                     extraNotes.push(pendingUploads.length > 0 ? `转存 Base64 图 ×${pendingUploads.length}` : '移除 Base64 媒体');
                 }
-                if (removedDynFields > 0) extraNotes.push(`附加隐藏字段 ×${removedDynFields}`);
+                if (removedDynFields.size) extraNotes.push(`附加字段 ${[...removedDynFields].join('、')}`);
 
                 const delta = Math.max(0, estimateValueBytes(msg, 0) - estimateValueBytes(nextMsg, 0));
                 savedBytes += delta;
@@ -1315,57 +1390,103 @@ function applyEditInPlace(targetMsg, nextMsg) {
             delete targetMsg[k];
         }
     }
+    // 活跃消息长期存活，旧缓存会连带持有已裁掉的正文、版本和附加字段。
+    msgRootByteCache.delete(targetMsg);
     Object.assign(targetMsg, nextMsg);
 }
 
-/**
- * 将裁剪计划直接原地应用到当前打开的会话内存中并调用 saveChat() 落盘（无备份真删）
- */
-export async function commitTrimToActiveChat(plan) {
-    if (isGenerating()) {
-        throw new Error('酒馆正在生成回复，请等待回复结束后再执行裁剪');
+export function liveStamp(ctx) {
+    return chatStamp(ctx.chat, ctx.chatMetadata, true);
+}
+
+function diskStamp(data) {
+    return chatStamp(data.messages, data.header);
+}
+
+// 活跃会话以当前内存为准，保留原档头和最新聊天元数据。
+export async function readTrimBackup(target, expected) {
+    if (isGenerating()) throw new Error('请等待生成结束');
+    const live = isTargetActiveChat(target);
+    const disk = await fetchSavedChatData(target);
+    if (live !== isTargetActiveChat(target) || isGenerating()) throw new Error('会话已切换或正在生成');
+    const diskVersion = diskStamp(disk);
+    if (!live) {
+        assertUnchanged(expected, diskVersion);
+        return { ...disk, guard: { version: diskVersion } };
     }
     const ctx = getSTContext();
-    if (!ctx || !Array.isArray(ctx.chat) || typeof ctx.saveChat !== 'function') {
-        throw new Error('无法访问当前会话保存接口');
-    }
-    if (!plan?.edits?.length) return 0;
+    const version = liveStamp(ctx);
+    assertUnchanged(expected, version);
+    const header = disk.header || ctx.chatMetadata
+        ? { ...disk.header, chat_metadata: ctx.chatMetadata ?? disk.header?.chat_metadata }
+        : null;
+    return {
+        header, messages: ctx.chat,
+        guard: { version, diskVersion },
+    };
+}
 
-    const sourceChat = ctx.chat;
-    const activeTarget = getActiveChatTarget();
-    const validatePlan = () => {
-        if (isGenerating()) {
-            throw new Error('酒馆正在生成回复，请等待回复结束后再执行裁剪');
-        }
-        const chatChanged = getSTContext()?.chat !== sourceChat || Boolean(activeTarget && !isTargetActiveChat(activeTarget));
+function actualSavings(plan) {
+    let total = 0;
+    for (const edit of plan.edits) {
+        total += byteLength(JSON.stringify(edit.sourceMsg)) - byteLength(JSON.stringify(edit.nextMsg));
+    }
+    plan.savedBytes = Math.max(0, total);
+}
+
+async function saveLiveEdits(ctx, plan) {
+    const rollback = [];
+    try {
         for (const edit of plan.edits) {
-            const targetMsg = sourceChat[edit.floor];
-            const stale = chatChanged || !targetMsg ||
-                (edit.sourceMsg && targetMsg !== edit.sourceMsg) ||
-                targetMsg.mes !== edit.beforeMes;
-            if (stale) {
-                throw new Error(`第 ${edit.floor} 楼内容已发生变化（会话可能已切换或被修改），请重新生成预览后再裁剪`);
+            const msg = ctx.chat[edit.floor];
+            rollback.push({ msg, original: { ...msg }, written: chatStamp([edit.nextMsg]) });
+            applyEditInPlace(msg, edit.nextMsg);
+        }
+        const result = await ctx.saveChat();
+        if (result === false || result?.ok === false || result?.error) throw new Error('酒馆未确认保存');
+    } catch (error) {
+        // 若等待期间其他扩展已修改该楼层，避免覆盖后来写入的数据。
+        for (const { msg, original, written } of rollback) {
+            if (chatStamp([msg]) === written) applyEditInPlace(msg, original);
+        }
+        throw new Error(`保存未确认，请核对存档后重新预览。 ${error.message}`);
+    }
+    bumpArchiveCacheEpoch();
+}
+
+export async function commitTrimToActiveChat(plan, guard = {}) {
+    const ctx = getSTContext();
+    if (!Array.isArray(ctx?.chat) || typeof ctx.saveChat !== 'function') throw new Error('无法访问当前会话保存接口');
+    if (!plan?.edits?.length) return 0;
+    const sourceChat = ctx.chat;
+    const activeTarget = guard.target || getActiveChatTarget();
+    const version = guard.version ?? plan.version ?? liveStamp(ctx);
+    const validate = () => {
+        const current = getSTContext();
+        if (isGenerating() || current?.chat !== sourceChat || (activeTarget && !isTargetActiveChat(activeTarget))) {
+            throw new Error('会话已切换或正在生成，请重新预览');
+        }
+        assertUnchanged(version, liveStamp(current));
+        for (const edit of plan.edits) {
+            const msg = sourceChat[edit.floor];
+            if (!msg || msg !== edit.sourceMsg || msg.mes !== edit.beforeMes) {
+                throw new Error(`第 ${edit.floor} 楼已变化，请重新预览`);
             }
         }
     };
-
-    validatePlan();
+    validate();
     await materializePendingMediaUploads(plan, activeTarget?.charName || ctx.name2 || '');
     if (!plan.edits.length) return 0;
-    // 图片转存会等待网络请求；返回后聊天和楼层可能已改变，写入前必须再次校验。
-    validatePlan();
-
-    for (const edit of plan.edits) {
-        applyEditInPlace(sourceChat[edit.floor], edit.nextMsg);
-    }
-
-    await ctx.saveChat();
-    bumpArchiveCacheEpoch();
-    if (typeof ctx.reloadCurrentChat === 'function') {
+    if (guard.diskVersion) assertUnchanged(guard.diskVersion, diskStamp(await fetchSavedChatData(activeTarget)));
+    validate();
+    actualSavings(plan);
+    await saveLiveEdits(ctx, plan);
+    if (typeof ctx.reloadCurrentChat === 'function' && getSTContext()?.chat === sourceChat
+        && (!activeTarget || isTargetActiveChat(activeTarget)) && !isGenerating()) {
         try {
             await ctx.reloadCurrentChat();
         } catch {
-            // 若重载不可用，内存与磁盘已完成同步
+            notify('warning', '裁剪已保存，当前会话重载失败，请手动刷新');
         }
     }
     return plan.edits.length;
@@ -1406,26 +1527,32 @@ export async function fetchSavedChatData({ isGroup = false, chatId, avatar = '',
  * 若该存档恰好是当前打开的活跃会话，则改为直接修改内存并 saveChat()，
  * 避免后台写盘后被酒馆内存中的旧数据（防抖保存/下一次发送）回写覆盖。
  */
-export async function trimSavedChatFile(targetInfo, trimPlanOptions) {
+export async function trimSavedChatFile(targetInfo, trimPlanOptions, review, guard = {}) {
+    const prepare = messages => reviewedPlan(planChatMessagesTrim(messages, trimPlanOptions), review);
     if (isGenerating()) {
         throw new Error('酒馆正在流式生成中，请稍后再执行清理');
     }
     const cleanTarget = String(targetInfo?.chatId || '').replace(/\.jsonl$/i, '');
     const ctx = getSTContext();
-    if (isTargetActiveChat({ ...targetInfo, chatId: cleanTarget }) && Array.isArray(ctx?.chat) && typeof ctx.saveChat === 'function') {
+    if (isTargetActiveChat({ ...targetInfo, chatId: cleanTarget })) {
+        if (!Array.isArray(ctx?.chat) || typeof ctx.saveChat !== 'function') throw new Error('无法保存当前会话');
+        assertUnchanged(guard.version, liveStamp(ctx));
         const totalFloors = ctx.chat.length;
-        const plan = planChatMessagesTrim(ctx.chat, trimPlanOptions);
+        const plan = prepare(ctx.chat);
         if (plan.changedFloors) {
-            const committed = await commitTrimToActiveChat(plan);
-            return { changedFloors: committed, savedBytes: committed ? plan.savedBytes : 0, totalFloors };
+            const committed = await commitTrimToActiveChat(plan, { ...guard, target: targetInfo });
+            return { changedFloors: committed, savedBytes: committed ? plan.savedBytes : 0, totalFloors, heldFloors: plan.heldFloors };
         }
-        return { changedFloors: 0, savedBytes: 0, totalFloors };
+        return { changedFloors: 0, savedBytes: 0, totalFloors, heldFloors: plan.heldFloors };
     }
 
-    const { header, messages, cleanFile } = await fetchSavedChatData(targetInfo);
-    const plan = planChatMessagesTrim(messages, trimPlanOptions);
+    const disk = await fetchSavedChatData(targetInfo);
+    const { header, messages, cleanFile } = disk;
+    const version = diskStamp(disk);
+    assertUnchanged(guard.version, version);
+    const plan = prepare(messages);
     if (!plan.changedFloors) {
-        return { changedFloors: 0, savedBytes: 0, totalFloors: messages.length };
+        return { changedFloors: 0, savedBytes: 0, totalFloors: messages.length, heldFloors: plan.heldFloors };
     }
 
     await materializePendingMediaUploads(plan, targetInfo.charName || '');
@@ -1433,27 +1560,21 @@ export async function trimSavedChatFile(targetInfo, trimPlanOptions) {
         return { changedFloors: 0, savedBytes: 0, totalFloors: messages.length };
     }
 
+    assertUnchanged(version, diskStamp(await fetchSavedChatData(targetInfo)));
+    if (isGenerating() || isTargetActiveChat(targetInfo)) throw new Error('已切入该存档或正在生成，请重新预览');
+    actualSavings(plan);
     const updatedMessages = messages.slice();
     for (const edit of plan.edits) {
         updatedMessages[edit.floor] = edit.nextMsg;
     }
     const payloadChat = header ? [header, ...updatedMessages] : updatedMessages;
 
-    if (targetInfo.isGroup) {
-        await apiPost('/api/chats/group/save', {
-            id: cleanFile,
-            chat: payloadChat,
-            force: true,
+    const result = targetInfo.isGroup
+        ? await apiPost('/api/chats/group/save', { id: cleanFile, chat: payloadChat })
+        : await apiPost('/api/chats/save', {
+            ch_name: targetInfo.charName, file_name: cleanFile, chat: payloadChat, avatar_url: targetInfo.avatar,
         });
-    } else {
-        await apiPost('/api/chats/save', {
-            ch_name: targetInfo.charName,
-            file_name: cleanFile,
-            chat: payloadChat,
-            avatar_url: targetInfo.avatar,
-            force: true,
-        });
-    }
+    if (result === false || result?.error || result?.ok === false) throw new Error('酒馆拒绝保存，请重新核对存档');
     bumpArchiveCacheEpoch();
 
     // 写盘期间用户可能切换到了该存档：若是当前活跃会话则重载，防止内存旧数据回写覆盖
@@ -1473,6 +1594,7 @@ export async function trimSavedChatFile(targetInfo, trimPlanOptions) {
     return {
         changedFloors: plan.changedFloors,
         savedBytes: plan.savedBytes,
+        heldFloors: plan.heldFloors,
         totalFloors: messages.length,
     };
 }
@@ -1499,14 +1621,15 @@ export async function runAutoSlidingTrimIfNeeded() {
     const sourceChat = ctx.chat;
     try {
         // 仅扫描滑出保护窗口的楼层 [0 .. total - eff.keepFloors - 1]
-        const plan = planChatMessagesTrim(sourceChat, {
+        const plan = reviewedPlan(planChatMessagesTrim(sourceChat, {
             scope: 'all',
             protectRecentFloors: eff.keepFloors,
             trimOptions: eff.trimOptions,
             tagRules: eff.tagRules,
-        });
+        }));
         if (!plan.changedFloors) return;
 
+        const version = liveStamp(ctx);
         await materializePendingMediaUploads(plan, active.charName || '');
         if (!plan.edits.length) return;
 
@@ -1517,13 +1640,11 @@ export async function runAutoSlidingTrimIfNeeded() {
             return;
         }
 
-        let appliedFloors = 0;
+        assertUnchanged(version, liveStamp(liveCtx));
+        await saveLiveEdits(liveCtx, plan);
+        if (!isTargetActiveChat(active) || getSTContext()?.chat !== sourceChat) return;
         for (const edit of plan.edits) {
             const msg = sourceChat[edit.floor];
-            if (!msg || (edit.sourceMsg && msg !== edit.sourceMsg) || msg.mes !== edit.beforeMes) continue;
-            applyEditInPlace(msg, edit.nextMsg);
-            appliedFloors++;
-
             // 若该旧楼层在当前页面 DOM 已渲染，顺手触发酒馆单楼重绘并收起已清空的原生思考折叠条
             const mesEl = typeof document !== 'undefined' ? document.querySelector(`#chat .mes[mesid="${edit.floor}"]`) : null;
             if (typeof liveCtx.updateMessageBlock === 'function' && mesEl) {
@@ -1539,10 +1660,7 @@ export async function runAutoSlidingTrimIfNeeded() {
                 } catch {}
             }
         }
-        if (!appliedFloors) return;
-        await liveCtx.saveChat();
-        bumpArchiveCacheEpoch();
-        console.log(`[ST-Slimmer] 自动滑动裁剪完成：清理 ${appliedFloors} 楼，释放 ${formatBytes(plan.savedBytes)}`);
+        console.log(`[ST-Slimmer] 自动滑动裁剪完成：清理 ${plan.edits.length} 楼，预计释放 ${formatBytes(plan.savedBytes)}`);
     } catch (err) {
         console.warn('[ST-Slimmer] 自动滑动裁剪跳过:', err);
     } finally {
@@ -1745,6 +1863,91 @@ export function renderDualBoxRangeRulesList(rulesListEl, {
 /**
  * 渲染通用标签规则与扫描配置子面板（供当前会话面板和总控台共用）
  */
+function createUserRules(opts, onChange, onText) {
+    const el = document.createElement('div');
+    el.className = 'sts-user-rules';
+    const custom = document.createElement('div');
+    const extract = document.createElement('div');
+    const mode = createCustomSelect({
+        options: [['custom', 'User · 自定义区间'], ['extract', 'User · 提取输入']],
+        value: opts.userMode || 'custom',
+        onChange(value) {
+            opts.userMode = value;
+            sync();
+            onChange?.();
+        },
+    });
+    function sync() {
+        el.hidden = !opts.trimUserText;
+        custom.hidden = opts.userMode === 'extract';
+        extract.hidden = !custom.hidden;
+    }
+    function check(key, title, fallback) {
+        const label = document.createElement('label');
+        label.className = 'sts-check-item';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = opts[key] ?? fallback;
+        box.onchange = () => {
+            opts[key] = box.checked;
+            onChange?.();
+        };
+        label.append(box, title);
+        return label;
+    }
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'sts-btn sts-btn-sm';
+    add.textContent = '＋ 添加 User 区间';
+    const rows = document.createElement('div');
+    const rules = opts.userRules ??= [];
+    const list = renderDualBoxRangeRulesList(rows, {
+        rules, emptyHintText: '', onImmediateChange: onChange, onTextDebounced: onText,
+    });
+    add.onclick = () => {
+        rules.push({ start: '', end: '', mode: 'remove', enabled: true, anchor: 'auto' });
+        list.rerender();
+    };
+    const actions = document.createElement('div');
+    actions.className = 'sts-row';
+    actions.append(add, check('userStripComments', '删除 User HTML 注释', false));
+    custom.append(actions, rows);
+
+    function marker(key, label, fallback) {
+        const input = document.createElement('input');
+        input.className = 'sts-input';
+        input.placeholder = label;
+        input.setAttribute('aria-label', label);
+        input.value = opts[key] ?? fallback;
+        input.oninput = () => { opts[key] = input.value; onText(); };
+        return input;
+    }
+    const start = marker('userStart', 'User 开始标记', DB_START);
+    const end = marker('userEnd', 'User 结束标记', DB_END);
+    const preset = document.createElement('button');
+    preset.type = 'button';
+    preset.className = 'sts-btn sts-btn-sm';
+    preset.textContent = '使用数据库默认标记';
+    preset.onclick = () => {
+        start.value = opts.userStart = DB_START;
+        end.value = opts.userEnd = DB_END;
+        onChange?.();
+    };
+    const fields = document.createElement('div');
+    fields.className = 'sts-form-grid';
+    fields.append(start, end);
+    const toggles = document.createElement('div');
+    toggles.className = 'sts-row';
+    toggles.append(check('userOnly', '仅保留区间内的内容', true), check('userUnwrap', '去除起止标记', true));
+    const help = document.createElement('div');
+    help.className = 'sts-hint';
+    help.textContent = '仅匹配一对完整标记。自定义标记时请确认区间外没有要保留的文字。未匹配、重复或输入为空时保留整楼。';
+    extract.append(preset, fields, toggles, help);
+    el.append(mode, custom, extract);
+    sync();
+    return { el, sync };
+}
+
 export function renderTrimRuleConfigurator(container, {
     trimOptions,
     tagRules,
@@ -1789,6 +1992,7 @@ export function renderTrimRuleConfigurator(container, {
     const grid = document.createElement('div');
     grid.className = 'sts-check-grid sts-check-grid-compact';
 
+    const userPanel = createUserRules(trimOptions, onChange, debouncedTextChange);
     const addToggle = (label, key, hint = '') => {
         const lbl = document.createElement('label');
         lbl.className = 'sts-check-item';
@@ -1798,6 +2002,7 @@ export function renderTrimRuleConfigurator(container, {
         cb.checked = Boolean(trimOptions[key]);
         cb.onchange = () => {
             trimOptions[key] = cb.checked;
+            if (key === 'trimUserText') userPanel.sync();
             for (const sync of chipSyncers) sync();
             onChange?.();
         };
@@ -1809,11 +2014,11 @@ export function renderTrimRuleConfigurator(container, {
 
     addToggle('AI 回复', 'trimAiText');
     addToggle('User 消息', 'trimUserText');
-    addToggle('内置标签规则', 'useBuiltInTags', '<think>、<summy>、状态栏、小剧场等常见冗余标签');
-    addToggle('HTML 注释', 'stripComments');
-    addToggle('原生思维链', 'stripReasoningExtra', 'extra.reasoning 等独立思维链字段');
+    addToggle('AI 内置标签', 'useBuiltInTags', '<think>、<summy>、状态栏、小剧场等常见冗余标签');
+    addToggle('AI HTML 注释', 'stripComments');
+    addToggle('原生思维链（含签名）', 'stripReasoningExtra', '清除思维链及其签名，可能影响切回原模型后继续对话');
 
-    sec.appendChild(grid);
+    sec.append(grid, userPanel.el);
 
     const formGrid = document.createElement('div');
     formGrid.className = 'sts-form-grid';
@@ -1873,17 +2078,32 @@ export function renderTrimRuleConfigurator(container, {
     let rangeListCtrl = null;
     let syncTagSummaryText = () => {};
 
-    function renderSampledDetections(messagesOrBatches) {
+    // 批量扫描只累计统计值，已浏览存档的正文可随切换释放。
+    const tags = new Map();
+    const fields = new Map();
+    function renderSampledDetections(messages, append = false) {
         if (!sec.isConnected) return;
-        const batches = Array.isArray(messagesOrBatches) && Array.isArray(messagesOrBatches[0])
-            ? messagesOrBatches
-            : (Array.isArray(messagesOrBatches) ? [messagesOrBatches] : []);
-        const flatForBloat = batches.length === 1 ? batches[0] : batches.flat();
+        if (!append) {
+            tags.clear();
+            fields.clear();
+        }
+        for (const [id, tag] of sampleDiscoverTagsInMessages(messages, { includeUser: false })) {
+            const prev = tags.get(id);
+            if (prev) prev.floors += tag.floors;
+            else tags.set(id, tag);
+        }
+        for (const item of discoverNonNativeExtraBloat(messages, { includeSmall: true })) {
+            const prev = fields.get(item.id);
+            if (prev) {
+                prev.floors += item.floors;
+                prev.totalBytes += item.totalBytes;
+            } else fields.set(item.id, item);
+        }
 
         // 1. 自动扫描并渲染检出标签胶囊
         discoveredTagsHolder.replaceChildren();
         chipSyncers.length = 0;
-        const found = sampleDiscoverTagsInMessages(batches);
+        const found = new Map([...tags].sort((a, b) => b[1].floors - a[1].floors));
         if (found.size > 0) {
             const tagBox = document.createElement('div');
             tagBox.className = 'sts-discovered-tags';
@@ -1892,7 +2112,7 @@ export function renderTrimRuleConfigurator(container, {
             head.className = 'sts-discovered-tags-head';
             const headLbl = document.createElement('span');
             headLbl.className = 'sts-hint';
-            headLbl.textContent = '检出标签（点击胶囊切换 删 / 留 / 去壳）';
+            headLbl.textContent = 'AI 检出标签（点击胶囊切换 删 / 留 / 去壳）';
             const { btn: chipHelpBtn, panel: chipHelpPanel } = createHelpTipToggle(
                 '点一下标签胶囊就能切换：<b>删</b> = 连标签带里面的字全删；<b>留</b> = 保护起来不删；<b>去壳</b> = 只撕掉外面的 <code>&lt;标签&gt;</code> 符号、留住里面的正文。',
             );
@@ -1956,48 +2176,51 @@ export function renderTrimRuleConfigurator(container, {
         }
 
         // 2. 零硬编码动态反查第三方插件附加大数据字段
-        dynHolder.replaceChildren();
-        if (flatForBloat.length > 0) {
-            const bloatItems = discoverNonNativeExtraBloat(flatForBloat);
-            if (bloatItems.length > 0) {
-                const dynFold = document.createElement('details');
-                dynFold.style.marginTop = '8px';
-                const dynSum = document.createElement('summary');
-                dynSum.className = 'sts-hint';
-                dynSum.title = '第三方插件写入的隐藏数据，按需勾选清理';
-                dynSum.textContent = `其他插件留下的隐藏数据 (${bloatItems.length})`;
-                const dynTip = document.createElement('div');
-                dynTip.className = 'sts-hint';
-                dynTip.style.marginTop = '4px';
-                dynTip.textContent = '提示：这是表格记忆或状态插件存在楼层里的隐藏数据。如果那个插件你还在用就别勾；已经卸载不用了再勾上清掉。';
-                dynFold.append(dynSum, dynTip);
+        renderFields([...fields.values()].sort((a, b) => b.totalBytes - a.totalBytes));
+    }
 
-                const dynGrid = document.createElement('div');
-                dynGrid.className = 'sts-check-grid';
-                dynGrid.style.marginTop = '6px';
-                const pickedDyn = new Set(Array.isArray(trimOptions.dynamicExtraTargets) ? trimOptions.dynamicExtraTargets : []);
-                for (const item of bloatItems) {
-                    const lbl = document.createElement('label');
-                    lbl.className = 'sts-check-item';
-                    lbl.style.fontSize = '12.5px';
-                    const cb = document.createElement('input');
-                    cb.type = 'checkbox';
-                    cb.checked = pickedDyn.has(item.id);
-                    cb.onchange = () => {
-                        if (cb.checked) pickedDyn.add(item.id);
-                        else pickedDyn.delete(item.id);
-                        trimOptions.dynamicExtraTargets = [...pickedDyn];
-                        onChange?.();
-                    };
-                    const sp = document.createElement('span');
-                    sp.textContent = `${item.label} (${item.floors}楼 · ${formatBytes(item.totalBytes)})`;
-                    lbl.append(cb, sp);
-                    dynGrid.appendChild(lbl);
-                }
-                dynFold.appendChild(dynGrid);
-                dynHolder.appendChild(dynFold);
+    function renderFields(bloatItems) {
+        const open = dynHolder.firstElementChild?.open ?? false;
+        dynHolder.replaceChildren();
+        if (!bloatItems.length) return;
+        const dynFold = document.createElement('details');
+        dynFold.open = open;
+        dynFold.style.marginTop = '8px';
+        const dynSum = document.createElement('summary');
+        dynSum.className = 'sts-hint';
+        dynSum.textContent = `存档附加字段 (${bloatItems.length})`;
+        const dynTip = document.createElement('div');
+        dynTip.className = 'sts-hint';
+        dynTip.style.marginTop = '4px';
+        dynTip.textContent = '按扫描样本统计。勾选后会清理目标范围内的同名字段，可能丢失插件状态。批量操作会应用到全部所选存档。';
+        dynFold.append(dynSum, dynTip);
+        const dynGrid = document.createElement('div');
+        dynGrid.className = 'sts-check-grid';
+        dynGrid.style.marginTop = '6px';
+        const pickedDyn = new Set(Array.isArray(trimOptions.dynamicExtraTargets) ? trimOptions.dynamicExtraTargets : []);
+        for (const item of bloatItems) {
+            const lbl = document.createElement('label');
+            lbl.className = 'sts-check-item';
+            lbl.style.fontSize = '12.5px';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = pickedDyn.has(item.id);
+            cb.onchange = () => {
+                if (cb.checked) pickedDyn.add(item.id);
+                else pickedDyn.delete(item.id);
+                trimOptions.dynamicExtraTargets = [...pickedDyn];
+                onChange?.();
+            };
+            const sp = document.createElement('span');
+            sp.textContent = `${item.label} (${item.floors}楼 · ${formatBytes(item.totalBytes)})`;
+            if (item.id === 'extra:reasoning_signature') {
+                sp.append(document.createElement('br'), '勾选原生思维链时已包含签名。单独勾选此项可只删签名。');
             }
+            lbl.append(cb, sp);
+            dynGrid.appendChild(lbl);
         }
+        dynFold.appendChild(dynGrid);
+        dynHolder.appendChild(dynFold);
     }
 
     if (Array.isArray(messagesForScan) && messagesForScan.length > 0) {
@@ -2015,7 +2238,7 @@ export function renderTrimRuleConfigurator(container, {
     const tagSummary = document.createElement('summary');
     syncTagSummaryText = () => {
         const activeRuleCnt = (Array.isArray(tagRules) ? tagRules : []).filter(r => r && r.enabled !== false && (r.start || r.end)).length;
-        tagSummary.textContent = activeRuleCnt > 0 ? `自定义区间规则 (${activeRuleCnt})` : '自定义区间规则';
+        tagSummary.textContent = activeRuleCnt > 0 ? `AI 自定义区间 (${activeRuleCnt})` : 'AI 自定义区间';
     };
     syncTagSummaryText();
     tagFold.appendChild(tagSummary);
@@ -2069,12 +2292,12 @@ export function renderTrimRuleConfigurator(container, {
     container.appendChild(sec);
 
     return {
-        setSampledMessages: (messagesOrBatches, { loadingText = '' } = {}) => {
+        setSampledMessages: (messages, { loadingText = '', append = false } = {}) => {
             if (loadingText) {
                 discoveredTagsHolder.innerHTML = `<div class="sts-hint" style="margin-top:8px;">${escapeHtml(loadingText)}</div>`;
                 return;
             }
-            renderSampledDetections(messagesOrBatches);
+            renderSampledDetections(messages, append);
         },
         setEmptyBlockedRules: (map) => {
             if (map instanceof Map && map.size > 0) tagFold.open = true;
@@ -2091,10 +2314,8 @@ export function renderTrimRuleConfigurator(container, {
     };
 }
 
-/**
- * 零硬编码动态反查会话中由未知第三方插件写入的非原生隐藏大数据字段（不匹配任何写死插件名单，没有则返空）
- */
-export function discoverNonNativeExtraBloat(messages) {
+// 按楼层统计，手动选择时也显示小字段。
+export function discoverNonNativeExtraBloat(messages, { includeSmall = false } = {}) {
     if (!Array.isArray(messages) || !messages.length) return [];
     const stats = new Map(); // id ('extra:k' | 'top:k') -> { id, scope, key, label, floors, totalBytes }
 
@@ -2124,13 +2345,13 @@ export function discoverNonNativeExtraBloat(messages) {
         if (!msg || typeof msg !== 'object') continue;
         const floorSeen = new Set();
         for (const k of Object.keys(msg)) {
-            if (!NATIVE_TOP_MESSAGE_KEYS.has(k) && msg[k] !== undefined && msg[k] !== null) {
+            if (selectableField('top', k) && msg[k] !== undefined && msg[k] !== null) {
                 addHit('top', k, msg[k], floorSeen);
             }
         }
         if (msg.extra && typeof msg.extra === 'object' && !Array.isArray(msg.extra)) {
             for (const ek of Object.keys(msg.extra)) {
-                if (!NATIVE_EXTRA_MESSAGE_KEYS.has(ek) && msg.extra[ek] !== undefined && msg.extra[ek] !== null) {
+                if (selectableField('extra', ek) && msg.extra[ek] !== undefined && msg.extra[ek] !== null) {
                     addHit('extra', ek, msg.extra[ek], floorSeen);
                 }
             }
@@ -2140,7 +2361,7 @@ export function discoverNonNativeExtraBloat(messages) {
                 const sExt = info?.extra;
                 if (!sExt || typeof sExt !== 'object' || Array.isArray(sExt)) continue;
                 for (const ek of Object.keys(sExt)) {
-                    if (!NATIVE_EXTRA_MESSAGE_KEYS.has(ek) && sExt[ek] !== undefined && sExt[ek] !== null) {
+                    if (selectableField('extra', ek) && sExt[ek] !== undefined && sExt[ek] !== null) {
                         addHit('extra', ek, sExt[ek], floorSeen);
                     }
                 }
@@ -2149,7 +2370,7 @@ export function discoverNonNativeExtraBloat(messages) {
     }
 
     return [...stats.values()]
-        .filter(item => item.totalBytes >= 1024 || (item.floors >= 3 && item.totalBytes >= 256))
+        .filter(item => includeSmall || item.totalBytes >= 1024 || (item.floors >= 3 && item.totalBytes >= 256))
         .sort((a, b) => b.totalBytes - a.totalBytes);
 }
 const msgRootByteCache = new WeakMap(); // msgObj -> { mesRef, swipesLen, swipesRef, extraRef, bytes }
@@ -2372,6 +2593,7 @@ export function createTrimInspector({
     archives = [],
     initialArchiveUid = '',
     onSelectArchive = null,
+    onSelection = () => {},
     defaultOpen = true,
     defaultOpenOnNoHit = false,
 } = {}) {
@@ -2440,7 +2662,33 @@ export function createTrimInspector({
     const preEl = document.createElement('pre');
     preEl.className = 'sts-pre sts-inspector-pre';
 
-    bodyEl.append(barEl, notesEl, preEl);
+    const pickLabel = document.createElement('label');
+    pickLabel.className = 'sts-check-item';
+    const pick = document.createElement('input');
+    pick.type = 'checkbox';
+    const pickText = document.createElement('span');
+    pickLabel.append(pick, pickText);
+    barEl.appendChild(pickLabel);
+    const reviewBox = document.createElement('details');
+    reviewBox.className = 'sts-review';
+    const reviewTitle = document.createElement('summary');
+    const list = createReviewList({
+        inspect(edit) {
+            viewMode = 'diff';
+            diffEditIdx = statePlan.edits.indexOf(edit);
+            paintInspectorContent();
+            barEl.scrollIntoView({ block: 'nearest' });
+        },
+        onSelection(selected) {
+            reviewTitle.textContent = `逐楼勾选 · 已选 ${selected.changedFloors} / ${statePlan.edits.length} 楼 · −${formatBytes(selected.savedBytes)}`;
+            const focused = statePlan.edits[diffEditIdx];
+            if (focused) pick.checked = list.isSelected(focused);
+            onSelection(selected);
+        },
+    });
+    pick.onchange = () => list.select(statePlan.edits[diffEditIdx], pick.checked);
+    reviewBox.append(reviewTitle, list.el);
+    bodyEl.append(barEl, notesEl, preEl, reviewBox);
     detailsEl.append(summaryEl, bodyEl);
 
     const skippedBox = document.createElement('div');
@@ -2500,6 +2748,7 @@ export function createTrimInspector({
         if (loadingMsg) {
             detailsEl.hidden = false;
             summaryEl.textContent = loadingMsg;
+            pickLabel.hidden = true;
             pagerEl.hidden = true;
             modeBtn.hidden = true;
             notesEl.hidden = true;
@@ -2511,7 +2760,7 @@ export function createTrimInspector({
         const hasEdits = edits.length > 0;
         const totalMsgs = stateMessages.length;
 
-        if (!hasEdits && !totalMsgs) {
+        if (!hasEdits && !totalMsgs && !archiveSel) {
             detailsEl.hidden = true;
             return;
         }
@@ -2519,6 +2768,7 @@ export function createTrimInspector({
         pagerEl.hidden = false;
 
         const effectiveMode = (viewMode === 'diff' && hasEdits) ? 'diff' : 'raw';
+        pickLabel.hidden = effectiveMode !== 'diff';
         modeBtn.hidden = !(hasEdits && totalMsgs > 0);
         if (!modeBtn.hidden) {
             modeBtn.textContent = effectiveMode === 'diff' ? '查看原文' : '返回预览';
@@ -2531,8 +2781,10 @@ export function createTrimInspector({
             diffEditIdx = Math.max(0, Math.min(edits.length - 1, diffEditIdx));
             const edit = edits[diffEditIdx];
             pinnedFloor = edit.floor;
+            pick.checked = list.isSelected(edit);
+            pickText.textContent = isLargeCut(edit) ? '裁剪本楼 ⚠ 正文删减 ≥90%' : '裁剪本楼';
 
-            summaryEl.textContent = `裁剪效果预览（命中 ${statePlan.changedFloors} 楼 · −${formatBytes(statePlan.savedBytes)}）`;
+            summaryEl.textContent = `裁剪效果预览（命中 ${edits.length} 楼）`;
             floorLabel.textContent = `#${edit.floor} · ${edit.sender || (edit.isUser ? 'User' : 'AI')} (${diffEditIdx + 1}/${edits.length})`;
             prevBtn.disabled = edits.length <= 1;
             nextBtn.disabled = edits.length <= 1;
@@ -2610,21 +2862,31 @@ export function createTrimInspector({
     return {
         el: root,
         setLoading(text = '正在读取存档内容…') {
+            stateMessages = [];
+            statePlan = null;
+            list.update(null, null);
             loadingMsg = text;
+            reviewBox.hidden = true;
             alertBox.replaceChildren();
             skippedBox.replaceChildren();
             paintInspectorContent();
         },
-        update({ messages = [], plan = null, archiveUid = '', errorMsg = '' } = {}) {
+        update({ messages = [], plan = null, review = createReview(), archiveUid = '', errorMsg = '' } = {}) {
             loadingMsg = '';
             const prevMessagesRef = stateMessages;
             stateMessages = Array.isArray(messages) ? messages : [];
             statePlan = plan;
+            reviewBox.hidden = !plan?.edits.length;
+            list.update(plan, review);
             if (archiveSel && archiveUid) archiveSel.value = archiveUid;
 
             paintAlertsAndSkipped(plan, errorMsg);
             if (errorMsg) {
-                detailsEl.hidden = true;
+                detailsEl.hidden = !archiveSel;
+                if (archiveSel) {
+                    loadingMsg = '可切换其他存档';
+                    paintInspectorContent();
+                }
                 return;
             }
 
@@ -2677,9 +2939,8 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
     const workingTrimOptions = structuredClone(eff.trimOptions);
     const workingTagRules = structuredClone(eff.tagRules);
 
-    let scopeMode = 'all';
-    let protectFloors = settings.protectRecentFloorsManual ?? 1;
-    let customRangeText = `0-${Math.max(0, ctx.chat.length - 2)}`;
+    let manualRange = null;
+    const manualReview = createReview();
     let currentPlan = null;
 
     const refreshHeaderMeta = () => {
@@ -2766,62 +3027,38 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
         workingTagRules.splice(0, workingTagRules.length, ...structuredClone(fresh.tagRules));
     }
 
-    function renderManualTab() {
-        contentWrap.replaceChildren();
-        footerActions.replaceChildren();
-
-        // 范围与保护楼层步进器
-        const rangeCard = document.createElement('div');
-        rangeCard.className = 'sts-card sts-chat-range-card';
-
-        const rRow = document.createElement('div');
-        rRow.className = 'sts-row sts-chat-range-controls';
-
-        const maxFloor = Math.max(0, ctx.chat.length - 1);
-        const buildScopeOptions = (mf) => [
-            ['all', `全部楼层 (0~${mf})`],
-            ['custom', '指定楼层区间'],
-        ];
-        const scopeSel = createCustomSelect({
-            options: buildScopeOptions(maxFloor),
-            value: scopeMode,
-        });
-
-        const protWrap = document.createElement('div');
-        protWrap.className = 'sts-chat-protection';
-        protWrap.title = '0 为不保护末尾楼层';
-        protWrap.style.display = scopeMode === 'custom' ? 'none' : '';
-        const protLead = document.createElement('span');
-        protLead.textContent = '保护最近';
-        const protStepper = createNumberStepper({
-            value: protectFloors,
-            min: 0,
-            step: 1,
-            onChange: (val, immediate) => {
-                protectFloors = val;
-                settings.protectRecentFloorsManual = protectFloors;
-                saveSettings();
-                if (immediate) recomputePreview();
-                else schedulePreview();
+    function showManualPurpose(initial) {
+        activePreviewFlush?.();
+        activePreviewFlush = null;
+        currentPlan = null;
+        manualRange = null;
+        const picker = createPurposePicker({
+            initial,
+            onNext(range) {
+                manualRange = range;
+                renderManualTab();
             },
         });
-        const protTail = document.createElement('span');
-        protTail.textContent = '楼';
-        const { btn: protHelpBtn, panel: protHelpPanel } = createHelpTipToggle(
-            '最新的这几楼完全不裁剪（比如填 <b>1</b> 就是留着最新一楼的状态栏和思考草稿方便接着聊，只帮前面的旧楼层减肥）。',
-        );
-        protWrap.append(protLead, protStepper.el, protTail, protHelpBtn);
+        contentWrap.replaceChildren(picker.el);
+        footerMain.textContent = '选择存档用途';
+        footerSub.textContent = '仅对本次手动裁剪生效';
+        footerActions.replaceChildren(picker.next);
+        body.scrollTop = 0;
+    }
 
-        const rangeIn = document.createElement('input');
-        rangeIn.type = 'text';
-        rangeIn.className = 'sts-input sts-chat-range-input';
-        rangeIn.placeholder = '0-50, 80-100';
-        rangeIn.value = customRangeText;
-        rangeIn.style.display = scopeMode === 'custom' ? '' : 'none';
+    function renderManualTab() {
+        if (!manualRange) return showManualPurpose();
+        contentWrap.replaceChildren();
+        footerActions.replaceChildren();
+        body.scrollTop = 0;
 
-        rRow.append(scopeSel, protWrap, rangeIn);
-        rangeCard.append(rRow, protHelpPanel);
-
+        const range = manualRange;
+        const controls = createRangeCard(range, {
+            floors: ctx.chat.length,
+            onBack: () => showManualPurpose(range.purpose),
+            onChange: immediate => immediate ? recomputePreview(false) : schedulePreview(),
+        });
+        const rangeCard = controls.el;
         const heavyHolder = document.createElement('div');
         rangeCard.appendChild(heavyHolder);
 
@@ -2857,15 +3094,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
                 pickOneBtn.type = 'button';
                 pickOneBtn.className = 'sts-btn sts-btn-sm';
                 pickOneBtn.textContent = '单选';
-                pickOneBtn.onclick = () => {
-                    scopeMode = 'custom';
-                    customRangeText = String(hf.floor);
-                    scopeSel.value = 'custom';
-                    protWrap.style.display = 'none';
-                    rangeIn.value = customRangeText;
-                    rangeIn.style.display = '';
-                    recomputePreview(false);
-                };
+                pickOneBtn.onclick = () => controls.selectFloor(hf.floor);
                 const jumpBtn = document.createElement('button');
                 jumpBtn.type = 'button';
                 jumpBtn.className = 'sts-btn sts-btn-sm';
@@ -2888,6 +3117,19 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
         contentWrap.appendChild(ruleHolder);
 
         const inspector = createTrimInspector({
+            onSelection(selected) {
+                execBtn.disabled = !selected.changedFloors;
+                if (selected.changedFloors) {
+                    footerMain.textContent = `已选 ${selected.changedFloors} 楼 · 预计瘦身 ${formatBytes(selected.savedBytes)}`;
+                } else if (selected.heldFloors) {
+                    footerMain.textContent = `已保留全部 ${selected.heldFloors} 楼，可展开逐楼勾选`;
+                } else if (range.protect && ctx.chat.length <= range.count) {
+                    footerMain.textContent = '全部楼层受保护';
+                } else {
+                    const blocked = selected.emptyBlockedFloors.length;
+                    footerMain.textContent = blocked ? `拦截 ${blocked} 楼（正文将空）` : '无可裁剪楼层';
+                }
+            },
             defaultOpen: true,
             defaultOpenOnNoHit: false,
         });
@@ -2901,7 +3143,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
         execBtn.disabled = true;
 
         footerMain.textContent = '分析中…';
-        footerSub.textContent = '直接覆盖原记录 · 无备份';
+        footerSub.textContent = '确认时可先下载备份';
 
         let previewTimer = null;
         let ruleConfigCtrl = null;
@@ -2911,24 +3153,15 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
             if (!inspector.el.isConnected) return;
             if (shouldPersist) persistWorkingRules();
             try {
-                currentPlan = planChatMessagesTrim(ctx.chat, {
-                    scope: scopeMode,
-                    rangeText: customRangeText,
-                    protectRecentFloors: scopeMode === 'custom' ? 0 : protectFloors,
+                const plan = planChatMessagesTrim(ctx.chat, {
+                    ...trimRangeOptions(range),
                     trimOptions: workingTrimOptions,
                     tagRules: workingTagRules,
                 });
-                ruleConfigCtrl?.setEmptyBlockedRules(currentPlan.emptyBlockedByRule);
-                inspector.update({ messages: ctx.chat, plan: currentPlan });
-
-                const emptyFloors = currentPlan.emptyBlockedFloors || [];
-                if (!currentPlan.changedFloors) {
-                    footerMain.textContent = emptyFloors.length ? `拦截 ${emptyFloors.length} 楼（正文将空）` : '无可裁剪楼层';
-                    execBtn.disabled = true;
-                } else {
-                    footerMain.textContent = `命中 ${currentPlan.changedFloors} 楼 · 预计瘦身 ${formatBytes(currentPlan.savedBytes)}`;
-                    execBtn.disabled = false;
-                }
+                plan.version = liveStamp(ctx);
+                currentPlan = plan;
+                ruleConfigCtrl?.setEmptyBlockedRules(plan.emptyBlockedByRule);
+                inspector.update({ messages: ctx.chat, plan, review: manualReview });
             } catch (err) {
                 currentPlan = null;
                 ruleConfigCtrl?.setEmptyBlockedRules(new Map());
@@ -2951,17 +3184,6 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
             persistWorkingRules();
         };
 
-        scopeSel.onchange = () => {
-            scopeMode = scopeSel.value;
-            protWrap.style.display = scopeMode === 'custom' ? 'none' : '';
-            rangeIn.style.display = scopeMode === 'custom' ? '' : 'none';
-            recomputePreview();
-        };
-        rangeIn.oninput = () => {
-            customRangeText = rangeIn.value;
-            schedulePreview();
-        };
-
         ruleConfigCtrl = renderTrimRuleConfigurator(ruleHolder, {
             trimOptions: workingTrimOptions,
             tagRules: workingTagRules,
@@ -2974,21 +3196,24 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
             ruleConfigCtrl?.flush?.();
             if (previewTimer) recomputePreview();
             if (!currentPlan?.changedFloors) return;
-            const plan = currentPlan;
+            const plan = reviewedPlan(currentPlan, manualReview);
+            if (!plan.changedFloors) return;
             execBtn.disabled = true;
-            const ok = await confirmModal({
-                title: '确认执行裁剪',
-                messageHtml: `即将裁剪当前会话的 <strong>${plan.changedFloors}</strong> 个楼层（预计释放 <strong>${formatBytes(plan.savedBytes)}</strong>）。<br><span class="sts-hint">直接覆盖原记录，无备份且不可恢复。</span>`,
-                confirmText: '确认裁剪',
-                danger: true,
+            const decision = await confirmTrim({
+                summary: `${describeTrimRange(trimRangeOptions(range))}。即将裁剪当前会话的 ${plan.changedFloors} 楼，预计释放 ${formatBytes(plan.savedBytes)}。`,
+                targets: [active],
+                read: target => readTrimBackup(target, plan.version),
+                valid: () => execBtn.isConnected,
             });
-            if (!ok) {
+            if (!decision || !execBtn.isConnected) {
                 execBtn.disabled = false;
                 return;
             }
             execBtn.textContent = '裁剪中…';
             try {
-                const count = await commitTrimToActiveChat(plan);
+                const count = await commitTrimToActiveChat(plan, {
+                    target: active, version: plan.version, ...decision.guards.get(active.uid),
+                });
                 if (!count) {
                     execBtn.textContent = EXEC_LABEL;
                     if (stage.isConnected) recomputePreview(false);
@@ -3006,7 +3231,8 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
                 }
             } catch (err) {
                 notify('error', err.message);
-                execBtn.disabled = false;
+                if (execBtn.isConnected && isTargetActiveChat(active)) recomputePreview(false);
+                else footerMain.textContent = '会话已切换，请重新打开裁剪窗口';
                 execBtn.textContent = EXEC_LABEL;
             }
         };
@@ -3183,6 +3409,7 @@ export function renderCurrentChatSlimmerView(body, footer, { onClose, onJumpClos
     tabAuto.onclick = () => {
         if (tabAuto.classList.contains('active')) return;
         activePreviewFlush?.();
+        activePreviewFlush = null;
         tabAuto.classList.add('active');
         tabManual.classList.remove('active');
         renderAutoTab();

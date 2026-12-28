@@ -847,7 +847,7 @@
 /* 全馆存档底栏：左高危描边 · 中计数 · 右主引导物理隔离 */
 .sts-footer-split {
     display: grid;
-    grid-template-columns: auto 1fr auto;
+    grid-template-columns: auto 1fr auto auto;
     align-items: center;
     gap: 8px 10px;
     width: 100%;
@@ -1854,6 +1854,36 @@
     padding: 0 12px 11px;
 }
 
+.sts-user-rules {
+    margin: 9px 0;
+    padding: 10px;
+    border: 1px solid var(--sts-border-soft);
+    border-radius: 10px;
+}
+.sts-user-rules > .sts-select { width: 100%; margin-bottom: 8px; }
+.sts-user-rules .sts-form-grid { margin: 8px 0; }
+.sts-user-rules .sts-input { min-width: 0; }
+.sts-user-rules .sts-row, .sts-review-list .sts-row { flex-wrap: wrap; gap: 6px; }
+.sts-review, .sts-review-archives { margin-top: 8px; font-size: 13px; }
+.sts-review summary { cursor: pointer; font-weight: 600; }
+.sts-review-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--sts-border-soft);
+}
+.sts-review-row label {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+}
+.sts-review-row > span { color: var(--sts-muted); font-size: 12px; }
+.sts-review-archives { max-height: 210px; overflow: auto; overflow-wrap: anywhere; }
+.sts-inspector-bar .sts-check-item[hidden], .sts-user-rules[hidden] { display: none; }
+
 .sts-inspector-bar {
     display: flex;
     align-items: center;
@@ -2076,6 +2106,11 @@
     color: var(--sts-text);
     font-weight: 550;
     text-align: right;
+    overflow-wrap: anywhere;
+}
+
+.sts-backup-status {
+    margin-top: 8px;
     overflow-wrap: anywhere;
 }
 
@@ -2875,9 +2910,15 @@
     .sts-chat-slimmer .sts-field { min-width: 0; }
 }
 
-@media (max-width: 440px) {
+@media (max-width: 600px) {
+    .sts-footer-split > .sts-btn {
+        min-width: 0;
+        padding-inline: 5px;
+        font-size: 13px;
+    }
     .sts-footer-split {
-        grid-template-columns: 1fr 1fr;
+        grid-template-columns: auto 1fr 1fr;
+        column-gap: 5px;
         row-gap: 6px;
     }
     .sts-footer-split-center {
@@ -2961,6 +3002,8 @@ body.qra-enabled #qr--bar.sts-qr-bar:not(:has(.qrq-whitelisted-original)) {
 }
 .sts-chat-tabs .sts-tab { min-width: 0; }
 .sts-chat-range-card { padding: 10px 12px; margin-bottom: 8px; }
+.sts-chat-range-card > .sts-radio-card-head { margin-bottom: 8px; font-weight: 600; }
+.sts-chat-range-card > .sts-hint { margin-top: 6px; }
 .sts-chat-range-controls {
     display: flex;
     align-items: center;

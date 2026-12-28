@@ -1,3 +1,5 @@
+import { prepareThemeBatch } from '../core/theme-import.js';
+import { createZipWriter } from '../core/zip.js';
 /**
  * 正则与 UI 美化主题管家 v1.4
  * 1. 正则分域查重 + 高危回溯(ReDoS)/语法损坏体检 + 漏网脏标签补齐（去重打分自动扣减损坏与高危回溯项）；
@@ -17,7 +19,6 @@ import {
     getSTContext,
     isGenerating,
     notify,
-    resumeNativeFileInput,
     safeAsync,
     safeImport,
     sanitizeFileName,
@@ -2010,7 +2011,7 @@ let cachedUiThemes = null;
 // 记录本次会话内由本插件新增或修改写盘的主题（因酒馆 power-user.js 内部 themes 数组未导出，切换或试穿时需补刷最新字段）
 const sessionSavedThemes = new Map();
 
-async function fetchAllUiThemes({ useCache = false } = {}) {
+async function fetchAllUiThemes({ strict = false, useCache = false } = {}) {
     let themes = [];
     let activeTheme = '';
     const sel = typeof document !== 'undefined' ? document.getElementById('themes') : null;
@@ -2024,6 +2025,7 @@ async function fetchAllUiThemes({ useCache = false } = {}) {
 
     try {
         const data = await apiPost('/api/settings/get', {});
+        if (strict && !Array.isArray(data?.themes)) throw new Error('无法读取美化列表');
         if (Array.isArray(data?.themes)) {
             themes = data.themes;
             cachedUiThemes = themes;
@@ -2036,6 +2038,7 @@ async function fetchAllUiThemes({ useCache = false } = {}) {
             activeTheme = parsed?.power_user?.theme || '';
         }
     } catch (err) {
+        if (strict) throw err;
         console.warn('[ST-Slimmer] 读取美化主题列表失败:', err);
         if (Array.isArray(cachedUiThemes)) themes = cachedUiThemes;
     }
@@ -2058,6 +2061,7 @@ async function saveUiThemeData(themeObj) {
 
     if (typeof document !== 'undefined') {
         const sel = document.getElementById('themes');
+        if (sel instanceof HTMLSelectElement) bindSessionThemeSelector(sel);
         if (sel instanceof HTMLSelectElement && ![...sel.options].some(o => o.value === themeObj.name)) {
             const opt = document.createElement('option');
             opt.value = themeObj.name;
@@ -2089,86 +2093,6 @@ async function deleteUiThemeByName(name) {
             }
         }
     }
-}
-
-// 轻量零依赖纯前端 ZIP 打包器
-let crcTableCache = null;
-function computeCrc32(bytes) {
-    if (!crcTableCache) {
-        crcTableCache = new Uint32Array(256);
-        for (let i = 0; i < 256; i++) {
-            let c = i;
-            for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-            crcTableCache[i] = c >>> 0;
-        }
-    }
-    let crc = 0xffffffff;
-    for (let i = 0; i < bytes.length; i++) crc = crcTableCache[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
-    return (crc ^ 0xffffffff) >>> 0;
-}
-
-function buildSimpleZipBytes(files) {
-    const enc = new TextEncoder();
-    const localParts = [];
-    const cdParts = [];
-    let offset = 0;
-    let cdSize = 0;
-
-    const now = new Date();
-    const dosYear = Math.max(0, Math.min(127, now.getFullYear() - 1980));
-    const dosDate = (dosYear << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
-    const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
-
-    for (const f of files) {
-        const nameBytes = enc.encode(f.name);
-        const dataBytes = enc.encode(String(f.content || ''));
-        const crc = computeCrc32(dataBytes);
-
-        const lh = new DataView(new ArrayBuffer(30));
-        lh.setUint32(0, 0x04034b50, true);
-        lh.setUint16(4, 20, true);
-        lh.setUint16(6, 0x0800, true);
-        lh.setUint16(10, dosTime, true);
-        lh.setUint16(12, dosDate, true);
-        lh.setUint32(14, crc, true);
-        lh.setUint32(18, dataBytes.length, true);
-        lh.setUint32(22, dataBytes.length, true);
-        lh.setUint16(26, nameBytes.length, true);
-        localParts.push(new Uint8Array(lh.buffer), nameBytes, dataBytes);
-
-        const cd = new DataView(new ArrayBuffer(46));
-        cd.setUint32(0, 0x02014b50, true);
-        cd.setUint16(4, 20, true);
-        cd.setUint16(6, 20, true);
-        cd.setUint16(8, 0x0800, true);
-        cd.setUint16(12, dosTime, true);
-        cd.setUint16(14, dosDate, true);
-        cd.setUint32(16, crc, true);
-        cd.setUint32(20, dataBytes.length, true);
-        cd.setUint32(24, dataBytes.length, true);
-        cd.setUint16(28, nameBytes.length, true);
-        cd.setUint32(42, offset, true);
-        cdParts.push(new Uint8Array(cd.buffer), nameBytes);
-
-        offset += 30 + nameBytes.length + dataBytes.length;
-        cdSize += 46 + nameBytes.length;
-    }
-
-    const eocd = new DataView(new ArrayBuffer(22));
-    eocd.setUint32(0, 0x06054b50, true);
-    eocd.setUint16(8, files.length, true);
-    eocd.setUint16(10, files.length, true);
-    eocd.setUint32(12, cdSize, true);
-    eocd.setUint32(16, offset, true);
-
-    const totalLen = offset + cdSize + 22;
-    const out = new Uint8Array(totalLen);
-    let pos = 0;
-    for (const part of [...localParts, ...cdParts, new Uint8Array(eocd.buffer)]) {
-        out.set(part, pos);
-        pos += part.length;
-    }
-    return out;
 }
 
 const themeRenderSeqs = new WeakMap();
@@ -2207,14 +2131,107 @@ function applyTavernThemeByName(targetName) {
         sel.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
+    if (!boundThemeSelectors.has(sel)) syncSessionTheme(sel);
+    return true;
+}
+
+const boundThemeSelectors = new WeakSet();
+
+// Native update/delete consult a private array that omits themes created via the API.
+// Only handle entries saved by this session. Leave all other native actions alone.
+let sessionActionPending = false;
+function handleSessionAction(event) {
+    const button = event.target?.closest?.('#ui-preset-update-button, #ui-preset-delete-button, #ui-preset-save-button');
+    if (!button) return;
+    const sel = document.getElementById('themes');
+    const name = sel?.value;
+    if (!sessionSavedThemes.has(name)) return;
+    event.stopImmediatePropagation();
+    event.preventDefault();
+    if (sessionActionPending) return;
+    sessionActionPending = true;
+    safeAsync(async () => {
+        const host = await safeImport(POWER_USER_MODULE);
+        const deleting = button.id === 'ui-preset-delete-button';
+        let target = name;
+        if (button.id === 'ui-preset-save-button') {
+            const ctx = getSTContext();
+            const entered = await ctx.callGenericPopup('输入美化名称', ctx.POPUP_TYPE.INPUT, name);
+            if (!entered) return;
+            const utils = await safeImport('../../../../../utils.js');
+            target = await utils.getSanitizedFilename(String(entered));
+            if (!target) return;
+        }
+        if (deleting) {
+            const ctx = getSTContext();
+            const message = '确认删除美化「' + escapeHtml(name) + '」？';
+            const ok = ctx?.callGenericPopup && ctx.POPUP_TYPE
+                ? await ctx.callGenericPopup(message, ctx.POPUP_TYPE.CONFIRM)
+                : await confirmModal({ title: '删除美化', messageHtml: message, danger: true });
+            if (!ok) return;
+        }
+        if (sel.value !== name || host?.power_user?.theme !== name || !sessionSavedThemes.has(name)) {
+            notify('warning', '当前美化已变化，请重新选择后再操作');
+            return;
+        }
+        if (deleting) await deleteUiThemeByName(name);
+        else {
+            await saveUiThemeData(host.getThemeObject(target));
+            if (target !== name && sel.value === name && host.power_user.theme === name) {
+                sel.value = target;
+                host.power_user.theme = target;
+                getSTContext()?.saveSettingsDebounced?.();
+            }
+        }
+        themeParsedMetaCache.delete(target);
+        cachedThemeAudit = null;
+        await deleteScanSnapshot(THEME_SNAPSHOT_KEY).catch(() => {});
+        notify('success', (deleting ? '已删除' : '已保存') + '美化「' + target + '」');
+    }, '美化操作失败')().finally(() => { sessionActionPending = false; });
+}
+
+function bindSessionThemeSelector(sel) {
+    if (boundThemeSelectors.has(sel)) return;
+    boundThemeSelectors.add(sel);
+    document.addEventListener?.('click', handleSessionAction, true);
+    // Native Save As can register a session-only theme in the private list.
+    // Keep its original position and hand subsequent changes back to the host.
+    if (typeof MutationObserver === 'function') {
+        new MutationObserver(records => {
+            for (const record of records) {
+                for (const option of record.addedNodes) {
+                    const name = option.value;
+                    if (!sessionSavedThemes.has(name) || option.parentNode !== sel) continue;
+                    const original = [...sel.options].find(o => o !== option && o.value === name);
+                    if (!original) continue;
+                    const selected = option.selected;
+                    option.remove();
+                    if (selected) original.selected = true;
+                    sessionSavedThemes.delete(name);
+                    themeParsedMetaCache.delete(name);
+                    cachedUiThemes = null;
+                    cachedThemeAudit = null;
+                    deleteScanSnapshot(THEME_SNAPSHOT_KEY).catch(() => {});
+                }
+            }
+        }).observe(sel, { childList: true });
+    }
+    const update = () => syncSessionTheme(sel);
+    if (typeof globalThis.jQuery === 'function') globalThis.jQuery(sel).on('change.stSlimmer', update);
+    else sel.addEventListener('change', update);
+}
+
+function syncSessionTheme(sel) {
+    const targetName = sel.value;
     // 若该主题在本次会话中刚经本插件新建、合并或剥离坏链，同步刷写最新字段到 power_user 与页面样式
     const freshTheme = sessionSavedThemes.get(targetName);
     if (freshTheme) {
         safeImport(POWER_USER_MODULE).then((puMod) => {
             const pu = puMod?.power_user;
             if (!pu || pu.theme !== targetName) return;
+            const fields = puMod.getThemeObject(targetName);
             for (const [k, v] of Object.entries(freshTheme)) {
-                if (k !== 'name' && v !== undefined) pu[k] = structuredClone(v);
+                if (k !== 'name' && Object.hasOwn(fields, k) && v !== undefined) pu[k] = structuredClone(v);
             }
             const rootStyle = document.documentElement?.style;
             if (rootStyle) {
@@ -2228,7 +2245,6 @@ function applyTavernThemeByName(targetName) {
             getSTContext()?.saveSettingsDebounced?.();
         }).catch(() => {});
     }
-    return true;
 }
 
 /**
@@ -2342,7 +2358,7 @@ function openThemeGroupMergeModal({ clusters, activeTheme = '', isImport = false
             id: 'sts-modal-theme-merge',
             title: '<i class="fa-solid fa-layer-group"></i><span>同源美化去重与合并</span>',
             size: 'wide',
-            onClose: () => finish(isImport ? { action: 'cancel' } : anyApplied),
+            onClose: () => { if (!busy) finish(isImport ? { action: 'cancel' } : anyApplied); },
         });
 
         const render = () => {
@@ -2364,7 +2380,8 @@ function openThemeGroupMergeModal({ clusters, activeTheme = '', isImport = false
             }));
 
             const checkedSources = uiMembers.filter(m => m.id !== baseId && (m.lockedSource || checkedIds.has(m.id)));
-            const deletableSources = checkedSources.filter(m => !m.isIncoming);
+            const deletableSources = checkedSources.filter(m => !m.isIncoming &&
+                !(isImport && (m.isActive || isSameResourceName(m.name, baseMember.name))));
             const primarySource = checkedSources[0] || null;
 
             const baseCss = baseMember.rawData?.custom_css || '';
@@ -2514,6 +2531,7 @@ function openThemeGroupMergeModal({ clusters, activeTheme = '', isImport = false
             const cancelBtn = document.createElement('button');
             cancelBtn.type = 'button';
             cancelBtn.className = 'sts-btn';
+            cancelBtn.disabled = busy;
             cancelBtn.textContent = isImport ? '取消' : '关闭';
             cancelBtn.onclick = () => {
                 finish(isImport ? { action: 'cancel' } : anyApplied);
@@ -2525,7 +2543,10 @@ function openThemeGroupMergeModal({ clusters, activeTheme = '', isImport = false
                 const coexistBtn = document.createElement('button');
                 coexistBtn.type = 'button';
                 coexistBtn.className = 'sts-btn';
-                coexistBtn.disabled = busy;
+                const incoming = cl.members.find(m => m.isIncoming);
+                const sameName = cl.members.some(m => !m.isIncoming && isSameResourceName(m.name, incoming.name));
+                coexistBtn.disabled = busy || sameName;
+                if (sameName) coexistBtn.title = '同名美化无法共存';
                 coexistBtn.textContent = '共存导入';
                 coexistBtn.onclick = () => {
                     finish({ action: 'coexist' });
@@ -2549,6 +2570,17 @@ function openThemeGroupMergeModal({ clusters, activeTheme = '', isImport = false
                     }
 
                     const needSaveBase = mergeOptions || baseMember.isIncoming;
+                    if (isImport && readDomLiveThemesState().activeTheme !== activeTheme) {
+                        throw new Error('当前美化已切换，请重试');
+                    }
+                    if (isImport && isSameResourceName(activeTheme, finalTheme.name)) {
+                        const ok = await confirmModal({
+                            title: '更新当前美化？',
+                            messageHtml: '合并会覆盖正在使用的「' + escapeHtml(activeTheme) + '」并重新应用，未保存的调整会丢失。',
+                            confirmText: '覆盖并应用', danger: true,
+                        });
+                        if (!ok) return;
+                    }
                     if (needSaveBase) {
                         await saveUiThemeData(finalTheme);
                         themeParsedMetaCache.delete(finalTheme.name);
@@ -2587,7 +2619,7 @@ function openThemeGroupMergeModal({ clusters, activeTheme = '', isImport = false
                     notify('success', `已保留「${finalTheme.name}」${deletedCount > 0 ? `并清理 ${deletedCount} 套同源美化` : ''}`);
 
                     if (isImport) {
-                        finish({ action: 'merged', handled: true });
+                        finish({ action: 'merged', name: finalTheme.name });
                         close();
                         return;
                     }
@@ -2608,10 +2640,15 @@ function openThemeGroupMergeModal({ clusters, activeTheme = '', isImport = false
                         }
                         initClusterSelection(Math.min(clusterIdx, workingClusters.length - 1));
                     }
+                } catch (error) {
+                    if (!isImport) throw error;
+                    finish({ action: 'failed', error });
+                    close();
                 } finally {
                     busy = false;
+                    if (body.isConnected) render();
+                    else finish(isImport ? { action: 'cancel' } : anyApplied);
                 }
-                if (body.isConnected) render();
             };
 
             if (deletableSources.length > 0) {
@@ -3124,9 +3161,9 @@ export async function renderThemeCleanupView(bodyEl, footerEl, { onClose, useCac
         const rerender = () => renderThemeCleanupView(bodyEl, footerEl, { onClose, useCache: true });
         const items = [];
 
-        const sourceNames = Array.isArray(cachedUiThemes)
+        const sourceNames = domState.liveNames ?? (Array.isArray(cachedUiThemes)
             ? cachedUiThemes.map(t => String(t?.name || '')).filter(Boolean)
-            : [...(cachedThemeAudit?.themesMetaMap?.keys() || [])];
+            : [...(cachedThemeAudit?.themesMetaMap?.keys() || [])]);
 
         for (const name of sourceNames) {
             const fullObj = themeByName.get(name) || null;
@@ -3323,7 +3360,9 @@ export async function renderThemeCleanupView(bodyEl, footerEl, { onClose, useCac
                     usedNames.add(fname.toLowerCase());
                     return { name: fname, content: JSON.stringify(th, null, 2) };
                 });
-                const zipBytes = buildSimpleZipBytes(files);
+                const zip = createZipWriter();
+                for (const file of files) zip.add(file.name, file.content);
+                const zipBytes = zip.finish();
                 downloadTextFile(zipBytes, `酒馆美化备份_${picked.length}套.zip`, 'application/zip');
                 notify('success', `已打包导出 ${picked.length} 套美化`);
             }
@@ -3380,11 +3419,12 @@ export async function renderThemeCleanupView(bodyEl, footerEl, { onClose, useCac
                 { value: 'locked', label: `已上锁 (${lockedCount})`, match: i => i.userLocked },
             ],
             sortOptions: [
+                { value: 'native', label: '酒馆顺序' },
                 { value: 'size', label: '体积 ↓', compare: (a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0) },
                 { value: 'assets', label: '外链数 ↓', compare: (a, b) => (b.assets?.length || 0) - (a.assets?.length || 0) },
                 { value: 'name', label: '名称 A-Z', compare: (a, b) => a.name.localeCompare(b.name) },
             ],
-            defaultSort: 'size',
+            defaultSort: 'native',
             items,
             extraFooterButtons: [exportBtn],
             onSelectionChange: (selIds) => {
@@ -3587,73 +3627,149 @@ export async function openThemeCleanupModal() {
     return { close };
 }
 
-/**
- * 拦截导入新 UI 美化主题：记录原始基线指纹，若发现同源旧美化则弹出「同源去重合并」向导
- */
-export async function processThemeImport(input, file) {
-    if (!getSettings().interceptThemeImport || !file) {
-        resumeNativeFileInput(input, ['change']);
+// Only compare against the library that existed before this selection.
+async function importOneTheme(row, library, fingerprints, yieldIfNeeded) {
+    const newTheme = row.theme;
+    if (isSameResourceName(newTheme.name, 'Default')) {
+        row.skip = '系统美化受保护';
         return;
     }
-    let newTheme;
-    try {
-        newTheme = JSON.parse(await file.text());
-    } catch {
-        resumeNativeFileInput(input, ['change']);
+    const { activeTheme, liveNames } = readDomLiveThemesState();
+    if (liveNames?.some(n => isSameResourceName(n, newTheme.name)) &&
+        !library.some(t => isSameResourceName(t.name, newTheme.name))) {
+        row.skip = '列表已变动，请刷新后重试';
         return;
     }
-    if (!newTheme || typeof newTheme !== 'object' || !newTheme.name) {
-        resumeNativeFileInput(input, ['change']);
-        return;
+    if (/@import/i.test(newTheme.custom_css)) {
+        const ok = await confirmModal({
+            title: '美化包含 @import',
+            messageHtml: '「' + escapeHtml(newTheme.name) + '」应用时可能从外部网站加载样式，确定信任来源并导入吗？',
+            confirmText: '继续导入', focusCancel: true,
+        });
+        if (!ok) {
+            row.skip = '已取消';
+            return;
+        }
     }
-
-    const { themes, activeTheme } = await fetchAllUiThemes();
     const newFp = prepareThemeFingerprint(newTheme);
     const candidates = [];
-    for (const oldTheme of themes) {
+    for (const oldTheme of library) {
         if (!oldTheme?.name || oldTheme.name === 'Default') continue;
-        const exact = isSameResourceName(newTheme.name, oldTheme.name);
-        if (exact) {
+        await yieldIfNeeded();
+        if (isSameResourceName(newTheme.name, oldTheme.name)) {
             candidates.push({ oldTheme, sim: { score: 1, reason: '同名美化主题' } });
             continue;
         }
-        const sim = evaluatePreparedThemeSimilarity(newFp, prepareThemeFingerprint(oldTheme));
-        if (sim.score >= 0.74) {
-            candidates.push({ oldTheme, sim });
+        if (!fingerprints.has(oldTheme)) fingerprints.set(oldTheme, prepareThemeFingerprint(oldTheme));
+        const sim = evaluatePreparedThemeSimilarity(newFp, fingerprints.get(oldTheme));
+        if (sim.score >= 0.74) candidates.push({ oldTheme, sim });
+    }
+    if (candidates.length) {
+        candidates.sort((a, b) => b.sim.score - a.sim.score);
+        const result = await openThemeGroupMergeModal({
+            activeTheme, isImport: true,
+            clusters: [{
+                id: 'import_theme_cluster',
+                title: extractSeriesDisplayName(newTheme.name),
+                reason: candidates[0].sim.reason,
+                members: [
+                    buildThemeClusterMemberMeta(newTheme, { isIncoming: true }),
+                    ...candidates.map(({ oldTheme }) => buildThemeClusterMemberMeta(oldTheme, { isActive: oldTheme.name === activeTheme })),
+                ],
+            }],
+        });
+        if (result?.action === 'failed') throw result.error;
+        if (result?.action === 'merged') {
+            row.saved = result.name;
+            return;
+        }
+        if (result?.action !== 'coexist') {
+            row.skip = '已取消';
+            return;
         }
     }
-    candidates.sort((a, b) => b.sim.score - a.sim.score);
+    await saveUiThemeData(newTheme);
+    row.saved = newTheme.name;
+}
 
-    if (!candidates.length) {
-        recordCssBaseline(newTheme.name, newTheme.custom_css || '');
-        resumeNativeFileInput(input, ['change']);
-        return;
+async function runThemeImport(files, batch) {
+    const host = await safeImport(POWER_USER_MODULE);
+    if (!host?.getThemeObject) throw new Error('无法读取酒馆美化字段，请刷新后重试');
+    const rows = await prepareThemeBatch(files, host.getThemeObject);
+    const pending = rows.filter(r => !r.error && !r.skip);
+    const fingerprints = new WeakMap();
+    const yieldIfNeeded = createFrameYielder(12);
+    if (pending.length) {
+        try {
+            const { themes } = await fetchAllUiThemes({ strict: true });
+            batch.originalNames ??= new Set(themes.map(t => t?.name));
+        } catch {
+            for (const row of pending) {
+                row.error = '读取美化列表失败';
+                row.retry = true;
+            }
+        }
     }
-
-    const cluster = {
-        id: 'import_theme_cluster',
-        title: extractSeriesDisplayName(newTheme.name),
-        reason: candidates[0].sim.reason,
-        members: [
-            buildThemeClusterMemberMeta(newTheme, { isIncoming: true, id: '__incoming__' }),
-            ...candidates.map(c => buildThemeClusterMemberMeta(c.oldTheme, { isActive: c.oldTheme.name === activeTheme })),
-        ],
-    };
-
-    const res = await openThemeGroupMergeModal({
-        clusters: [cluster],
-        activeTheme,
-        isImport: true,
-    });
-    if (res?.action === 'coexist') {
-        recordCssBaseline(newTheme.name, newTheme.custom_css || '');
-        resumeNativeFileInput(input, ['change']);
-        return;
+    for (const row of pending) {
+        if (row.error) continue;
+        try {
+            // Reconcile earlier merges/deletions without comparing siblings in this batch.
+            const library = cachedUiThemes.filter(t => batch.originalNames.has(t?.name));
+            await importOneTheme(row, library, fingerprints, yieldIfNeeded);
+        } catch (error) {
+            console.warn('[ST-Slimmer] 美化导入失败', error);
+            row.error = '导入失败，请重试';
+            row.retry = true;
+        }
     }
-
-    input.value = '';
-    if (res?.handled) {
+    const saved = rows.filter(r => r.saved);
+    if (saved.length) {
         cachedThemeAudit = null;
-        deleteScanSnapshot(THEME_SNAPSHOT_KEY).catch(() => {});
+        themeParsedMetaCache.clear();
+        await deleteScanSnapshot(THEME_SNAPSHOT_KEY).catch(() => {});
     }
+    const issues = rows.filter(r => !r.saved);
+    if (!issues.length) {
+        if (batch.single && saved[0].saved !== readDomLiveThemesState().activeTheme) {
+            const name = saved[0].saved;
+            const apply = await confirmModal({
+                title: '美化已导入',
+                messageHtml: '立即应用「' + escapeHtml(name) + '」？',
+                confirmText: '立即应用', cancelText: '保持当前', focusCancel: true,
+            });
+            if (apply) applyTavernThemeByName(name);
+        } else {
+            notify('success', '已导入 ' + saved.length + ' 套美化');
+        }
+        return;
+    }
+    const retry = issues.filter(r => r.retry).map(r => r.file);
+    const skipped = issues.filter(r => r.skip).length;
+    const details = issues.map(r => {
+        const label = r.file.name + (r.theme ? ' → ' + r.theme.name : '');
+        return '<div>' + escapeHtml(label + ' · ' + (r.skip || r.error)) + '</div>';
+    }).join('');
+    if (rows.length === 1 && !retry.length) {
+        if (issues[0].skip !== '已取消') notify('warning', issues[0].skip || issues[0].error);
+        return;
+    }
+    const again = await confirmModal({
+        title: '美化导入结果',
+        messageHtml: '成功 ' + saved.length + ' · 跳过 ' + skipped + ' · 失败 ' + (issues.length - skipped)
+            + '<details><summary>查看详情</summary>' + details + '</details>',
+        confirmText: retry.length ? '重试失败项' : '完成',
+        cancelText: retry.length ? '完成' : '', focusCancel: Boolean(retry.length),
+    });
+    if (again && retry.length) return retry;
+}
+
+let importQueue = Promise.resolve();
+export function processThemeImport(files) {
+    const task = importQueue.then(async () => {
+        const batch = { single: files.length === 1 };
+        let pending = files;
+        while (pending?.length) pending = await runThemeImport(pending, batch);
+    });
+    importQueue = task.catch(() => {});
+    return task;
 }

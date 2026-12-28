@@ -29,6 +29,18 @@ function scheduleLazyRegexGuard(delayMs = 2500) {
     }, delayMs);
 }
 
+const themeInputs = ['ui_preset_import_file', 'theme_import_file'];
+const originalMultiple = new WeakMap();
+
+export function syncThemePicker() {
+    for (const id of themeInputs) {
+        const input = document.getElementById(id);
+        if (!input) continue;
+        if (!originalMultiple.has(input)) originalMultiple.set(input, input.multiple);
+        input.multiple = getSettings().interceptThemeImport || originalMultiple.get(input);
+    }
+}
+
 export function initLazyInterceptors() {
     if (typeof document === 'undefined' || interceptorsBound) return;
     interceptorsBound = true;
@@ -71,13 +83,18 @@ export function initLazyInterceptors() {
     });
 
     // 4. UI 美化主题导入双向覆盖查重代理 (#ui_preset_import_file / #theme_import_file)
+    syncThemePicker();
+    document.addEventListener('click', e => {
+        if (themeInputs.includes(e.target?.id)) syncThemePicker();
+    }, true);
     bindFileInputInterceptor({
-        inputIds: ['ui_preset_import_file', 'theme_import_file'],
-        extRegex: /\.json$/i,
+        inputIds: themeInputs,
+        multiple: true,
         isEnabled: () => Boolean(getSettings().interceptThemeImport),
-        onFile: async (input, file) => {
+        onFile: async (input, files) => {
+            input.value = '';
             const { processThemeImport } = await import('../modules/regex-theme-manager.js');
-            return processThemeImport(input, file);
+            return processThemeImport(files);
         },
         errorLabel: '美化导入查重处理异常',
         events: ['change'],

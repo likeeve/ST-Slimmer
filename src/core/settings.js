@@ -61,7 +61,6 @@ export const DEFAULT_SETTINGS = {
     // 聊天记录裁剪全局默认配置（自动裁剪默认严格关闭！）
     autoTrimGlobalEnabled: false,
     autoTrimKeepFloors: 100,
-    protectRecentFloorsManual: 1,
     trimOptions: { ...DEFAULT_TRIM_OPTIONS },
     tagRules: [], // { enabled: true, start: '<summy>', end: '</summy>', mode: 'remove' | 'keep' | 'unwrap' }
 

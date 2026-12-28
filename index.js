@@ -8,11 +8,12 @@ import {
     EXTENSION_ID,
     bumpArchiveCacheEpoch,
     getActiveChatTarget,
+    isTargetActiveChat,
     getSTContext,
     notify,
     safeAsync,
 } from './src/core/context.js';
-import { initLazyInterceptors } from './src/core/interceptors.js';
+import { initLazyInterceptors, syncThemePicker } from './src/core/interceptors.js';
 import { monitor, markAppReady } from './src/core/performance.js';
 import { clearAllScanSnapshots } from './src/core/scan-store.js';
 import { noteChatEdit } from './src/core/regex-scope.js';
@@ -110,13 +111,13 @@ const DRAWER_TOGGLE_GROUPS = [
     },
     {
         id: 'guards',
-        title: '查重与联动',
+        title: '便捷功能',
         icon: 'fa-shield-halved',
         items: [
             ['interceptPresetImport', '预设导入', 'fa-sliders', '导入预设时识别旧版本，可迁移条目开关与自建条目'],
             ['interceptCharImport', '同名角色卡', 'fa-id-card', '导入同名卡时可无损覆盖，保留全部聊天记录'],
             ['interceptWorldImport', '世界书导入', 'fa-book-atlas', '导入世界书时按条目重合度查重合并'],
-            ['interceptThemeImport', '主题导入', 'fa-swatchbook', '导入美化主题时提示重复并可合并'],
+            ['interceptThemeImport', '美化导入', 'fa-swatchbook', '支持批量导入，识别无效文件和同源美化，默认保持当前美化'],
             ['promptWorldOnCharDelete', '删卡清世界书', 'fa-link-slash', '删除角色时询问是否顺带删除其独占绑定的世界书'],
             ['silentRegexGuard', '异常正则', 'fa-code', '切换预设后静默检测失效 / 高危正则'],
             ['autoUpdateCheck', '更新提醒', 'fa-bell', '检测到新版本发布时自动弹窗提醒（免梯子可用）'],
@@ -259,6 +260,7 @@ function mountExtensionSettingsDrawer() {
         cb.checked = Boolean(settings[key]);
         cb.addEventListener('change', () => {
             getSettings()[key] = cb.checked;
+            if (key === 'interceptThemeImport') syncThemePicker();
             saveSettings();
             if (key === 'showPerfOrb') return void safeAsync(syncPerformance, '悬浮球加载失败')();
             refreshSectionMeta();
@@ -305,26 +307,20 @@ function bindTavernEvents() {
         if (et[k]) es.on(et[k], bumpArchiveCacheEpoch);
     }
 
-    // 生成结束后延迟检查自动滑动裁剪；未开启任何自动裁剪时在事件入口直接 O(1) 短路，零定时器开销
-    const hasAnyAutoTrimConfigured = () => {
-        const s = getSettings();
-        if (s.autoTrimGlobalEnabled) return true;
-        const profiles = s.characterProfiles;
-        if (!profiles || typeof profiles !== 'object') return false;
-        return Object.values(profiles).some(p => p?.autoMode === 'on');
-    };
-    const runAutoTrim = safeAsync(async () => {
-        const active = getActiveChatTarget();
-        if (!active || !getEffectiveChatSlimConfig(active.profileKey).autoEnabled) return;
+    // 仅检查当前角色配置，延时和动态加载期间切换会话则放弃本次任务。
+    const runAutoTrim = safeAsync(async target => {
+        if (!isTargetActiveChat(target)) return;
         const { runAutoSlidingTrimIfNeeded } = await import('./src/modules/chat-slimmer.js');
-        await runAutoSlidingTrimIfNeeded();
+        if (isTargetActiveChat(target)) await runAutoSlidingTrimIfNeeded();
     }, '自动滑动裁剪检查异常');
     let autoTrimTimer = null;
     const scheduleAutoTrim = () => {
-        if (!hasAnyAutoTrimConfigured()) return;
         clearTimeout(autoTrimTimer);
-        autoTrimTimer = setTimeout(runAutoTrim, 400);
+        const active = getActiveChatTarget();
+        if (!active || !getEffectiveChatSlimConfig(active.profileKey).autoEnabled) return;
+        autoTrimTimer = setTimeout(() => runAutoTrim(active), 400);
     };
+
     const genEndEvent = et.GENERATION_ENDED || et.CHARACTER_MESSAGE_RENDERED;
     if (genEndEvent) es.on(genEndEvent, scheduleAutoTrim);
 
@@ -398,9 +394,6 @@ function scheduleIdleCorePreload() {
             try {
                 const dashMod = await import('./src/modules/dashboard.js');
                 await dashMod.hydrateDashboardSnapshots?.();
-                if (getActiveChatTarget()) {
-                    runIdle(() => { import('./src/modules/chat-slimmer.js').catch(() => {}); }, 600, 3000);
-                }
             } catch {}
         }, 450, 3000);
     }, 1400, 3000);

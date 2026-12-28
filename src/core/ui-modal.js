@@ -539,7 +539,7 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
 /**
  * Promise 化的轻量二次确认弹窗
  */
-export function confirmModal({ title = '请确认操作', messageHtml = '', confirmText = '确认', cancelText = '取消', danger = false } = {}) {
+export function confirmModal({ title = '请确认操作', messageHtml = '', confirmText = '确认', cancelText = '取消', danger = false, focusCancel = false } = {}) {
     return new Promise((resolve) => {
         let settled = false;
         const finish = (val) => {
@@ -576,10 +576,11 @@ export function confirmModal({ title = '请确认操作', messageHtml = '', conf
             close();
         };
 
-        actions.append(cancelBtn, okBtn);
+        if (cancelText) actions.append(cancelBtn);
+        actions.append(okBtn);
         footer.append(actions);
         // 危险操作默认聚焦「取消」，防止回车误确认
-        try { (danger ? cancelBtn : okBtn).focus({ preventScroll: true }); } catch {}
+        try { (cancelText && (danger || focusCancel) ? cancelBtn : okBtn).focus({ preventScroll: true }); } catch {}
     });
 }
 
