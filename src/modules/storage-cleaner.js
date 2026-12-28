@@ -74,7 +74,7 @@ function createRescanToolbarRow(onRescan) {
     row.style.justifyContent = 'flex-end';
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'sts-btn sts-btn-sm';
+    btn.className = 'sts-btn sts-btn-sm sts-btn-primary';
     btn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
     btn.onclick = onRescan;
     row.appendChild(btn);
@@ -576,7 +576,7 @@ function buildVectorPurgeCard(onRescan = null) {
     if (typeof onRescan === 'function') {
         const rescanBtn = document.createElement('button');
         rescanBtn.type = 'button';
-        rescanBtn.className = 'sts-btn sts-btn-sm';
+        rescanBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
         rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
         rescanBtn.onclick = onRescan;
         btnRow.appendChild(rescanBtn);
@@ -1546,7 +1546,7 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
         `;
         const rescanBtn = document.createElement('button');
         rescanBtn.type = 'button';
-        rescanBtn.className = 'sts-btn sts-btn-sm';
+        rescanBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
         rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
         rescanBtn.onclick = () => {
             storageTabCache.delete('browser');

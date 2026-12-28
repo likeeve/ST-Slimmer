@@ -2,6 +2,7 @@
  * 极轻量扫描快照持久化存储 (IndexedDB Scan Snapshot Store)
  * - 独立于酒馆 settings.json 与 localStorage 5MB 配额限制，异步读写对酒馆运行 0 负担；
  * - 内存一级缓存 + IndexedDB 二级持久化：首次安装扫描一次后跨会话秒出列表，手动重扫或馆内操作时原地同步更新；
+ * - memoryOnly 只使用同一内存缓存，刷新页面即失效。读写和删除同一个键时需使用相同选项；
  * - 插件卸载或执行官方 clean 钩子时一键删库，零残留。
  */
 
@@ -75,7 +76,7 @@ function openScanDb() {
  * @param {string} key
  * @returns {Promise<{ key: string, data: any, updatedAt: number } | null>}
  */
-export async function readScanSnapshot(key) {
+export async function readScanSnapshot(key, { memoryOnly = false } = {}) {
     if (!key) return null;
     if (memCache.has(key)) {
         try {
@@ -84,6 +85,7 @@ export async function readScanSnapshot(key) {
             memCache.delete(key);
         }
     }
+    if (memoryOnly) return null;
     const db = await openScanDb();
     if (!db) return null;
     return new Promise((resolve) => {
@@ -109,7 +111,7 @@ export async function readScanSnapshot(key) {
  * @param {string} key
  * @param {any} data 仅限可结构化克隆的纯数据对象/数组
  */
-export async function writeScanSnapshot(key, data) {
+export async function writeScanSnapshot(key, data, { memoryOnly = false } = {}) {
     if (!key) return false;
     let clonedRecord;
     try {
@@ -122,6 +124,7 @@ export async function writeScanSnapshot(key, data) {
         return false;
     }
     memCache.set(key, clonedRecord);
+    if (memoryOnly) return true;
     const db = await openScanDb();
     if (!db) return false;
     return new Promise((resolve) => {
@@ -140,9 +143,10 @@ export async function writeScanSnapshot(key, data) {
  * 删除单个模块的扫描快照
  * @param {string} key
  */
-export async function deleteScanSnapshot(key) {
+export async function deleteScanSnapshot(key, { memoryOnly = false } = {}) {
     if (!key) return;
     memCache.delete(key);
+    if (memoryOnly) return;
     const db = await openScanDb();
     if (!db) return;
     await new Promise((resolve) => {

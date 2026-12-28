@@ -52,8 +52,6 @@ export const DEFAULT_SETTINGS = {
     interceptThemeImport: true,
     promptWorldOnCharDelete: true,
     similarityThreshold: 0.55,
-    startupPluginSelfCheck: true,
-    acknowledgedOverlapPlugins: [], // 用户已确认保留共存的功能重叠扩展目录名（避免每次启动重复提醒）
     autoUpdateCheck: true,
     checkTavernVersion: true,
     silentRegexGuard: true,

@@ -1,3 +1,5 @@
+import { pluginCount } from '../core/plugin-inventory.js';
+import { countCurrentRegex } from '../core/regex-scope.js';
 /**
  * 酒馆瘦身管家 · 单窗口平滑切换总控台 (Unified Smooth-Switching Hub)
  * - 默认进入「管家总览 (Overview)」：同色系分段比例条 + 当前会话横卡 + Bento 模块网格
@@ -507,11 +509,6 @@ function readQuickTavernCounts() {
     let lsKeys = 0;
     try { lsKeys = Number(globalThis.localStorage?.length) || 0; } catch {}
 
-    let thirdPartyPlugins = 0;
-    if (typeof document !== 'undefined') {
-        thirdPartyPlugins = document.querySelectorAll('#extensions_settings .inline-drawer, #extensions_settings2 .inline-drawer').length;
-    }
-
     if (Array.isArray(cachedArchives)) {
         cachedArchives = reconcileArchivesWithLiveContext(cachedArchives);
     }
@@ -526,7 +523,7 @@ function readQuickTavernCounts() {
         regexes,
         themes,
         lsKeys,
-        thirdPartyPlugins,
+        thirdPartyPlugins: null,
         cacheFresh,
         archiveCount,
         archiveBytes,
@@ -537,11 +534,13 @@ function readQuickTavernCounts() {
  * 异步从酒馆已加载的内部模块补齐精确计数（零网络请求）
  */
 async function refineQuickCountsFromMemory(counts) {
-    const [wiMod, oaiMod, extMod] = await Promise.all([
+    const [wiMod, oaiMod, extMod, regexes] = await Promise.all([
         safeImport('../../../../../world-info.js'),
         safeImport('../../../../../openai.js'),
         safeImport('../../../../../extensions.js'),
+        countCurrentRegex().catch(() => counts.regexes),
     ]);
+    counts.regexes = regexes;
     if (Array.isArray(wiMod?.world_names) && wiMod.world_names.length > counts.worlds) {
         counts.worlds = wiMod.world_names.filter(Boolean).length;
     }
@@ -551,13 +550,7 @@ async function refineQuickCountsFromMemory(counts) {
             : Object.keys(oaiMod.openai_setting_names).length;
         if (n > counts.presets) counts.presets = n;
     }
-    if (Array.isArray(extMod?.extensionNames) && extMod.extensionNames.length > 0) {
-        counts.thirdPartyPlugins = extMod.extensionNames.filter((name) => {
-            const s = String(name || '');
-            const t = extMod.extensionTypes?.[s];
-            return (s.startsWith('third-party/') || t === 'local' || t === 'global') && !['system', 'builtin'].includes(t);
-        }).length;
-    }
+    counts.thirdPartyPlugins = pluginCount(extMod);
     counts._refined = true;
     return counts;
 }
@@ -575,7 +568,10 @@ function renderOverviewView(body, footer, { switchTo, onStatsUpdated }) {
     const stage = document.createElement('div');
     stage.className = 'sts-view-stage';
 
-    const detachPerformance = mountPerformance(stage);
+    // 先完成视图构建，再订阅监测，避免初始化异常留下无人清理的刷新回调。
+    const perfSlot = document.createElement('div');
+    perfSlot.className = 'sts-slot-contents';
+    stage.appendChild(perfSlot);
     // 1. 空间与资产概览卡 (.sts-overview-hero)
     const hero = document.createElement('div');
     hero.className = 'sts-overview-hero';
@@ -771,10 +767,10 @@ function renderOverviewView(body, footer, { switchTo, onStatsUpdated }) {
         setStat('characters', cachedCharPngSummaryBytes > 0 ? `${counts.chars} · ${formatBytes(cachedCharPngSummaryBytes)}` : String(counts.chars));
         setStat('worldbooks', counts.worlds > 0 ? String(counts.worlds) : '');
         setStat('presets', counts.presets > 0 ? String(counts.presets) : '');
-        setStat('regex', counts.regexes > 0 ? String(counts.regexes) : '');
+        setStat('regex', String(counts.regexes));
         setStat('themes', counts.themes > 0 ? String(counts.themes) : '');
         setStat('storage', counts.lsKeys > 0 ? `${counts.lsKeys} 键` : '');
-        setStat('plugins', counts.thirdPartyPlugins > 0 ? String(counts.thirdPartyPlugins) : '');
+        setStat('plugins', String(counts.thirdPartyPlugins ?? ''));
     }
 
     let currentCounts = readQuickTavernCounts();
@@ -867,6 +863,7 @@ function renderOverviewView(body, footer, { switchTo, onStatsUpdated }) {
         }
     };
 
+    const detachPerformance = mountPerformance(perfSlot);
     return () => { abortScan = true; detachPerformance(); };
 }
 
@@ -984,7 +981,7 @@ function renderAllChatsManagerView(body, footer, { onOpenArchiveTxt, setSubViewB
 
         const scanBtn = document.createElement('button');
         scanBtn.type = 'button';
-        scanBtn.className = 'sts-btn sts-btn-sm';
+        scanBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
         scanBtn.innerHTML = hasScanned
             ? '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>'
             : '<i class="fa-solid fa-magnifying-glass"></i><span>扫描</span>';
@@ -1866,7 +1863,20 @@ export function openSlimmerDashboard(arg = 'overview') {
         }
     });
 
-    const refinedFloors = { worlds: 0, presets: 0, thirdPartyPlugins: 0 };
+    const refinedFloors = { worlds: 0, presets: 0 };
+    let regexTotal = null;
+    function setRegexCount(count) {
+        if (closed || count === regexTotal) return;
+        regexTotal = count;
+        const badge = tabBadgeEls.get('regex');
+        if (badge) badge.textContent = String(count);
+    }
+    let pluginTotal = null;
+    function setPluginCount(count) {
+        pluginTotal = count;
+        const badge = tabBadgeEls.get('plugins');
+        if (badge) badge.textContent = String(count ?? '');
+    }
 
     function updateNavBadges(counts = null) {
         const isRefined = Boolean(counts && counts._refined);
@@ -1874,7 +1884,7 @@ export function openSlimmerDashboard(arg = 'overview') {
         if (isRefined) {
             refinedFloors.worlds = c.worlds || 0;
             refinedFloors.presets = c.presets || 0;
-            refinedFloors.thirdPartyPlugins = c.thirdPartyPlugins || 0;
+            if (c.thirdPartyPlugins != null && pluginTotal == null) setPluginCount(c.thirdPartyPlugins);
         }
         const setB = (id, val) => {
             const el = tabBadgeEls.get(id);
@@ -1884,9 +1894,8 @@ export function openSlimmerDashboard(arg = 'overview') {
         setB('characters', c.chars || '');
         setB('worldbooks', Math.max(c.worlds || 0, refinedFloors.worlds) || '');
         setB('presets', Math.max(c.presets || 0, refinedFloors.presets) || '');
-        setB('regex', c.regexes || '');
+        setRegexCount(isRefined ? c.regexes : (regexTotal ?? c.regexes));
         setB('themes', c.themes || '');
-        setB('plugins', Math.max(c.thirdPartyPlugins || 0, refinedFloors.thirdPartyPlugins) || '');
     }
     updateNavBadges();
     if (requestedTab !== 'overview') {
@@ -1956,6 +1965,11 @@ export function openSlimmerDashboard(arg = 'overview') {
             : null;
         syncHeaderBar();
         updateNavBadges();
+        if (mySeq > 1 && targetId !== 'overview' && targetId !== 'regex') {
+            countCurrentRegex().then(count => {
+                if (mySeq === switchSeq) setRegexCount(count);
+            }).catch(() => {});
+        }
 
         for (const [id, btn] of tabButtons) {
             btn.classList.toggle('active', id === targetId);
@@ -1980,7 +1994,11 @@ export function openSlimmerDashboard(arg = 'overview') {
                     case 'overview':
                         cleanup = renderOverviewView(viewBody, viewFooter, {
                             switchTo,
-                            onStatsUpdated: updateNavBadges,
+                            onStatsUpdated: counts => {
+                                if (mySeq !== switchSeq || closed) return;
+                                if (counts?.thirdPartyPlugins != null) setPluginCount(counts.thirdPartyPlugins);
+                                updateNavBadges(counts);
+                            },
                         });
                         break;
                     case 'current_chat': {
@@ -2019,7 +2037,7 @@ export function openSlimmerDashboard(arg = 'overview') {
                     case 'regex': {
                         const { renderRegexCleanupView } = await import('./regex-theme-manager.js');
                         if (mySeq !== switchSeq || closed) return;
-                        cleanup = await renderRegexCleanupView(viewBody, viewFooter, common);
+                        cleanup = await renderRegexCleanupView(viewBody, viewFooter, { ...common, onCount: setRegexCount });
                         break;
                     }
                     case 'themes': {
@@ -2037,7 +2055,7 @@ export function openSlimmerDashboard(arg = 'overview') {
                     case 'plugins': {
                         const { renderPluginDoctorView } = await import('./plugin-doctor.js');
                         if (mySeq !== switchSeq || closed) return;
-                        cleanup = await renderPluginDoctorView(viewBody, viewFooter, common);
+                        cleanup = await renderPluginDoctorView(viewBody, viewFooter, { ...common, onCount: setPluginCount });
                         break;
                     }
                     case 'chats':

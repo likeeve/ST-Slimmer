@@ -20,7 +20,7 @@ const GUIDE_PAGES = [
                 <div class="sts-guide-tile"><i class="fa-solid fa-scissors"></i><b>会话瘦身</b><span>裁掉思维链、状态栏、废稿 swipe 与内嵌大图</span></div>
                 <div class="sts-guide-tile"><i class="fa-solid fa-box-archive"></i><b>存档与导出</b><span>全馆存档体积排行、免打开裁剪、导出纯净 TXT</span></div>
                 <div class="sts-guide-tile"><i class="fa-solid fa-layer-group"></i><b>资产清理</b><span>批量删除与导入查重合并，使用中的项目自动加锁</span></div>
-                <div class="sts-guide-tile"><i class="fa-solid fa-stethoscope"></i><b>缓存与插件</b><span>僵尸配置、浏览器缓存残留、插件占用与重叠梳理</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-stethoscope"></i><b>缓存与插件</b><span>僵尸配置、浏览器缓存残留、插件体检与体积排行</span></div>
             </div>
             <div class="sts-alert sts-alert-good">自动裁剪出厂<b>全部关闭</b>；任何删除、裁剪前都会汇总确认，可以放心探索。</div>
         `,
@@ -33,7 +33,7 @@ const GUIDE_PAGES = [
                 ${step('fa-puzzle-piece', `<b>扩展页</b>：「${EXTENSION_DISPLAY_NAME}」折叠栏 → <b>总控台</b>。下方可直接开关「QR 按钮」与「悬浮球」，或点开「面板图标」「查重与联动」分组按需关闭各个入口。`)}
                 ${step('fa-bolt', '<b>QR 快捷按钮</b>：所有页面统一显示「总控台」。使用 QR 助手时，可将「总控台」加入白名单，固定显示在输入栏。')}
                 ${step('fa-wand-magic-sparkles', '<b>魔棒菜单</b>：输入框左侧魔棒内同样有总控台入口。')}
-                ${step('fa-list-check', '<b>原生面板小图标</b>：预设、世界书、角色列表、美化主题按钮旁的同风格图标，正则面板的「查重」按钮，点开即是对应清理窗。')}
+                ${step('fa-list-check', '<b>原生面板小图标</b>：预设、世界书、角色列表、美化主题按钮旁的同风格图标，正则面板的「体检」按钮，点开即是对应清理窗。')}
                 ${step('fa-terminal', '<b>斜杠命令</b>：<code>/slimmer</code>，可加 <code>chat</code> <code>txt</code> <code>storage</code> <code>doctor</code> <code>guide</code>。')}
             </ul>
         `,
@@ -71,7 +71,8 @@ const GUIDE_PAGES = [
                 ${step('fa-square-check', '<b>防误删保护</b>：所有清理窗默认不勾选任何项；正在用或已上锁的项目默认锁住，真要删时需手动点解锁。')}
                 ${step('fa-clone', '<b>导入查重合并</b>：导入预设、角色卡、世界书、美化主题时自动识别旧版本，支持迁移条目开关、无损覆盖同名卡（保留全部聊天）。')}
                 ${step('fa-link-slash', '<b>删卡清世界书</b>：删除角色时可顺带清理只属于它的世界书（和其他卡共用的世界书会自动保护）。')}
-                ${step('fa-code', '<b>正则与美化体检</b>：查重合并、试穿主题、检测失效卡顿的网图或字体链接并一键剥离坏链。')}
+                ${step('fa-code', '<b>正则体检</b>点一次「开始扫描」即可查看五项结果。「全局查重」一起比对全局、当前预设已启用的绑定规则和当前角色卡规则。点「检测外链」才会访问链接。')}
+                ${step('fa-palette', '<b>美化体检</b>可试穿主题、检测图片或字体链接并剥离坏链。')}
             </ul>
         `,
     },
@@ -81,7 +82,10 @@ const GUIDE_PAGES = [
         html: `
             <ul class="sts-guide-steps">
                 ${step('fa-database', '<b>缓存残留清理</b>：清理删角色或卸插件后留下的死记录、浏览器 5MB 缓存、旧快照与缩略图。拿不准的项目默认上锁防误删。')}
-                ${step('fa-heart-pulse', '<b>插件体检与占用排行</b>：客观标出重复安装、功能相近或共用指令与界面的扩展与脚本，附带各自加载体积与缓存占用，方便按需开关省内存，习惯搭配共存也可自由保留。')}
+                ${step('fa-heart-pulse', '<b>插件体检</b>在「冲突与占用」点「开始扫描」。展开需要核对的项目，先看和故障有关的提示。点「占用分析」查看占比。想查卡顿或报错，请切到「运行排查」。')}
+                ${step('fa-stopwatch', '<b>聊天卡顿检测</b>等酒馆加载好，选 30 秒或 60 秒，关掉面板，重复会卡的操作。查闲置卡顿时，保持酒馆在前台即可。没找到原因？重测前勾选「同时排查插件影响」。想做对比，测满后点「保存这次做对比」，手动改一个插件开关，在同一标签页刷新再测。试完记得恢复开关。')}
+                ${step('fa-stethoscope', '<b>智能分组排查</b>卡顿、按钮失灵或界面错位时，先保存内容，在「运行排查」选择可暂停的插件。刷新后重复同一操作，不确定就点「没试出来」。快速排查找到一组后，还可以继续查找冲突插件。结束时记得恢复原开关。')}
+                ${step('fa-bug', '<b>页面异常记录</b>点异常数量查看处理建议。需要帮忙时，点「复制异常摘要给 AI」并粘贴到 AI 对话里。')}
                 ${step('fa-bell', '<b>免梯更新提醒</b>：发布新版本时会自动弹窗提醒一次（不开梯子也能检测），也可随时点扩展页「检查更新」。')}
                 ${step('fa-circle-question', '<b>随处小问号</b>：看不懂的地方点旁边的 <b>?</b> 就有简短白话说明。')}
             </ul>

@@ -849,7 +849,7 @@ export async function renderPresetCleanupView(bodyEl, footerEl, { onClose, force
 
         const rescanBtn = document.createElement('button');
         rescanBtn.type = 'button';
-        rescanBtn.className = 'sts-btn sts-btn-sm';
+        rescanBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
         rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
         rescanBtn.onclick = () => {
             cachedPresetScan = null;

@@ -1,5 +1,8 @@
+import { errorReport, errorRows } from '../core/plugin-errors.js';
+import { sampleReport } from '../core/plugin-sampling.js';
 import { EXTENSION_ID, getSTContext, safeImport } from '../core/context.js';
 import { openModal } from '../core/ui-modal.js';
+import { historyState } from '../core/perf-history.js';
 import { acknowledgePerformance, session, monitoring, elapsed, readChat, themeStats, loadStats } from '../core/performance.js';
 import { readRegexScope } from '../core/regex-scope.js';
 import { scopeEntries, analyzeCombinations } from '../core/regex-combinations.js';
@@ -45,8 +48,7 @@ export function runtimeSections() {
     const events = session.events.slice().sort((a,b) => a.at - b.at);
     const spikes = events.filter(e => e.duration);
     const alert = events.filter(e => /^(黄标|橙标) · /.test(e.label)).at(-1);
-    const errors = Array.from(session.errors, ([key, e]) =>
-        clock(e.first) + '～' + clock(e.last) + '　' + key + ' × ' + e.count);
+    const errors = errorRows(session);
     const last = session.lastGeneration;
     const status = stats.phase || (stats.level ? stats.state + ' · ' + stats.cause :
         !session.points.size ? '采集中' : spikes.length ? '曾有波动，当前未达到提醒条件' : '未检测到持续波动');
@@ -61,6 +63,7 @@ export function runtimeSections() {
     const metric = (enabled, rows) => !enabled ? '不可用' : rows.length
         ? rows.length + ' 次，最长 ' + duration(Math.max(...rows.map(e => e.duration))) : '已开启，未记录到';
     return {
+        ...(historyState.previous ? { '上次页面记录（黑匣子）': historyState.previous } : {}),
         '近期运行情况': summary,
         ...(monitoring() ? {
             '最近波动现场（最多 3 组）': spikes.length ? [
@@ -86,7 +89,8 @@ export function runtimeSections() {
             '时间线保留 ≥100 ms 的任务、延迟和长帧，交互从 200 ms 起记录。',
         ] : [stats.state],
         '近期波动记录（最多 30 分钟 / 100 条）': events.map(e => clock(e.at) + '　' + e.label + (e.duration ? ' ' + duration(e.duration) : '')),
-        '前端异常分组': errors,
+        '前端异常与插件来源': errorReport(errors),
+        ...(session.pluginSample ? { '插件性能采样': sampleReport(session.pluginSample) } : {}),
     };
 }
 
@@ -181,6 +185,7 @@ function format(sections) {
 }
 
 export function openDiagnosis() {
+    historyState.pending = false;
     const { body, footer } = openModal({ id: 'sts-perf-report', title: '运行诊断', size: 'compact' });
     footer.hidden = true;
     body.classList.add('sts-report');
@@ -206,7 +211,7 @@ export function openDiagnosis() {
             const text = document.createElement('div');
             title.textContent = key;
             text.textContent = lines.join('\n') || '暂无记录';
-            item.open = opened.has(key) || key === '近期运行情况';
+            item.open = opened.has(key) || key === '近期运行情况' || key === '上次页面记录（黑匣子）';
             item.append(title, text);
             list.append(item);
         }

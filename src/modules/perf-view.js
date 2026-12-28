@@ -1,4 +1,5 @@
 import { getSettings, saveSettings } from '../core/settings.js';
+import { historyState } from '../core/perf-history.js';
 import { safeAsync } from '../core/context.js';
 import { applySafeThemeVariables } from '../core/ui-modal.js';
 import { baseline, compareVersions, stableVersion } from '../core/tavern-version.js';
@@ -36,9 +37,12 @@ function chart(host, count) {
     const line = host.querySelector('.sts-line');
     const area = host.querySelector('.sts-fill');
     const dot = host.querySelector('circle');
+    let previous;
     return () => {
         const history = series(count);
         const first = history.findIndex(n => n !== null);
+        if (previous && history.every((n, i) => n === previous[i])) return first < 0 ? 0 : count - first;
+        previous = history;
         const values = first < 0 ? [] : history.slice(first);
         const span = Math.max(values.length - 1, 1);
         let d = '', fill = '', start, x, y;
@@ -87,7 +91,7 @@ export function mountPerformance(stage) {
                 <b><i class="fa-solid fa-stethoscope"></i> 帮我看看</b><span>排查卡顿</span>
             </button>
         </div>
-        <small class="sts-hint">监测记录仅存本页内存，关闭监测或刷新即清空。无需读取设备型号或浏览器身份。</small>`;
+        <small class="sts-hint sts-history-note"></small>`;
     stage.append(el);
     const get = sel => el.querySelector(sel);
     const wave = get('.sts-wave');
@@ -114,12 +118,16 @@ export function mountPerformance(stage) {
         const { openDiagnosis } = await import('./perf-report.js');
         openDiagnosis();
     }, '打开运行诊断失败');
-    const initial = readChat(document.getElementById('chat'));
-    return subscribePerformance(() => {
+    const initial = monitoring() && !session.snapshot ? readChat(document.getElementById('chat')) : null;
+    return subscribePerformance((stats = loadStats()) => {
         const enabled = monitoring();
-        const { level, state, phase } = loadStats();
+        const { level, state, phase } = stats;
         updateAttribute(el, 'data-level', enabled ? level : 'off');
-        const title = enabled ? '关闭监测并清空本次记录' : '开启运行监测';
+        const title = enabled ? '关闭监测并清空本次和上次记录' : '开启运行监测';
+        updateText(get('.sts-history-note'), !enabled ? '监测已关闭，黑匣子不再记录。' :
+            historyState.unavailable ? '浏览器存储不可用，无法保存新的黑匣子记录。' :
+            (historyState.previous ? '点「帮我看看」查看上次页面记录。' : '黑匣子在本标签页暂存摘要，刷新后可查看。') +
+            '不记录聊天正文，关闭监测即清空。');
         updateAttribute(toggle, 'title', title);
         updateAttribute(toggle, 'aria-label', title);
         updateText(toggle, enabled ? '关闭监测' : '开启监测');
@@ -128,7 +136,7 @@ export function mountPerformance(stage) {
         updateText(get('.sts-perf-scale span'), seconds >= 180 ? '3 分钟前' : seconds > 1 ? (seconds - 1) + ' 秒前' : '');
         const s = enabled ? session.snapshot || initial : null;
         updateText(get('.sts-perf-stats'), s ? '已加载 ' + s.floors + ' 楼　' + s.nodes.toLocaleString() + ' 个节点　' + s.frames + ' 个嵌入页面' : '');
-        updateText(get('.sts-perf-note'), describe());
+        updateText(get('.sts-perf-note'), describe(180, stats));
         if (wave.hidden === enabled) wave.hidden = !enabled;
         if (scale.hidden === enabled) scale.hidden = !enabled;
     });
@@ -209,11 +217,11 @@ export function syncOrb(open) {
         const wave = pop.querySelector('.sts-wave');
         const note = pop.querySelector('.sts-orb-note');
         const draw = chart(wave, 30);
-        unwatch = subscribePerformance(() => {
+        unwatch = subscribePerformance((stats = loadStats()) => {
             const enabled = monitoring();
             if (wave.hidden === enabled) wave.hidden = !enabled;
-            updateAttribute(pop, 'data-level', enabled ? loadStats().level : 'off');
-            updateText(note, '负荷波动：' + describe(30));
+            updateAttribute(pop, 'data-level', enabled ? stats.level : 'off');
+            updateText(note, '负荷波动：' + describe(30, stats));
             if (enabled) draw();
         });
         const v = viewport();
@@ -238,8 +246,8 @@ export function syncOrb(open) {
         dashboard.onclick = () => { close(); open(); };
     };
     place();
-    const unsubscribe = subscribePerformance(() => {
-        const level = String(loadStats().level);
+    const unsubscribe = subscribePerformance((stats = loadStats()) => {
+        const level = String(stats.level);
         const unread = String(Boolean(session.unreadAt) && level === '0');
         if (orb.dataset.unread !== unread) {
             orb.dataset.unread = unread;
@@ -255,7 +263,7 @@ export function syncOrb(open) {
     removeOrb = () => {
         close();
         unsubscribe();
-        document.removeEventListener('pointerdown', outside, true);
+        document.removeEventListener('pointerdown', outside, { capture: true });
         document.removeEventListener('keydown', escape);
         window.removeEventListener('resize', resize);
         window.visualViewport?.removeEventListener('resize', resize);

@@ -1,0 +1,84 @@
+import { clearWatch, takeStallReceipt } from './stall-watch.js';
+
+// Only the newest checkpoint is stored. Keep the prior page's copy in memory
+// so the first sample after reload cannot overwrite the report being viewed.
+const key = 'st_slimmer_perf_v1';
+const limit = 8192;
+export const historyState = { previous: null, unavailable: false };
+let dirty = false;
+let savedAt = -Infinity;
+
+export function startHistory() {
+    const receipt = takeStallReceipt();
+    historyState.pending = false;
+    historyState.previous = null;
+    historyState.unavailable = false;
+    savedAt = -Infinity;
+    dirty = false;
+    let raw;
+    try { raw = globalThis.sessionStorage.getItem(key); }
+    catch { historyState.unavailable = true; return; }
+    if (!raw || raw.length > limit) return;
+    try {
+        const lines = JSON.parse(raw);
+        if (Array.isArray(lines) && lines.length && lines.length <= 50 &&
+            lines.every(line => typeof line === 'string')) {
+            historyState.previous = lines;
+            receipt.then(confirmed => {
+                if (!confirmed || historyState.previous !== lines || !lines.some(s => s.includes('橙标 · '))) return;
+                lines.unshift('上次前台出现严重卡顿，随后独立观察线程至少 15 秒未收到响应。原因尚不确定。');
+                historyState.pending = true;
+            });
+        }
+    } catch { /* Ignore incomplete snapshots. */ }
+}
+
+export function clearHistory() {
+    clearWatch();
+    historyState.pending = false;
+    historyState.previous = null;
+    dirty = false;
+    try {
+        globalThis.sessionStorage.removeItem(key);
+    } catch { /* Storage blocked. */ }
+}
+
+export function markHistoryDirty() { dirty = true; }
+
+function summary(data) {
+    const clock = at => new Date(performance.timeOrigin + at).toTimeString().slice(0, 8);
+    const lines = [
+        '最后保存于 ' + new Date().toLocaleString() + '。普通刷新也会留下记录，无法判定是否卡死。最后几秒可能缺失。',
+        '以下为上次页面的近期记录，后面的运行情况和配置属于本次页面。',
+    ];
+    const gen = data.generation || data.lastGeneration;
+    if (gen) lines.push((gen.end == null ? '生成中' : '最近一次生成') +
+        ' · ≥50 ms 波动 ' + gen.count + ' 次，最长 ' + Math.round(gen.max) + ' ms');
+    for (const s of data.snapshots.slice(-2)) {
+        lines.push(clock(s.at) + '　' + s.floors + ' 楼 / ' + s.nodes + ' 节点 / ' + s.frames + ' 个嵌入页面');
+    }
+    // Separate budgets keep repeated stalls from crowding out user actions.
+    const events = [
+        ...data.events.filter(e => e.duration).slice(-12),
+        ...data.events.filter(e => /^(黄标|橙标) · /.test(e.label)).slice(-3),
+        ...data.actions.slice(-8),
+    ].sort((a, b) => a.at - b.at);
+    for (const e of events) {
+        lines.push(clock(e.at) + '　' + e.label + (e.duration ? ' ' + Math.round(e.duration) + ' ms' : ''));
+    }
+    for (const [name, group] of [...data.errors].slice(-5)) {
+        lines.push(clock(group.last) + '　异常 · ' + name + ' × ' + group.count);
+    }
+    return lines;
+}
+
+export function checkpoint(data, time, flush = false) {
+    if (!dirty || historyState.unavailable || (!flush && time - savedAt < 5000)) return;
+    dirty = false;
+    try {
+        const raw = JSON.stringify(summary(data));
+        if (raw.length > limit) throw new Error('Snapshot too large');
+        globalThis.sessionStorage.setItem(key, raw);
+        savedAt = time;
+    } catch { historyState.unavailable = true; }
+}

@@ -47,26 +47,32 @@ function samplePreview(s) {
     return '\n当前聊天近 100 层没有找到可预览的对应样本。';
 }
 
-export function mountCombinationPanel(root, state, entries, refresh) {
+export function mountCombinationPanel(root, state, entries, refresh, isCurrent, scannedIssues) {
     const card = el(root, 'div', '', 'sts-card sts-combo');
+    // 切换到查重或外链时，体检卡片离开 DOM，但仍共用同一轮扫描。
+    isCurrent ??= () => card.isConnected;
     const settings = getSettings();
-    const issues = analyzeCombinations(entries, { manual: true, ignored: settings.ignoredRegexIssues });
+    const ignored = new Set(settings.ignoredRegexIssues);
+    const issues = scannedIssues ?? analyzeCombinations(entries, { manual: true });
+    for (const issue of issues) issue.ignored = ignored.has(issue.key);
     const visible = issues.filter(i => !i.ignored);
     el(card, 'div', '正则组合 · ' + visible.length + ' 项待检查', 'sts-section-title');
-    el(card, 'div', state.enabled ? state.groups.map(g => g.label + (g.allowed ? '' : '（未授权）')).join('  /  ')
-        : '原生 Regex 扩展已关闭，当前没有生效的规则。', 'sts-hint');
+    const blocked = state.groups.filter(g => !g.allowed);
+    if (!state.enabled) el(card, 'div', '原生 Regex 扩展已关闭，当前没有生效的规则。', 'sts-hint');
+    else if (blocked.length) el(card, 'div', '未授权 · ' + blocked.map(g => g.label).join(' / '), 'sts-hint');
+    else if (!visible.length) el(card, 'div', '当前没有待检查的组合问题。', 'sts-hint');
 
     async function commit(changes, title, details, danger = false) {
-        if (saving || !changes.size) return;
+        if (saving || !changes.size || !isCurrent()) return;
         const ok = await confirmModal({ title, messageHtml: lines(details), confirmText: '确认应用', danger });
-        if (!ok || saving || !card.isConnected) return;
+        if (!ok || saving || !isCurrent()) return;
         saving = true;
         const before = new Map();
         try {
             let expected = state.fingerprint;
             for (const [type, scripts] of changes) {
                 const current = await readRegexScope();
-                if (current.fingerprint !== expected || !card.isConnected) {
+                if (current.fingerprint !== expected || !isCurrent()) {
                     throw new Error('配置已变化，请重扫后再操作');
                 }
                 const group = current.groups.find(g => g.type === type);
@@ -82,9 +88,10 @@ export function mountCombinationPanel(root, state, entries, refresh) {
                 undo = { fingerprint: expected, changes: before, title };
             }
             notify('success', '正则已更新，可在体检页撤销。原生列表或已显示消息未刷新时请重载酒馆。');
+            return true;
         } finally {
             saving = false;
-            if (card.isConnected) refresh();
+            if (isCurrent()) await refresh();
         }
     }
 
@@ -99,16 +106,32 @@ export function mountCombinationPanel(root, state, entries, refresh) {
     function bulk(items, remove) {
         const chosen = items.filter(e => remove || !e.script.disabled);
         if (!chosen.length) return notify('info', '所选规则均已关闭');
-        const changes = new Map();
-        for (const group of new Set(chosen.map(e => e.group))) {
-            const indices = new Set(chosen.filter(e => e.group === group).map(e => e.index));
-            changes.set(group.type, remove ? group.scripts.filter((_, i) => !indices.has(i))
-                : group.scripts.map((s, i) => indices.has(i) ? { ...s, disabled: true } : s));
+        return applyEdits(new Map(chosen.map(e => [e, remove ? null : { ...e.script, disabled: true }])),
+            remove ? '删除所选正则' : '关闭所选正则');
+    }
+    function applyEdits(edits, title) {
+        const byGroup = new Map();
+        const details = [];
+        for (const [entry, next] of edits) {
+            if (!entry?.group.allowed || !state.groups.includes(entry.group)) throw new Error('规则来源已变化，请重扫');
+            if (!byGroup.has(entry.group)) byGroup.set(entry.group, new Map());
+            byGroup.get(entry.group).set(entry.index, next);
+            details.push((next === null ? '删除 · ' : '更新 · ') + name(entry));
         }
-        return commit(changes, remove ? '删除所选正则' : '关闭所选正则', chosen.map(name).join('\n'), true);
+        const changes = new Map();
+        for (const [group, replacements] of byGroup) {
+            const scripts = group.scripts.map((s, i) => replacements.get(i) ?? s)
+                .filter((_, i) => replacements.get(i) !== null);
+            changes.set(group.type, scripts);
+        }
+        const { GLOBAL, PRESET } = state.engine.SCRIPT_TYPES;
+        if (changes.has(GLOBAL) || changes.has(PRESET)) {
+            details.push('\n全局规则或预设规则的修改也会影响使用它们的其他聊天。');
+        }
+        return commit(changes, title, details.join('\n'), true);
     }
     function addControls(parent, e) {
-        const tools = el(parent, 'div', '', 'sts-combo-tools');
+        const tools = el(parent, 'div', '', 'sts-combo-tools sts-rule-actions');
         const fixed = repairFlags(e.script);
         if (fixed) button(tools, '修正重复标志', () => change(e, { findRegex: fixed }, '去除重复的正则标志',
             '原式  ' + e.script.findRegex + '\n改为  ' + fixed + '\n匹配结果可能改变，请核对表达式。'));
@@ -149,7 +172,8 @@ export function mountCombinationPanel(root, state, entries, refresh) {
             tools.hidden = true;
         });
         if (e.active) button(tools, '关闭', () => bulk([e], false));
-        button(tools, '删除', () => bulk([e], true));
+        button(tools, '删除', () => bulk([e], true)).className += ' sts-btn-danger';
+        return tools;
     }
     function toggleIgnore(issue) {
         const set = new Set(settings.ignoredRegexIssues);
@@ -162,36 +186,50 @@ export function mountCombinationPanel(root, state, entries, refresh) {
         saveSettings();
         refresh();
     }
-    function depthTools(parent, e) {
-        if (e.script.promptOnly || e.script.minDepth >= 9) {
+    const canAdjust = ({ script }) => !script.promptOnly && !(script.minDepth >= FLOOR_CHOICES.at(-1));
+    function depthTools(parent, e, batch) {
+        if (!canAdjust(e)) {
             el(parent, 'div', e.script.promptOnly ? '同时影响发送，请手动核对深度。' : '起始深度超出快捷范围，请手动调整。', 'sts-hint');
             return;
         }
-        const row = el(parent, 'div', '保留最近', 'sts-combo-tools');
+        const row = el(parent, 'div', '保留最近', 'sts-combo-tools sts-depth');
         let index = Math.max(1, FLOOR_CHOICES.findIndex(n => n > (e.script.minDepth ?? 0)));
-        const minus = button(row, '−', () => update(index - 1));
-        const value = el(row, 'strong', '');
-        const plus = button(row, '＋', () => update(index + 1));
-        function update(i) {
+        const check = batch && el(row, 'input', '');
+        if (check) {
+            check.type = 'checkbox';
+            check.title = '勾选修改楼层 · ' + name(e);
+            check.ariaLabel = check.title;
+            check.onchange = () => batch.select(e, check.checked ? FLOOR_CHOICES[index] : null);
+        }
+        const stepper = el(row, 'div', '', 'sts-floor-stepper');
+        const minus = button(stepper, '−', () => update(index - 1));
+        const value = el(stepper, 'strong', '');
+        const plus = button(stepper, '＋', () => update(index + 1));
+        minus.ariaLabel = '减少保留楼层';
+        plus.ariaLabel = '增加保留楼层';
+        value.ariaLive = 'polite';
+        function update(i, select = true) {
             index = i;
             value.textContent = FLOOR_CHOICES[i] + ' 层';
-            minus.disabled = !withFloorLimit(e.script, FLOOR_CHOICES[i - 1]);
+            minus.disabled = !i || FLOOR_CHOICES[i - 1] <= (e.script.minDepth ?? 0);
             plus.disabled = i === FLOOR_CHOICES.length - 1;
+            if (select && check) {
+                check.checked = true;
+                check.onchange();
+            }
         }
-        update(index);
-        button(row, '调整深度', () => {
+        update(index, false);
+        if (!batch) button(row, '确认楼层', () => {
             const count = FLOOR_CHOICES[index];
             const next = withFloorLimit(e.script, count);
             if (next) return change(e, next, '调整显示深度', '最大深度从无限改为 ' + next.maxDepth + '。更早的消息不再执行这条美化，原文可能仍然显示。');
-        });
+        }).className += ' sts-btn-primary';
     }
 
-    for (const issue of visible) {
+    function renderIssue(section, issue, batch) {
         const e = issue.entry;
-        const row = el(card, 'div', '', 'sts-combo-row');
-        el(row, 'strong', issue.tag);
-        if (issue.detail) el(row, 'div', issue.detail, 'sts-hint');
-        el(row, 'div', name(e), 'sts-list-sub');
+        const row = el(section, 'div', '', 'sts-combo-row');
+        el(row, 'strong', e.script.scriptName || '未命名');
         if (issue.kind === 'gap') {
             const { partner, start } = issue;
             el(row, 'div', name(partner) + ' 从深度 ' + partner.script.minDepth + ' 开始隐藏。若希望保留中间的原文，可以忽略。', 'sts-hint');
@@ -209,9 +247,51 @@ export function mountCombinationPanel(root, state, entries, refresh) {
             button(row, '检查并启用 · ' + name(c), () => change(c, { disabled: false }, '启用历史隐藏规则',
                 c.script.findRegex + '\n从深度 ' + c.script.minDepth + ' 起隐藏匹配区块，仅影响显示。' + samplePreview(c.script)));
         }
-        if (issue.kind === 'depth') depthTools(row, e);
-        addControls(row, e);
-        button(row, '永久忽略此项', () => toggleIgnore(issue));
+        if (issue.kind === 'depth') depthTools(row, e, batch);
+        const tools = addControls(row, e);
+        button(tools, '永久忽略', () => toggleIgnore(issue)).className += ' sts-btn-ghost';
+    }
+    for (const group of state.groups) {
+        const byTag = new Map();
+        for (const issue of visible) {
+            if (issue.entry.group !== group) continue;
+            if (!byTag.has(issue.tag)) byTag.set(issue.tag, []);
+            byTag.get(issue.tag).push(issue);
+        }
+        if (!byTag.size) continue;
+        el(card, 'div', group.label, 'sts-section-title sts-combo-scope');
+        for (const [tag, items] of byTag) {
+            const section = el(card, 'section', '', 'sts-combo-group');
+            el(section, 'strong', tag + ' · ' + items.length + ' 条');
+            if (items[0].detail) el(section, 'div', items[0].detail, 'sts-hint');
+            let batch;
+            if (items[0].kind === 'depth' && items.filter(i => canAdjust(i.entry)).length > 1) {
+                const chosen = new Map();
+                const bar = el(section, 'div', '', 'sts-combo-tools sts-floor-bar');
+                const apply = button(bar, '确认勾选楼层', () => {
+                    const list = group.scripts.slice();
+                    const preview = [group.label];
+                    for (const [entry, count] of chosen) {
+                        const next = withFloorLimit(entry.script, count);
+                        if (!next) return notify('warning', '楼层范围无效，请重新选择');
+                        list[entry.index] = next;
+                        preview.push((entry.script.scriptName || '未命名') + ' · 最近 ' + count + ' 层（最大深度 ' + next.maxDepth + '）');
+                    }
+                    preview.push('更早的消息不再执行这些美化，原文可能仍然显示。');
+                    if (chosen.size) return commit(new Map([[group.type, list]]), '确认修改楼层', preview.join('\n'));
+                });
+                apply.className += ' sts-btn-primary';
+                apply.disabled = true;
+                el(bar, 'span', '调整后自动勾选', 'sts-hint');
+                batch = { select(entry, count) {
+                    if (count == null) chosen.delete(entry);
+                    else chosen.set(entry, count);
+                    apply.disabled = !chosen.size;
+                    apply.textContent = chosen.size ? '确认勾选楼层（' + chosen.size + '）' : '确认勾选楼层';
+                } };
+            }
+            for (const issue of items) renderIssue(section, issue, batch);
+        }
     }
     const muted = issues.filter(i => i.ignored);
     if (muted.length) {
@@ -231,13 +311,20 @@ export function mountCombinationPanel(root, state, entries, refresh) {
 
     // Optional only. Bounded display rules are valid without a history filter.
     const templates = [];
+    const filtersByTag = new Map();
+    for (const e of entries) {
+        if (!e.group.allowed || !e.script.markdownOnly || e.script.replaceString) continue;
+        const tag = blockInfo(e.script)?.tag.toLowerCase();
+        if (!tag) continue;
+        if (!filtersByTag.has(tag)) filtersByTag.set(tag, []);
+        filtersByTag.get(tag).push(e);
+    }
     for (const e of entries) {
         if (!e.active) continue;
         const cleaner = historyCleaner(e.script);
         if (!cleaner) continue;
         const tag = blockInfo(cleaner).tag.toLowerCase();
-        const existing = entries.filter(other => other.group.allowed && other.script.markdownOnly &&
-            !other.script.replaceString && blockInfo(other.script)?.tag.toLowerCase() === tag &&
+        const existing = (filtersByTag.get(tag) || []).filter(other =>
             cleaner.placement.some(p => other.script.placement?.includes(p)));
         if (existing.some(x => x.active)) continue;
         templates.push({ e, cleaner, existing });
@@ -280,5 +367,5 @@ export function mountCombinationPanel(root, state, entries, refresh) {
             substituteRegex: 0, minDepth: null, maxDepth: null };
         return commit(new Map([[group.type, [...group.scripts, script]]]), '新增全局发送过滤', detail);
     }
-    return { addControls, bulk, addPromptFilter };
+    return { addControls, bulk, applyEdits, addPromptFilter };
 }

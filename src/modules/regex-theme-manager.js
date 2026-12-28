@@ -13,6 +13,7 @@ import {
     downloadTextFile,
     escapeHtml,
     formatBytes,
+    getActiveChatTarget,
     getSTContext,
     isGenerating,
     notify,
@@ -31,7 +32,7 @@ import {
     recordCssBaseline,
     stripBrokenUrlsFromCode,
 } from '../core/css-merge.js';
-import { readRegexScope } from '../core/regex-scope.js';
+import { readRegexScope, watchRegexScope, chatEditVersion } from '../core/regex-scope.js';
 import { analyzeCombinations, scopeEntries } from '../core/regex-combinations.js';
 import { mountCombinationPanel } from './regex-health.js';
 import { deleteScanSnapshot, readScanSnapshot, writeScanSnapshot } from '../core/scan-store.js';
@@ -51,7 +52,6 @@ import {
     applySafeThemeVariables,
     confirmModal,
     createCheckItem,
-    createCustomSelect,
     createFrameYielder,
     createHelpTipToggle,
     createScanProgressBar,
@@ -62,7 +62,6 @@ import {
     renderMergeGroupSelector,
     renderMultiDeleteView,
 } from '../core/ui-modal.js';
-import { fetchAllChatCompletionPresets, saveChatCompletionPreset } from './preset-manager.js';
 
 const POWER_USER_MODULE = '../../../../../power-user.js';
 
@@ -79,10 +78,6 @@ function normalizeDepth(v) {
     if (v === null || v === undefined || v === '') return null;
     const n = Number(v);
     return Number.isFinite(n) ? n : null;
-}
-
-function regexItemKey(script, idx) {
-    return `${script?.id ?? ''}#${idx}`;
 }
 
 function appendHtml(el, html) {
@@ -196,14 +191,14 @@ function scoreRegexScriptQuality(script, indexInList = 0) {
     };
 }
 
-function detectDuplicateRegexGroups(regexList) {
-    const list = Array.isArray(regexList) ? regexList : [];
+function detectDuplicateRegexGroups(scoped) {
+    const list = scoped.map(e => e.script);
     const bySig = new Map();
     const bySeries = new Map();
 
     list.forEach((script, idx) => {
         if (!script || typeof script !== 'object') return;
-        const sig = buildRegexGroupSignature(script);
+        const sig = scoped[idx].signature;
         if (!sig) return;
         if (!bySig.has(sig)) bySig.set(sig, []);
         bySig.get(sig).push({ script, idx });
@@ -279,9 +274,9 @@ function detectDuplicateRegexGroups(regexList) {
 
     return groups.map((grp, gIdx) => {
         const scored = grp.entries.map(({ script, idx }) => ({
-            script,
             idx,
-            key: regexItemKey(script, idx),
+            key: scoped[idx].cKey,
+            scopeTag: scoped[idx].group.label,
             sizeBytes: byteLength(`${script.findRegex || ''}${script.replaceString || ''}`),
             eval: scoreRegexScriptQuality(script, idx),
         }));
@@ -296,25 +291,18 @@ function detectDuplicateRegexGroups(regexList) {
     });
 }
 
-function detectGlobalRedundantAgainstPreset(globalRegexList, presetRegexList) {
-    const presetSigs = new Map();
-    for (const pr of (Array.isArray(presetRegexList) ? presetRegexList : [])) {
-        const sig = buildRegexGroupSignature(pr);
-        if (sig && !presetSigs.has(sig)) presetSigs.set(sig, pr);
-    }
-    const redundant = [];
-    (Array.isArray(globalRegexList) ? globalRegexList : []).forEach((gr, idx) => {
-        const sig = buildRegexGroupSignature(gr);
-        if (sig && presetSigs.has(sig)) {
-            redundant.push({
-                globalScript: gr,
-                idx,
-                key: regexItemKey(gr, idx),
-                matchedPresetScript: presetSigs.get(sig),
-            });
-        }
-    });
-    return redundant;
+// 只比对原生引擎当前授权的三个区域。组内索引用于保存，合并列表的下标仅用于排序。
+function analyzeScopedDuplicates(entries, types) {
+    const preset = entries.filter(e => e.group.type === types.PRESET);
+    const combined = entries.filter(e => e.group.type !== types.PRESET || e.active);
+    const presetSigs = new Set(preset.filter(e => e.active && e.signature).map(e => e.signature));
+    const residuals = entries.filter(e => e.group.type === types.GLOBAL && presetSigs.has(e.signature))
+        .map(e => ({ key: e.cKey }));
+    const duplicates = detectDuplicateRegexGroups(combined);
+    const internal = combined.length === preset.length && combined.every((e, i) => e === preset[i])
+        ? duplicates : detectDuplicateRegexGroups(preset);
+    for (const entry of entries) delete entry.signature;
+    return { duplicates, internal, residuals, combinedCount: combined.length, presetCount: preset.length };
 }
 
 async function auditActiveChatPromptLeaks({ onProgress = null, shouldAbort = null } = {}) {
@@ -360,43 +348,6 @@ async function auditActiveChatPromptLeaks({ onProgress = null, shouldAbort = nul
         }
     }
     return leaks;
-}
-
-function getGlobalRegexArray() {
-    const ctx = getSTContext();
-    if (!ctx?.extensionSettings) return [];
-    if (!Array.isArray(ctx.extensionSettings.regex)) ctx.extensionSettings.regex = [];
-    return ctx.extensionSettings.regex;
-}
-
-function getActiveCharacterRegexMeta() {
-    const ctx = getSTContext();
-    const charId = ctx?.characterId;
-    const charObj = (charId != null && !ctx?.groupId) ? ctx?.characters?.[charId] : null;
-    if (!charObj?.avatar) return null;
-    const scripts = charObj.data?.extensions?.regex_scripts;
-    return {
-        characterId: charId,
-        avatar: charObj.avatar,
-        name: charObj.name || charObj.avatar,
-        scripts: Array.isArray(scripts) ? scripts : [],
-    };
-}
-
-async function saveCharacterRegexList(charMeta, nextScripts) {
-    const ctx = getSTContext();
-    const charObj = ctx?.characters?.[charMeta.characterId];
-    if (charObj?.data) {
-        charObj.data.extensions = { ...(charObj.data.extensions || {}), regex_scripts: nextScripts };
-    }
-    if (typeof ctx?.writeExtensionField === 'function') {
-        await ctx.writeExtensionField(charMeta.characterId, 'regex_scripts', nextScripts);
-    } else {
-        await apiPost('/api/characters/merge-attributes', {
-            avatar: charMeta.avatar,
-            data: { extensions: { regex_scripts: nextScripts } },
-        });
-    }
 }
 
 // ============================================================================
@@ -841,7 +792,7 @@ function mergeTwoRegexScripts(newScript, oldScript, {
 function buildRegexGroupMemberMeta(item) {
     const s = item.script || {};
     const risk = item.eval?.risk;
-    const badges = [];
+    const badges = [{ text: item.scopeTag, type: '' }];
     badges.push({ text: s.disabled ? '已禁用' : '启用中', type: s.disabled ? '' : 'good' });
     if (s.markdownOnly) badges.push({ text: '仅显示', type: '' });
     if (s.promptOnly) badges.push({ text: '仅发送', type: '' });
@@ -1038,12 +989,12 @@ function openRegexGroupMergeModal({ groupTitle = '', matchType = '', items = [],
                         mergedScript.replaceString = applyCssSelectedOverrides(mergedScript.replaceString, null, mergedExtraBlocks);
                     }
                 }
-                const removeIndices = checkedSources.map(s => s.rawItem.idx);
-                await onCommit({
-                    keepIdx: baseMember.rawItem.idx,
-                    removeIndices,
-                    mergedScript,
+                const applied = await onCommit({
+                    keepKey: baseMember.rawItem.key,
+                    removeKeys: checkedSources.map(s => s.rawItem.key),
+                    mergedScript: withMerge ? mergedScript : null,
                 });
+                if (!applied) return;
                 close();
             } finally {
                 busy = false;
@@ -1109,209 +1060,214 @@ function createKeyCheckbox(keySet, key, onToggle) {
     return cb;
 }
 
-// The silent popup and a user-requested scan have independent histories.
-// A live count or a dismissed warning must never mark this page as scanned.
-async function readRegexInventory(forceFresh = false) {
-    const { list, activeName } = await fetchAllChatCompletionPresets({ forceFresh });
-    const state = await readRegexScope();
-    const active = state.groups.find(g => g.type === state.engine.SCRIPT_TYPES.PRESET);
-    const currentName = active?.id[0] === 'openai' ? active.id[1] : activeName;
-    const presets = list.map(p => {
-        if (p.name !== currentName || active?.id[0] !== 'openai') return p;
-        const extensions = { ...p.data.extensions, regex_scripts: active.scripts };
-        return { ...p, data: { ...p.data, extensions } };
-    });
-    const rules = presets.map(p => [p.name, p.data.extensions?.regex_scripts])
-        .filter(([, scripts]) => scripts?.length).sort(([a], [b]) => a.localeCompare(b));
-    const signature = state.fingerprint + ':' + fnv1aHash(JSON.stringify([currentName, rules]));
-    return { list: presets, activeName: currentName, signature, scope: state.fingerprint };
-}
+const REGEX_SNAPSHOT = 'regex_current';
+const SESSION_ONLY = { memoryOnly: true };
 
-function saveRegexScan(signature) {
-    return writeScanSnapshot('regex_v1', { scanned: true, signature });
+// 只缓存来源和组内序号。恢复时先校验配置，再关联酒馆当前的规则对象。
+const entryKey = e => e.group.type + ':' + e.index;
+function mapIssueRefs(issues, convert) {
+    return issues.map(issue => ({
+        ...issue,
+        entry: convert(issue.entry),
+        partner: issue.partner == null ? undefined : convert(issue.partner),
+        peers: issue.peers?.map(convert),
+        candidates: issue.candidates?.map(convert),
+    }));
 }
 
 /**
  * 原地渲染「正则分域查重、前端外链/字体阻塞体检与高危回溯排查」视图（首次手动触发 + 实时进度条）
  */
-export async function renderRegexCleanupView(body, footer, { initialTab = 'global', forceScan = false } = {}) {
+export async function renderRegexCleanupView(body, footer, { initialTab = 'health', forceScan = false, onCount = () => {} } = {}) {
+    initialTab ||= 'health';
     footer.replaceChildren();
-    const ctx = getSTContext();
-    let standbyAbort = null;
     let assetScanCtrl = null;
     let healthAborted = false;
-
-    const mountActiveRegexManager = (inventory, scannedSignature) => {
-        let presets = inventory?.list;
-        let activePresetName = inventory?.activeName || '';
+    let feedbackTimer;
+    let disposed = false;
+    const snapshot = forceScan ? null : await readScanSnapshot(REGEX_SNAPSHOT, SESSION_ONLY);
+    const initialScope = await readRegexScope({ withFingerprint: Boolean(snapshot) }).catch(() => null);
+    const canRestore = snapshot && initialScope && snapshot.data.fingerprint === initialScope.fingerprint;
+    const mountActiveRegexManager = () => {
         if (!body.isConnected) return;
-        const hasRegex = p => Array.isArray(p.data?.extensions?.regex_scripts) && p.data.extensions.regex_scripts.length > 0;
-        let presetsWithRegex = (presets || []).filter(hasRegex);
-
-        let scopeTab = initialTab || 'global';
-        let selectedPresetName = presetsWithRegex.find(p => p.name === activePresetName)?.name || presetsWithRegex[0]?.name || '';
+        let scopeTab = initialTab;
         const toDeleteKeys = new Set();
         let renderSeq = 0;
         let busy = false;
-
-        function applyPresetList(fresh) {
-            const switched = activePresetName !== fresh.activeName;
-            inventory = fresh;
-            presets = fresh.list;
-            activePresetName = fresh.activeName;
-            presetsWithRegex = presets.filter(hasRegex);
-            if (switched || !presetsWithRegex.some(p => p.name === selectedPresetName)) {
-                selectedPresetName = presetsWithRegex.find(p => p.name === activePresetName)?.name || presetsWithRegex[0]?.name || '';
-            }
+        let healthResult = null;
+        let scanRuns = snapshot?.data?.runs || 0;
+        const pages = new Map();
+        function updateCount(state) {
+            if (state) onCount(state.groups.reduce((n, g) => n + (g.allowed ? g.scripts.length : 0), 0));
         }
-
-        async function syncInventoryAfterLocalEdit() {
-            let state = await readRegexScope();
-            const activeGroup = state.groups.find(g => g.type === state.engine.SCRIPT_TYPES.PRESET);
-            const currentName = activeGroup?.id[0] === 'openai' ? activeGroup.id[1] : activePresetName;
-            if (activeGroup?.id[0] === 'openai') {
-                const editedCurrent = presets?.find(p => p.name === currentName);
-                const nextScripts = editedCurrent?.data?.extensions?.regex_scripts;
-                if (Array.isArray(nextScripts) && activeGroup.scripts !== nextScripts) {
-                    activeGroup.scripts.splice(0, activeGroup.scripts.length, ...nextScripts);
-                    state = await readRegexScope();
-                }
-            }
-            const nextActive = state.groups.find(g => g.type === state.engine.SCRIPT_TYPES.PRESET);
-            const nextList = (presets || []).map(p => {
-                if (p.name !== currentName || nextActive?.id[0] !== 'openai') return p;
-                return { ...p, data: { ...p.data, extensions: { ...p.data.extensions, regex_scripts: nextActive.scripts } } };
-            });
-            const rules = nextList.map(p => [p.name, p.data.extensions?.regex_scripts])
-                .filter(([, scripts]) => scripts?.length).sort(([a], [b]) => a.localeCompare(b));
-            const signature = state.fingerprint + ':' + fnv1aHash(JSON.stringify([currentName, rules]));
-            applyPresetList({ list: nextList, activeName: currentName, signature, scope: state.fingerprint });
-            scannedSignature = signature;
-            await saveRegexScan(signature);
-            rememberScannedFingerprint(state.fingerprint);
-        }
+        updateCount(initialScope);
+        const chatKey = () => {
+            const target = getActiveChatTarget();
+            return JSON.stringify([target?.profileKey, target?.chatId, getSTContext()?.chat?.length, chatEditVersion()]);
+        };
 
         body.replaceChildren();
         footer.replaceChildren();
         const stage = document.createElement('div');
-        stage.className = 'sts-view-stage';
-
-        const topBar = document.createElement('div');
-        topBar.className = 'sts-row';
-        topBar.style.cssText = 'justify-content:space-between;align-items:center;margin:0 0 8px;gap:6px;';
+        stage.className = canRestore ? 'sts-regex' : 'sts-view-stage sts-regex';
 
         const tabs = document.createElement('div');
-        tabs.className = 'sts-tabs';
-        tabs.style.cssText = 'margin-bottom:0;flex:1 1 auto;';
+        tabs.className = 'sts-tabs sts-regex-tabs';
+        tabs.setAttribute('role', 'group');
+        tabs.setAttribute('aria-label', '正则检查类型');
         const tabDefs = [
-            ['global', '全局查重'],
-            ['global_vs_preset', '预设残留'],
-            ['preset_internal', '预设内查重'],
-            ['assets', '外链/字体'],
             ['health', '正则体检'],
+            ['assets', '外链'],
+            ['preset_internal', '预设内查重'],
+            ['global_vs_preset', '预设残余'],
+            ['global', '全局查重'],
         ];
         for (const [val, label] of tabDefs) {
             const b = document.createElement('button');
             b.type = 'button';
             b.className = `sts-tab ${scopeTab === val ? 'active' : ''}`;
+            b.setAttribute('aria-pressed', String(scopeTab === val));
             b.textContent = label;
             b.onclick = safeAsync(async () => {
-                if (busy) return;
-                if (val !== 'health') {
-                    busy = true;
-                    rescanBtn.disabled = true;
-                    contentWrap.inert = true;
-                    updateFooterCount();
-                    try {
-                        if (!inventory || inventory.scope !== (await readRegexScope()).fingerprint) {
-                            const fresh = await readRegexInventory();
-                            if (!stage.isConnected) return;
-                            applyPresetList(fresh);
-                        }
-                    } finally {
-                        busy = false;
-                        rescanBtn.disabled = false;
-                        contentWrap.inert = false;
-                        updateFooterCount();
+                if (busy || scopeTab === val) return;
+                if (healthResult) {
+                    const version = renderSeq;
+                    const state = await readRegexScope({ withFingerprint: false });
+                    if (busy || version !== renderSeq || !stage.isConnected) return;
+                    updateCount(state);
+                    if (!healthResult?.matchesScope(state.groups)) {
+                        healthResult = null;
+                        pages.clear();
+                    } else if (healthResult.chat !== chatKey()) {
+                        markChatStale(healthResult);
                     }
                 }
-                assetScanCtrl?.abort();
+                if (assetScanCtrl) {
+                    assetScanCtrl.abort();
+                    assetScanCtrl = null;
+                    pages.delete('assets');
+                }
                 healthAborted = true;
                 viewProg.hide();
+                if (toDeleteKeys.size) {
+                    for (const cb of contentWrap.querySelectorAll?.('.sts-check-zone input:checked') || []) {
+                        cb.checked = false;
+                        cb.closest('.sts-list-item')?.classList.remove('is-selected');
+                    }
+                }
                 scopeTab = val;
                 toDeleteKeys.clear();
-                for (const c of tabs.children) c.classList.remove('active');
+                for (const c of tabs.children) {
+                    c.classList.remove('active');
+                    c.setAttribute('aria-pressed', String(c === b));
+                }
                 b.classList.add('active');
-                renderView();
+                renderView(true);
             }, '切换正则页面失败');
             tabs.appendChild(b);
         }
 
         const rescanBtn = document.createElement('button');
         rescanBtn.type = 'button';
-        rescanBtn.className = 'sts-btn sts-btn-sm';
+        rescanBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
         rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
         const rescanLabel = rescanBtn.innerHTML;
+        function hideFeedback() {
+            clearTimeout(feedbackTimer);
+            scanFeedback.hidden = true;
+            scanFeedback.textContent = '';
+        }
+        function showFeedback(text, state) {
+            hideFeedback();
+            scanFeedback.className = 'sts-regex-feedback ' + state;
+            scanFeedback.textContent = text;
+            scanFeedback.hidden = false;
+            if (state !== 'complete') return;
+            if (!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+                scanFeedback.animate?.([{ opacity: 1, offset: 0.84 }, { opacity: 0 }], { duration: 2600 });
+            }
+            feedbackTimer = setTimeout(hideFeedback, 2600);
+        }
         rescanBtn.onclick = safeAsync(async () => {
             if (busy) return;
             busy = true;
+            const first = !healthResult;
+            const action = first ? '扫描' : '重扫';
             rescanBtn.disabled = true;
-            rescanBtn.textContent = '重扫中…';
+            rescanBtn.textContent = action + '中…';
+            hideFeedback();
+            if (first) {
+                startHealth.disabled = true;
+                startHealth.textContent = '扫描中…';
+            }
             contentWrap.inert = true;
             updateFooterCount();
             assetScanCtrl?.abort();
             assetScanCtrl = null;
             const seq = ++renderSeq;
-            const current = () => stage.isConnected && renderSeq === seq;
+            const current = () => !disposed && stage.isConnected && renderSeq === seq;
             try {
-                let summary;
-                if (scopeTab === 'health') {
-                    summary = await renderHealthTab(seq, true);
-                    if (!current()) return;
-                    if (!summary) {
-                        notify('info', '已停止重扫');
-                        return;
-                    }
-                } else {
-                    const fresh = await readRegexInventory(true);
-                    if (!current()) return;
-                    applyPresetList(fresh);
-                    toDeleteKeys.clear();
-                    scannedSignature = fresh.signature;
-                    renderView();
-                    await saveRegexScan(scannedSignature);
-                    if (!stage.isConnected) return;
-                    summary = scopeTab === 'global' ? getGlobalRegexArray().length + ' 条全局正则'
-                        : scopeTab === 'assets' ? '外链清单，链接可用性请点「检测外链」'
-                        : selectedPresetName ? selectedPresetName + ' · ' + selectedScripts().length + ' 条正则' : '暂无预设正则';
+                const next = await scanRegexTabs(seq);
+                if (!current()) return;
+                if (!next) {
+                    showFeedback(first ? '已停止扫描，可以重新开始。' : '已停止重扫，仍显示上次结果。', 'stopped');
+                    return;
                 }
-                notify('success', '已重扫 · ' + summary);
+                next.data.runs = ++scanRuns;
+                healthResult = bindReport(next.state, next.data);
+                void writeScanSnapshot(REGEX_SNAPSHOT, next.data, SESSION_ONLY);
+                pages.clear();
+                toDeleteKeys.clear();
+                renderView();
+                showFeedback(action + '完成 · ' + healthResult.totals, 'complete');
+            } catch (err) {
+                if (stage.isConnected) showFeedback(action + '失败 · ' + (err?.message || err), 'failed');
+                throw err;
             } finally {
                 busy = false;
                 contentWrap.inert = false;
                 rescanBtn.disabled = false;
                 rescanBtn.innerHTML = rescanLabel;
+                startHealth.disabled = false;
+                startHealth.textContent = '开始扫描';
                 viewProg.hide();
                 updateFooterCount();
             }
-        }, '正则重扫失败');
+        }, '正则扫描失败');
 
         const { btn: regexHelpBtn, panel: regexHelpPanel } = createHelpTipToggle(`
             <ul>
-                <li><b>预设残留</b>：预设内已自带同款正则，全局里旧的重复副本可清理避免跑两遍。</li>
+                <li><b>正则体检</b>检查全局、当前预设和当前角色的规则。调整楼层后，在对应分组确认应用。</li>
+                <li><b>全局查重</b>合并比对全局、当前预设中已启用的绑定规则和当前角色卡规则。未授权的区域不参与。</li>
+                <li><b>预设残余</b>查找当前预设中已启用的规则在全局里的副本。</li>
                 <li><b>剥离坏链</b>：只移除美化正则里失效卡顿的网图/字体链接，保留原排版。</li>
             </ul>
         `);
         const rightTools = document.createElement('div');
-        rightTools.className = 'sts-row';
-        rightTools.style.cssText = 'margin:0;gap:5px;flex-shrink:0;';
-        rightTools.append(rescanBtn, regexHelpBtn);
-
-        topBar.append(tabs, rightTools);
+        rightTools.className = 'sts-regex-toolbar';
+        const scopeSummary = document.createElement('span');
+        scopeSummary.className = 'sts-hint';
+        rightTools.append(scopeSummary, regexHelpBtn, rescanBtn);
 
         const viewProg = createScanProgressBar();
-        const contentWrap = document.createElement('div');
-        stage.append(topBar, regexHelpPanel, viewProg.el, contentWrap);
+        const scanFeedback = document.createElement('div');
+        scanFeedback.setAttribute('role', 'status');
+        scanFeedback.hidden = true;
+        const standby = document.createElement('div');
+        standby.className = 'sts-card sts-empty sts-regex-standby';
+        standby.innerHTML = `<i class="fa-solid fa-stethoscope" aria-hidden="true"></i>
+            <strong>正则体检与查重</strong>
+            <div class="sts-hint">一次检查全局、当前预设和当前角色卡的正则，并模拟当前聊天的发送效果。<br>只列出外链，点「检测外链」才会访问。</div>`;
+        const startHealth = document.createElement('button');
+        startHealth.type = 'button';
+        startHealth.className = 'sts-btn sts-btn-primary sts-pill-btn';
+        startHealth.textContent = '开始扫描';
+        startHealth.onclick = () => rescanBtn.click();
+        standby.appendChild(startHealth);
+        const contentHost = document.createElement('div');
+        let contentWrap = document.createElement('div');
+        contentHost.appendChild(contentWrap);
+        stage.append(tabs, rightTools, regexHelpPanel, viewProg.el, scanFeedback, contentHost);
         body.appendChild(stage);
 
         const statusSpan = document.createElement('span');
@@ -1350,7 +1306,10 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
 
     function updateFooterCount() {
         const cnt = toDeleteKeys.size;
-        statusSpan.textContent = `已选 ${cnt} 条`;
+        const health = scopeTab === 'health';
+        if (!healthResult || (health && !cnt)) footer.replaceChildren();
+        else if (statusSpan.parentNode !== footer) footer.replaceChildren(statusSpan, footerActions);
+        statusSpan.textContent = health ? `风险项已选 ${cnt} 条` : `已选 ${cnt} 条`;
         delBtn.textContent = cnt > 0 ? `清理选项 (${cnt})` : '清理选项';
         delBtn.disabled = busy || cnt === 0;
         disableSelBtn.disabled = busy || cnt === 0;
@@ -1364,55 +1323,13 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
         contentWrap.appendChild(card);
     }
 
-    async function persistScopedChanges(touchedScopes, { deletedCompositeKeys = null } = {}) {
-        if (deletedCompositeKeys?.size) {
-            if (touchedScopes.has('global')) {
-                const globals = getGlobalRegexArray();
-                for (let i = globals.length - 1; i >= 0; i--) {
-                    if (deletedCompositeKeys.has(`global:${regexItemKey(globals[i], i)}`)) globals.splice(i, 1);
-                }
-            }
-            for (const pName of touchedScopes) {
-                if (!pName.startsWith('preset:')) continue;
-                const realName = pName.slice(7);
-                const pObj = presetsWithRegex.find(p => p.name === realName);
-                const arr = pObj?.data?.extensions?.regex_scripts;
-                if (Array.isArray(arr)) {
-                    const kept = arr.filter((s, idx) => !deletedCompositeKeys.has(`preset:${realName}:${regexItemKey(s, idx)}`));
-                    const nextData = { ...pObj.data, extensions: { ...pObj.data.extensions, regex_scripts: kept } };
-                    await saveChatCompletionPreset(pObj.name, nextData);
-                    pObj.data = nextData;
-                }
-            }
-            if (touchedScopes.has('char')) {
-                const charMeta = getActiveCharacterRegexMeta();
-                if (charMeta) {
-                    const kept = charMeta.scripts.filter((s, idx) => !deletedCompositeKeys.has(`char:${regexItemKey(s, idx)}`));
-                    await saveCharacterRegexList(charMeta, kept);
-                }
-            }
-        } else {
-            for (const sc of touchedScopes) {
-                if (sc.startsWith('preset:')) {
-                    const pObj = presetsWithRegex.find(p => p.name === sc.slice(7));
-                    if (pObj?.data) await saveChatCompletionPreset(pObj.name, pObj.data);
-                } else if (sc === 'char') {
-                    const charMeta = getActiveCharacterRegexMeta();
-                    if (charMeta) await saveCharacterRegexList(charMeta, charMeta.scripts);
-                }
-            }
-        }
-        if (touchedScopes.has('global')) ctx?.saveSettingsDebounced?.();
-        await syncInventoryAfterLocalEdit();
-    }
-
     function renderDuplicateGroupsUI(groups, onCommitGroupMerge) {
         contentWrap.replaceChildren();
 
         if (!groups.length) {
             appendEmptyCard(scopeTab === 'global'
-                ? '全局正则未发现重复。查看当前预设、角色和美化深度提醒，请点「正则体检」。'
-                : '预设内查重 · ' + selectedScripts().length + ' 条正则中未发现重复。');
+                ? '当前全局、已启用的预设和角色卡正则中未发现重复。'
+                : '预设内查重 · ' + healthResult.presetCount + ' 条正则中未发现重复。');
             autoPickBtn.style.display = 'none';
             updateFooterCount();
             return;
@@ -1486,6 +1403,7 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
                 main.className = 'sts-list-main';
                 main.innerHTML = `
                     <div class="sts-list-title">
+                        <span class="sts-badge">${escapeHtml(item.scopeTag)}</span>
                         <span>${escapeHtml(s.scriptName || '未命名正则')}</span>
                         <span class="sts-badge ${s.disabled ? '' : 'sts-badge-good'}">${s.disabled ? '已禁用' : '启用中'}</span>
                         ${s.markdownOnly ? '<span class="sts-badge">仅显示</span>' : ''}
@@ -1522,110 +1440,18 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
         updateFooterCount();
     }
 
-    function selectedScripts() {
-        return presetsWithRegex.find(p => p.name === selectedPresetName)?.data.extensions.regex_scripts ?? [];
-    }
-
-    function renderPendingScan() {
-        contentWrap.replaceChildren();
-        autoPickBtn.style.display = 'none';
-        delBtn.style.display = 'none';
-        toDeleteKeys.clear();
-        updateFooterCount();
-        statusSpan.textContent = '待重扫';
-        if (scopeTab !== 'global' && presetsWithRegex.length) contentWrap.appendChild(renderPresetPickerBar());
-        const card = document.createElement('div');
-        card.className = 'sts-card sts-empty';
-        card.setAttribute('role', 'status');
-        const title = document.createElement('strong');
-        title.textContent = scannedSignature ? '正则配置已变化，待重扫' : '当前配置尚未扫描';
-        const hint = document.createElement('p');
-        hint.className = 'sts-hint';
-        hint.textContent = '已读取当前数量。重扫后才会显示本次检查结果。';
-        const scan = document.createElement('button');
-        scan.type = 'button';
-        scan.className = 'sts-btn sts-btn-primary';
-        scan.textContent = '立即重扫';
-        scan.onclick = () => rescanBtn.click();
-        card.append(title, hint, scan);
-        contentWrap.appendChild(card);
-    }
-
-    function renderPresetPickerBar() {
-        const bar = document.createElement('div');
-        bar.className = 'sts-row';
-        bar.style.marginBottom = '8px';
-        bar.innerHTML = `<span class="sts-section-title" style="margin:0;">预设：</span>`;
-        const sel = createCustomSelect({
-            options: presetsWithRegex.map(p => [
-                p.name,
-                `${p.name}${p.name === activePresetName ? ' (当前)' : ''} · ${p.data.extensions.regex_scripts.length} 条`,
-            ]),
-            value: selectedPresetName,
-            onChange: (val) => {
-                selectedPresetName = val;
-                toDeleteKeys.clear();
-                renderView();
-            },
-        });
-        sel.style.flex = '1';
-        bar.appendChild(sel);
-        return bar;
-    }
-
-    function collectAllScopedRegexEntries() {
-        const entries = [];
-        scopedEntryLookup = new Map();
-
-        getGlobalRegexArray().forEach((s, idx) => {
-            if (!s || typeof s !== 'object') return;
-            const cKey = `global:${regexItemKey(s, idx)}`;
-            const obj = { cKey, scope: 'global', scopeTag: '全局', scopeKey: 'global', script: s, idx };
-            scopedEntryLookup.set(cKey, obj);
-            entries.push(obj);
-        });
-
-        const activeP = presetsWithRegex.find(p => p.name === (selectedPresetName || activePresetName));
-        if (activeP) {
-            (activeP.data?.extensions?.regex_scripts || []).forEach((s, idx) => {
-                if (!s || typeof s !== 'object') return;
-                const cKey = `preset:${activeP.name}:${regexItemKey(s, idx)}`;
-                const obj = { cKey, scope: 'preset', scopeTag: `预设:${activeP.name}`, scopeKey: `preset:${activeP.name}`, presetObj: activeP, script: s, idx };
-                scopedEntryLookup.set(cKey, obj);
-                entries.push(obj);
-            });
-        }
-
-        const charMeta = getActiveCharacterRegexMeta();
-        if (charMeta) {
-            charMeta.scripts.forEach((s, idx) => {
-                if (!s || typeof s !== 'object') return;
-                const cKey = `char:${regexItemKey(s, idx)}`;
-                const obj = { cKey, scope: 'char', scopeTag: `角色:${charMeta.name}`, scopeKey: 'char', charMeta, script: s, idx };
-                scopedEntryLookup.set(cKey, obj);
-                entries.push(obj);
-            });
-        }
-        return entries;
-    }
-
     function renderAssetsTab() {
         contentWrap.replaceChildren();
         autoPickBtn.style.display = 'none';
         stripUrlsBtn.style.display = '';
         disableSelBtn.style.display = '';
 
-        if (presetsWithRegex.length > 0) {
-            contentWrap.appendChild(renderPresetPickerBar());
-        }
-
-        const allScoped = collectAllScopedRegexEntries();
+        const allScoped = healthResult.linkEntries;
         const assetRows = [];
         const uniqueAssetsMap = new Map(); // url -> kind
 
         for (const entry of allScoped) {
-            const assets = extractExternalAssets(entry.script.replaceString || '');
-            if (!assets.length) continue;
+            const assets = entry.assets;
             for (const a of assets) {
                 if (!uniqueAssetsMap.has(a.url)) uniqueAssetsMap.set(a.url, a.kind);
             }
@@ -1692,13 +1518,16 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
                     ctrl,
                     isAlive: () => toolBar.isConnected && scopeTab === 'assets',
                     onProgress: (done, total) => {
+                        if (assetScanCtrl !== ctrl) return;
                         probeBtn.textContent = `停止 (${done}/${total})`;
                         viewProg.update(done, total, `检测外链 ${done}/${total}`);
                     },
                 });
             } finally {
-                if (assetScanCtrl === ctrl) assetScanCtrl = null;
-                viewProg.hide();
+                if (assetScanCtrl === ctrl) {
+                    assetScanCtrl = null;
+                    viewProg.hide();
+                }
             }
             if (!busy && toolBar.isConnected && scopeTab === 'assets') renderAssetsTab();
         }, '前端外链体检异常');
@@ -1766,41 +1595,17 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
         updateFooterCount();
     }
 
-    async function renderHealthTab(seq, rescan = false) {
-        // Assemble the refreshed report off-screen so cancellation keeps the previous report usable.
-        const report = rescan ? document.createDocumentFragment() : contentWrap;
-        if (!rescan) contentWrap.replaceChildren();
-        autoPickBtn.style.display = 'none';
-        stripUrlsBtn.style.display = 'none';
-        disableSelBtn.style.display = '';
+    async function scanRegexTabs(seq) {
+        updateFooterCount();
         healthAborted = false;
+        viewProg.show('正在读取正则…', () => { healthAborted = true; });
         const state = await readRegexScope();
         if (healthAborted || seq !== renderSeq || !contentWrap.isConnected) return;
         const entries = scopeEntries(state.groups);
-        const totals = entries.length + ' 条正则 · ' + entries.filter(e => e.active).length + ' 条生效';
-        const panel = mountCombinationPanel(report, state, entries, () => {
-            inventory = null;
-            toDeleteKeys.clear();
-            renderView();
-        });
-        const lookup = new Map();
-        function publish() {
-            if (healthAborted || seq !== renderSeq || !contentWrap.isConnected) return;
-            scopedEntryLookup = lookup;
-            healthPanel = panel;
-            if (rescan) {
-                toDeleteKeys.clear();
-                contentWrap.replaceChildren(report);
-            }
-            updateFooterCount();
-            return totals;
-        }
-        const allScoped = entries.filter(e => e.group.allowed).map(e => {
-            const item = { ...e, scopeTag: e.group.label, cKey: e.group.type + ':' + e.index };
-            lookup.set(item.cKey, item);
-            return item;
-        });
-        const yieldIfNeeded = createFrameYielder(12);
+        const chat = chatKey();
+        const linkEntries = [];
+        const allScoped = entries.filter(e => e.group.allowed).map(e => ({ ...e, cKey: entryKey(e) }));
+        const yieldIfNeeded = createFrameYielder(10);
         const riskyItems = [];
         const totalScoped = Math.max(1, allScoped.length);
         viewProg.show(`排查卡顿风险 0/${allScoped.length}`, () => { healthAborted = true; });
@@ -1811,15 +1616,72 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
                 return;
             }
             const entry = allScoped[i];
+            const assets = extractExternalAssets(entry.script.replaceString);
+            if (assets.length) linkEntries.push({ key: entry.cKey, assets });
             const risk = analyzeRegexScriptRisk(entry.script, { runMicroBench: !entry.script.disabled });
             if (risk.level === 'broken' || (risk.level === 'warn' && !entry.script.disabled)) {
-                riskyItems.push({ ...entry, risk });
+                riskyItems.push({ key: entry.cKey, risk });
             }
+            entry.signature = buildRegexGroupSignature(entry.script);
             if (i % 15 === 0 || i === allScoped.length - 1) {
                 viewProg.update(i + 1, totalScoped, `排查卡顿风险 ${i + 1}/${allScoped.length}`);
             }
             await yieldIfNeeded();
         }
+        if (healthAborted || seq !== renderSeq || !stage.isConnected) return;
+        viewProg.update(0, 1, '比对当前规则…');
+        const matches = analyzeScopedDuplicates(allScoped, state.engine.SCRIPT_TYPES);
+        const issues = mapIssueRefs(analyzeCombinations(entries, { manual: true }), entryKey);
+        const liveChat = getSTContext()?.chat;
+        let leaks;
+        if (liveChat?.length && state.enabled) {
+            try {
+                viewProg.update(0, liveChat.length, `检测发送侧标签 0/${liveChat.length}`);
+                leaks = await auditActiveChatPromptLeaks({
+                    shouldAbort: () => healthAborted || seq !== renderSeq || !stage.isConnected,
+                    onProgress: (done, tot) => viewProg.update(done, tot, `检测聊天漏发标签 ${done}/${tot}`),
+                });
+            } catch { leaks = null; }
+        }
+        if (healthAborted || seq !== renderSeq || !stage.isConnected) return;
+        const current = await readRegexScope();
+        if (healthAborted || seq !== renderSeq || !stage.isConnected) return;
+        if (current.fingerprint !== state.fingerprint) throw new Error('正则配置已变化，请重新扫描');
+        if (chat !== chatKey()) throw new Error('聊天已变化，请重新扫描');
+        const data = { ...matches, issues, linkEntries, riskyItems, leaks, fingerprint: state.fingerprint, chat };
+        return { state: current, data };
+    }
+
+    function markChatStale(result) {
+        if (result.staleChat) return;
+        result.staleChat = true;
+        result.leakCard.replaceChildren();
+        appendHtml(result.leakCard, '<div class="sts-hint">聊天已变化。重扫可更新发送侧标签预览。</div>');
+    }
+
+    function bindReport(state, data) {
+        updateCount(state);
+        const entries = scopeEntries(state.groups);
+        const lookup = new Map(entries.map(e => [entryKey(e), { ...e, cKey: entryKey(e), scopeTag: e.group.label }]));
+        const report = document.createElement('div');
+        const isCurrent = () => !disposed && stage.isConnected && healthResult?.report === report;
+        const issues = mapIssueRefs(data.issues, key => lookup.get(key));
+        const panel = mountCombinationPanel(report, state, entries, () => {
+            if (!isCurrent()) return;
+            toDeleteKeys.clear();
+            healthResult = null;
+            pages.clear();
+            void deleteScanSnapshot(REGEX_SNAPSHOT, SESSION_ONLY);
+            renderView();
+            return rescanBtn.onclick();
+        }, isCurrent, issues);
+        const allScoped = entries.filter(e => e.group.allowed);
+        const totals = allScoped.length + ' 条正则 · ' + allScoped.filter(e => e.active).length + ' 条生效';
+        const riskyItems = data.riskyItems.map(({ key, risk }) => ({ ...lookup.get(key), risk }));
+        const linkEntries = data.linkEntries.map(({ key, assets }) => ({ ...lookup.get(key), assets }));
+        const withScripts = groups => groups.map(group => ({
+            ...group, items: group.items.map(item => ({ ...item, script: lookup.get(item.key).script })),
+        }));
 
         const riskCard = document.createElement('div');
         riskCard.className = 'sts-card';
@@ -1827,9 +1689,24 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
         if (!riskyItems.length) {
             appendHtml(riskCard, `<div style="font-size:13px;color:var(--sts-good);">未发现正则错误或卡顿风险。</div>`);
         } else {
+            const riskGroups = new Map();
             for (const item of riskyItems) {
+                if (!riskGroups.has(item.group)) riskGroups.set(item.group, new Map());
+                const tags = riskGroups.get(item.group);
+                if (!tags.has(item.risk.tag)) tags.set(item.risk.tag, []);
+                tags.get(item.risk.tag).push(item);
+            }
+            for (const [group, tags] of riskGroups) {
+                appendHtml(riskCard, `<div class="sts-section-title">${escapeHtml(group.label)}</div>`);
+                for (const [tag, items] of tags) {
+                    const severity = items[0].risk.level === 'broken' ? 'danger' : 'warn';
+                    appendHtml(riskCard, `<span class="sts-badge sts-badge-${severity}">${escapeHtml(tag)} · ${items.length} 条</span>`);
+                    for (const item of items) renderRisk(item);
+                }
+            }
+            function renderRisk(item) {
                 const row = document.createElement('div');
-                row.className = `sts-list-item ${!rescan && toDeleteKeys.has(item.cKey) ? 'is-selected' : ''}`.trim();
+                row.className = 'sts-list-item';
                 const checkZone = document.createElement('label');
                 checkZone.className = 'sts-check-zone';
                 checkZone.onclick = (e) => e.stopPropagation();
@@ -1837,16 +1714,13 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
                     row.classList.toggle('is-selected', toDeleteKeys.has(item.cKey));
                     updateFooterCount();
                 });
-                if (rescan) cb.checked = false;
+                cb.checked = false;
                 checkZone.appendChild(cb);
-                const isBroken = item.risk.level === 'broken';
                 const main = document.createElement('div');
                 main.className = 'sts-list-main';
                 main.innerHTML = `
                     <div class="sts-list-title">
-                        <span class="sts-badge">${escapeHtml(item.scopeTag)}</span>
                         <span>${escapeHtml(item.script.scriptName || '未命名')}</span>
-                        <span class="sts-badge sts-badge-${isBroken ? 'danger' : 'warn'}">${escapeHtml(item.risk.tag)}</span>
                     </div>
                     <div class="sts-list-sub">${escapeHtml(item.risk.detail)} · <code>${escapeHtml((item.script.findRegex || '(空)').slice(0, 90))}</code></div>
                 `;
@@ -1856,7 +1730,7 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
             }
         }
         report.appendChild(riskCard);
-        if (!rescan) publish();
+
 
         // 2. 当前会话漏网标签扫描
         const leakCard = document.createElement('div');
@@ -1873,24 +1747,22 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
         );
         leakHead.append(leakTitle, leakHelpBtn);
         leakCard.append(leakHead, leakHelpPanel);
-        const liveChat = getSTContext()?.chat;
-        if (!liveChat?.length || !state.enabled) {
+        if (data.leaks === undefined) {
             appendHtml(leakCard, '<div class="sts-hint">开启原生 Regex 并进入聊天后可检测。</div>');
-            report.appendChild(leakCard);
-            if (rescan) return publish();
-            return;
-        }
-        let leaks = [];
-        try {
-            viewProg.update(0, liveChat.length, `检测发送侧标签 0/${liveChat.length}`);
-            leaks = await auditActiveChatPromptLeaks({
-                shouldAbort: () => healthAborted || seq !== renderSeq || !contentWrap.isConnected,
-                onProgress: (done, tot) => viewProg.update(done, tot, `检测聊天漏发标签 ${done}/${tot}`),
-            });
-        } catch { leaks = null; }
-        if (seq !== renderSeq || !contentWrap.isConnected) return;
-        viewProg.hide();
-        if (healthAborted) return;
+        } else renderLeaks(leakCard, panel, data.leaks);
+        report.appendChild(leakCard);
+        const result = {
+            report, panel, totals, lookup, linkEntries, leakCard,
+            duplicates: withScripts(data.duplicates), internal: withScripts(data.internal),
+            residuals: data.residuals.map(({ key }) => ({ key, globalScript: lookup.get(key).script })),
+            matchesScope: watchRegexScope(state.groups), chat: data.chat, combinedCount: data.combinedCount, presetCount: data.presetCount,
+            presetLabel: state.groups.find(g => g.type === state.engine.SCRIPT_TYPES.PRESET && g.allowed)?.label,
+        };
+        if (result.chat !== chatKey()) markChatStale(result);
+        return result;
+    }
+
+    function renderLeaks(leakCard, panel, leaks) {
         if (!leaks) {
             appendHtml(leakCard, '<div class="sts-hint">发送模拟未完成，请重扫。</div>');
         } else if (!leaks.length) {
@@ -1916,87 +1788,84 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
                 leakCard.appendChild(row);
             }
         }
-        report.appendChild(leakCard);
-        if (rescan) return publish();
     }
 
-    function renderView() {
-        const seq = ++renderSeq;
-        delBtn.style.display = '';
+    function renderView(reuse = false) {
+        ++renderSeq;
+        hideFeedback();
+        rescanBtn.hidden = !healthResult;
+        autoPickBtn.style.display = 'none';
         stripUrlsBtn.style.display = 'none';
         disableSelBtn.style.display = 'none';
-
-        if (scopeTab !== 'health' && (!inventory || inventory.signature !== scannedSignature)) {
-            renderPendingScan();
-            return;
-        }
-        if (scopeTab === 'assets') {
-            renderAssetsTab();
-            return;
-        }
-        if (scopeTab === 'health') {
-            renderHealthTab(seq).catch(err => { if (seq === renderSeq) appendEmptyCard('体检失败 · ' + err.message); });
-            return;
-        }
-
-        if (scopeTab === 'global') {
-            const globals = getGlobalRegexArray();
-            renderDuplicateGroupsUI(
-                detectDuplicateRegexGroups(globals),
-                async ({ keepIdx, removeIndices, mergedScript }) => {
-                    globals[keepIdx] = mergedScript;
-                    const toRemove = (Array.isArray(removeIndices) ? [...removeIndices] : [])
-                        .filter(i => Number.isInteger(i) && i !== keepIdx)
-                        .sort((a, b) => b - a);
-                    for (const idx of toRemove) globals.splice(idx, 1);
-                    toDeleteKeys.clear();
-                    ctx?.saveSettingsDebounced?.();
-                    await syncInventoryAfterLocalEdit();
-                    notify('success', `已保留选中正则并清理 ${toRemove.length} 条重复项`);
-                    renderView();
-                },
-            );
-            return;
-        }
-
-        if (!presetsWithRegex.length) {
-            contentWrap.replaceChildren();
-            appendEmptyCard('馆内暂无附带绑定正则的预设。');
-            autoPickBtn.style.display = 'none';
+        if (!healthResult) {
+            scopedEntryLookup = new Map();
+            healthPanel = null;
+            autoPickBtn.onclick = null;
+            scopeSummary.textContent = scanRuns ? '正则配置已变化，请重新扫描' : '等待扫描';
+            contentWrap.replaceChildren(standby);
             updateFooterCount();
             return;
         }
+        const result = healthResult;
+        scopedEntryLookup = result.lookup;
+        healthPanel = result.panel;
+        scopeSummary.textContent = ({
+            health: result.totals,
+            assets: '含外链的规则 · ' + result.linkEntries.length + ' 条',
+            preset_internal: result.presetLabel,
+            global_vs_preset: result.presetLabel,
+            global: '当前组合 · ' + result.combinedCount + ' 条正则',
+        })[scopeTab] || '未启用预设绑定正则';
+        // 每个标签首次打开时构建。只在本面板存活期间复用节点，快照不持有界面。
+        const cached = reuse && pages.get(scopeTab);
+        if (cached) {
+            contentWrap = cached.node;
+            contentHost.replaceChildren(contentWrap);
+            autoPickBtn.style.display = cached.display;
+            autoPickBtn.textContent = cached.label;
+            autoPickBtn.onclick = cached.pick;
+            disableSelBtn.style.display = cached.disable;
+            stripUrlsBtn.style.display = cached.strip;
+            updateFooterCount();
+            return;
+        }
+        autoPickBtn.onclick = null;
+        contentWrap = document.createElement('div');
+        contentHost.replaceChildren(contentWrap);
+        drawTab(result);
+        pages.set(scopeTab, {
+            node: contentWrap, display: autoPickBtn.style.display, label: autoPickBtn.textContent, pick: autoPickBtn.onclick,
+            disable: disableSelBtn.style.display, strip: stripUrlsBtn.style.display,
+        });
+    }
 
-        const targetPreset = presetsWithRegex.find(p => p.name === selectedPresetName) || presetsWithRegex[0];
-        selectedPresetName = targetPreset.name;
-        const presetScripts = targetPreset.data.extensions.regex_scripts || [];
-
-        if (scopeTab === 'preset_internal') {
-            renderDuplicateGroupsUI(
-                detectDuplicateRegexGroups(presetScripts),
-                async ({ keepIdx, removeIndices, mergedScript }) => {
-                    const nextArr = presetScripts.slice();
-                    nextArr[keepIdx] = mergedScript;
-                    const toRemove = (Array.isArray(removeIndices) ? [...removeIndices] : [])
-                        .filter(i => Number.isInteger(i) && i !== keepIdx)
-                        .sort((a, b) => b - a);
-                    for (const idx of toRemove) nextArr.splice(idx, 1);
-                    toDeleteKeys.clear();
-                    const newData = { ...targetPreset.data, extensions: { ...targetPreset.data.extensions, regex_scripts: nextArr } };
-                    await saveChatCompletionPreset(targetPreset.name, newData);
-                    targetPreset.data = newData;
-                    await syncInventoryAfterLocalEdit();
-                    notify('success', `已保留选中正则并清理 ${toRemove.length} 条重复项`);
-                    renderView();
-                },
-            );
-            contentWrap.prepend(renderPresetPickerBar());
+    function drawTab(result) {
+        if (scopeTab === 'assets') return renderAssetsTab();
+        if (scopeTab === 'health') {
+            disableSelBtn.style.display = '';
+            contentWrap.replaceChildren(result.report);
+            updateFooterCount();
+            return;
+        }
+        if (scopeTab !== 'global' && !result.presetCount) {
+            contentWrap.replaceChildren();
+            appendEmptyCard('当前预设没有已授权的绑定正则。');
+            updateFooterCount();
+            return;
+        }
+        if (scopeTab === 'global' || scopeTab === 'preset_internal') {
+            const groups = scopeTab === 'global' ? result.duplicates : result.internal;
+            renderDuplicateGroupsUI(groups, ({ keepKey, removeKeys, mergedScript }) => {
+                const changes = new Map();
+                if (mergedScript) changes.set(result.lookup.get(keepKey), mergedScript);
+                for (const key of removeKeys) changes.set(result.lookup.get(key), null);
+                return result.panel.applyEdits(changes, mergedScript ? '合并并清理重复正则' : '清理重复正则');
+            });
             return;
         }
 
         contentWrap.replaceChildren();
-        contentWrap.appendChild(renderPresetPickerBar());
-        const crossRedundant = detectGlobalRedundantAgainstPreset(getGlobalRegexArray(), presetScripts);
+        const crossRedundant = result.residuals;
 
         if (!crossRedundant.length) {
             appendEmptyCard('全局正则中无此预设的重复残留。当前生效组合的提醒见「正则体检」。');
@@ -2036,7 +1905,7 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
                     <span>${escapeHtml(s.scriptName || '未命名')}</span>
                     <span class="sts-badge sts-badge-good">预设已自带</span>
                 </div>
-                <div class="sts-list-sub">全局残留 · 已被「${escapeHtml(targetPreset.name)}」内置同名规则覆盖</div>
+                <div class="sts-list-sub">全局副本 · ${escapeHtml(result.presetLabel)} 已启用相同规则</div>
             `;
 
             const sizeBytes = byteLength(`${s.findRegex || ''}${s.replaceString || ''}`);
@@ -2070,144 +1939,56 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'globa
             return;
         }
 
-        const touchedScopes = new Set();
+        const changes = new Map();
         let totalStripped = 0;
         for (const k of toDeleteKeys) {
             const entry = scopedEntryLookup.get(k);
             if (!entry?.script?.replaceString) continue;
             const { code, strippedCount } = stripBrokenUrlsFromCode(entry.script.replaceString, badSet);
             if (strippedCount > 0) {
-                entry.script.replaceString = code;
+                changes.set(entry, { ...entry.script, replaceString: code });
                 totalStripped += strippedCount;
-                touchedScopes.add(entry.scopeKey);
             }
         }
         if (!totalStripped) {
             notify('info', '所选正则中未命中已检出的失效/阻塞链接');
             return;
         }
-        await persistScopedChanges(touchedScopes);
-        toDeleteKeys.clear();
-        notify('success', `已从选中正则中剥离 ${totalStripped} 处失效/阻塞外链`);
-        renderView();
+        return healthPanel.applyEdits(changes, '剥离 ' + totalStripped + ' 处异常外链');
     }, '剥离外链失败');
 
+    function selectedEntries() {
+        return [...toDeleteKeys].map(k => scopedEntryLookup.get(k)).filter(Boolean);
+    }
     disableSelBtn.onclick = safeAsync(async () => {
-        if (busy || !toDeleteKeys.size) return;
-        if (scopeTab === 'health') return healthPanel?.bulk([...toDeleteKeys].map(k => scopedEntryLookup.get(k)).filter(Boolean), false);
-        const touchedScopes = new Set();
-        let count = 0;
-        for (const k of toDeleteKeys) {
-            const entry = scopedEntryLookup.get(k);
-            if (entry && !entry.script.disabled) {
-                entry.script.disabled = true;
-                touchedScopes.add(entry.scopeKey);
-                count++;
-            }
-        }
-        if (count > 0) await persistScopedChanges(touchedScopes);
-        toDeleteKeys.clear();
-        notify('success', count ? `已禁用 ${count} 条正则` : '所选正则均已是禁用状态');
-        renderView();
+        if (!busy && toDeleteKeys.size) return healthPanel?.bulk(selectedEntries(), false);
     }, '禁用正则失败');
-
     delBtn.onclick = safeAsync(async () => {
-        if (busy || !toDeleteKeys.size) return;
-        if (scopeTab === 'health') return healthPanel?.bulk([...toDeleteKeys].map(k => scopedEntryLookup.get(k)).filter(Boolean), true);
-        const ok = await confirmModal({
-            title: '确认删除选中正则',
-            messageHtml: `将删除已勾选的 <strong>${toDeleteKeys.size}</strong> 条正则。`,
-            confirmText: `确认删除 (${toDeleteKeys.size})`,
-            danger: true,
-        });
-        if (!ok) return;
-
-        busy = true;
-        updateFooterCount();
-        try {
-            if (scopeTab === 'assets') {
-                const touchedScopes = new Set();
-                for (const k of toDeleteKeys) {
-                    const entry = scopedEntryLookup.get(k);
-                    if (entry) touchedScopes.add(entry.scopeKey);
-                }
-                await persistScopedChanges(touchedScopes, { deletedCompositeKeys: toDeleteKeys });
-                notify('success', `已删除 ${toDeleteKeys.size} 条正则`);
-            } else if (scopeTab === 'global' || scopeTab === 'global_vs_preset') {
-                const globals = getGlobalRegexArray();
-                let removed = 0;
-                for (let i = globals.length - 1; i >= 0; i--) {
-                    if (toDeleteKeys.has(regexItemKey(globals[i], i))) {
-                        globals.splice(i, 1);
-                        removed++;
-                    }
-                }
-                ctx?.saveSettingsDebounced?.();
-                await syncInventoryAfterLocalEdit();
-                notify('success', `已清理 ${removed} 条全局正则`);
-            } else {
-                const targetPreset = presetsWithRegex.find(p => p.name === selectedPresetName);
-                const scripts = targetPreset?.data?.extensions?.regex_scripts;
-                if (Array.isArray(scripts)) {
-                    const kept = scripts.filter((s, idx) => !toDeleteKeys.has(regexItemKey(s, idx)));
-                    const removed = scripts.length - kept.length;
-                    const newData = { ...targetPreset.data, extensions: { ...targetPreset.data.extensions, regex_scripts: kept } };
-                    await saveChatCompletionPreset(targetPreset.name, newData);
-                    targetPreset.data = newData;
-                    await syncInventoryAfterLocalEdit();
-                    notify('success', `已从预设「${targetPreset.name}」清理 ${removed} 条绑定正则`);
-                }
-            }
-            toDeleteKeys.clear();
-        } finally {
-            busy = false;
-            renderView();
-        }
+        if (!busy && toDeleteKeys.size) return healthPanel?.bulk(selectedEntries(), true);
     }, '删除正则失败');
 
+        if (canRestore) {
+            healthResult = bindReport(initialScope, snapshot.data);
+        }
         renderView();
+        if (forceScan) rescanBtn.click();
     };
 
-    const previous = forceScan ? null : await readScanSnapshot('regex_v1');
-    if (!body.isConnected) return () => {};
-    if (initialTab === 'health' || previous?.data?.scanned) {
-        const inventory = initialTab === 'health' ? null : await readRegexInventory();
-        mountActiveRegexManager(inventory, previous?.data?.signature);
-        return () => {
-            assetScanCtrl?.abort();
-            healthAborted = true;
-        };
-    }
-
-    const globalCnt = getGlobalRegexArray().length;
-    const ctrl = renderManualScanStandby(body, {
-        summaryHtml: `<b>${globalCnt}</b> 条全局正则`,
-        buttonText: '扫描正则与查重',
-        buttonIcon: 'fa-magnifying-glass',
-        onStart: async ({ progress, shouldAbort }) => {
-            progress.setIndeterminate('读取预设绑定正则…');
-            const inventory = await readRegexInventory(true);
-            if (shouldAbort()) return;
-            mountActiveRegexManager(inventory, inventory.signature);
-            await saveRegexScan(inventory.signature);
-        },
-    });
-    standbyAbort = ctrl.abort;
-    if (forceScan) ctrl.trigger();
-
+    mountActiveRegexManager();
     return () => {
-        standbyAbort?.();
+        disposed = true;
+        clearTimeout(feedbackTimer);
         assetScanCtrl?.abort();
         healthAborted = true;
     };
 }
 
-export async function openRegexCleanupModal(initialTab = 'global') {
+export async function openRegexCleanupModal(initialTab = 'health') {
     let closed = false;
     let cleanup = null;
     const { body, footer, close } = openModal({
         id: 'sts-modal-regex',
-        title: '<i class="fa-solid fa-code"></i><span>正则查重与体检</span>',
+        title: '<i class="fa-solid fa-code"></i><span>正则体检与查重</span>',
         size: 'wide',
         onClose: () => {
             closed = true;
@@ -3446,7 +3227,7 @@ export async function renderThemeCleanupView(bodyEl, footerEl, { onClose, useCac
 
         const fullRescanBtn = document.createElement('button');
         fullRescanBtn.type = 'button';
-        fullRescanBtn.className = 'sts-btn sts-btn-sm';
+        fullRescanBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
         fullRescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
         fullRescanBtn.onclick = () => {
             themeScanCtrls.get(bodyEl)?.abort();

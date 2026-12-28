@@ -808,9 +808,9 @@ export function syncContextualMicroButtons() {
         id: 'sts-micro-regex-btn',
         enabled: settings.showRegexMicroBtn,
         anchorSelectors: ['#open_regex_editor', '#import_regex', '#open_preset_editor'],
-        iconName: 'fa-clone',
-        text: '查重',
-        title: '正则查重与体检',
+        iconName: 'fa-stethoscope',
+        text: '体检',
+        title: '正则体检与查重',
         onClick: () => registeredHandlers.openRegexCleanup?.(),
     });
 
