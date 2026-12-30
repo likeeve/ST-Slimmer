@@ -3403,33 +3403,63 @@ body.qra-enabled #qr--bar.sts-qr-bar:not(:has(.qrq-whitelisted-original)) {
     justify-content: space-between;
 }
 .sts-combo-tools input[type="checkbox"] {
-    order: -1;
     width: 20px;
     height: 20px;
     accent-color: var(--sts-accent);
     cursor: pointer;
 }
+.sts-combo-tools > input[type="checkbox"] {
+    order: -1;
+}
+.sts-combo-tools label.sts-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+}
 @media (forced-colors: none) {
     .sts-regex .sts-depth input[type="checkbox"] {
+        -webkit-appearance: none;
         appearance: none;
-        display: grid;
-        place-items: center;
+        position: relative;
+        display: inline-block;
+        vertical-align: middle;
+        flex-shrink: 0;
+        box-sizing: border-box;
         margin: 0;
+        padding: 0;
+        outline: none;
+        box-shadow: none;
+        filter: none;
+        transform: none;
         border: 1.5px solid var(--sts-muted);
         border-radius: 50%;
-        background: transparent;
+        background: transparent none;
+    }
+    .sts-regex .sts-depth input[type="checkbox"]::before {
+        content: none !important;
+        display: none !important;
     }
     .sts-regex .sts-depth input[type="checkbox"]:checked {
         border-color: var(--sts-accent);
-        background: var(--sts-accent);
+        background: var(--sts-accent) none;
     }
     .sts-regex .sts-depth input[type="checkbox"]:checked::after {
         content: "";
-        width: 5px;
-        height: 10px;
+        position: absolute;
+        box-sizing: border-box;
+        left: 50%;
+        top: 46%;
+        width: 6px;
+        height: 11px;
+        margin: 0;
+        padding: 0;
+        background: none;
+        box-shadow: none;
+        clip-path: none;
         border: solid var(--sts-on-accent);
         border-width: 0 2px 2px 0;
-        transform: translateY(-1px) rotate(45deg);
+        transform: translate(-50%, -50%) rotate(45deg);
     }
 }
 .sts-combo-row, .sts-combo details {

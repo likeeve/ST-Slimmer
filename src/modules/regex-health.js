@@ -1,8 +1,46 @@
 import { escapeHtml, getSTContext, notify, safeAsync } from '../core/context.js';
+import { cancelPendingRegexGuard } from '../core/interceptors.js';
 import { getSettings, saveSettings } from '../core/settings.js';
 import { confirmModal } from '../core/ui-modal.js';
 import { readRegexScope } from '../core/regex-scope.js';
-import { analyzeCombinations, FLOOR_CHOICES, historyCleaner, withFloorLimit, blockInfo, newRegexId, repairFlags } from '../core/regex-combinations.js';
+import {
+    analyzeCombinations,
+    FLOOR_CHOICES,
+    historyCleaner,
+    withFloorLimit,
+    blockInfo,
+    newRegexId,
+    repairFlags,
+} from '../core/regex-combinations.js';
+
+const MAX_NOTIFIED_FINDING_KEYS = 120;
+
+export function rememberNotifiedRegexFindingKeys(keys) {
+    if (!Array.isArray(keys) || !keys.length) return;
+    const settings = getSettings();
+    const cur = Array.isArray(settings.notifiedRegexFindingKeys) ? settings.notifiedRegexFindingKeys : [];
+    const seen = new Set(cur);
+    let mutated = false;
+    for (const k of keys) {
+        if (!k) continue;
+        if (seen.has(k)) {
+            const idx = cur.indexOf(k);
+            if (idx !== -1) cur.splice(idx, 1);
+            cur.push(k);
+            mutated = true;
+        } else {
+            seen.add(k);
+            cur.push(k);
+            mutated = true;
+        }
+    }
+    if (!mutated) return;
+    if (cur.length > MAX_NOTIFIED_FINDING_KEYS) {
+        cur.splice(0, cur.length - MAX_NOTIFIED_FINDING_KEYS);
+    }
+    settings.notifiedRegexFindingKeys = cur;
+    saveSettings();
+}
 
 let undo;
 let saving = false;
@@ -62,14 +100,25 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
     else if (blocked.length) el(card, 'div', '未授权 · ' + blocked.map(g => g.label).join(' / '), 'sts-hint');
     else if (!visible.length) el(card, 'div', '当前没有待检查的组合问题。', 'sts-hint');
 
+    const filtersByTag = new Map();
+    for (const e of entries) {
+        if (!e.group.allowed || !e.script.markdownOnly || e.script.replaceString) continue;
+        const tag = blockInfo(e.script)?.tag.toLowerCase();
+        if (!tag) continue;
+        if (!filtersByTag.has(tag)) filtersByTag.set(tag, []);
+        filtersByTag.get(tag).push(e);
+    }
+
     async function commit(changes, title, details, danger = false) {
         if (saving || !changes.size || !isCurrent()) return;
         const ok = await confirmModal({ title, messageHtml: lines(details), confirmText: '确认应用', danger });
         if (!ok || saving || !isCurrent()) return;
         saving = true;
+        cancelPendingRegexGuard({ closeStaleModal: true });
         const before = new Map();
         try {
             let expected = state.fingerprint;
+            let latestScope = null;
             for (const [type, scripts] of changes) {
                 const current = await readRegexScope();
                 if (current.fingerprint !== expected || !isCurrent()) {
@@ -84,8 +133,19 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
                 const after = await readRegexScope();
                 if (JSON.stringify(after.groups) !== target) throw new Error('配置已变化或保存未生效，请重扫核对');
                 expected = after.fingerprint;
+                latestScope = after;
                 before.set(type, previous);
                 undo = { fingerprint: expected, changes: before, title };
+            }
+            cancelPendingRegexGuard({ closeStaleModal: true });
+            if (latestScope) {
+                const nextEntries = latestScope.groups.flatMap(group => group.scripts.map((script, index) => ({
+                    group, script, index, active: group.allowed && !script?.disabled,
+                }))).filter(e => e.script);
+                const remainingComboKeys = analyzeCombinations(nextEntries, { ignored: settings.ignoredRegexIssues })
+                    .filter(i => !i.ignored)
+                    .map(i => i.key);
+                rememberNotifiedRegexFindingKeys(remainingComboKeys);
             }
             notify('success', '正则已更新，可在体检页撤销。原生列表或已显示消息未刷新时请重载酒馆。');
             return true;
@@ -135,6 +195,11 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
         const fixed = repairFlags(e.script);
         if (fixed) button(tools, '修正重复标志', () => change(e, { findRegex: fixed }, '去除重复的正则标志',
             '原式  ' + e.script.findRegex + '\n改为  ' + fixed + '\n匹配结果可能改变，请核对表达式。'));
+        const suggestedFind = e.risk?.suggestedFindRegex;
+        if (suggestedFind && suggestedFind !== e.script.findRegex) {
+            button(tools, '预览修正', () => change(e, { findRegex: suggestedFind }, '确认修正转义写法',
+                '原式  ' + e.script.findRegex + '\n改为  ' + suggestedFind + '\n仅在语法特征明确时提供建议，请核对是否符合原规则用途。'));
+        }
         button(tools, '查看 / 编辑', () => {
             const form = el(parent, 'div', '', 'sts-combo-edit');
             const s = e.script;
@@ -179,7 +244,9 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
         const set = new Set(settings.ignoredRegexIssues);
         if (issue.ignored) {
             set.delete(issue.key);
-            settings.scannedRegexFingerprints = settings.scannedRegexFingerprints.filter(k => k !== state.fingerprint);
+            if (Array.isArray(settings.notifiedRegexFindingKeys)) {
+                settings.notifiedRegexFindingKeys = settings.notifiedRegexFindingKeys.filter(k => k !== issue.key);
+            }
         }
         else set.add(issue.key);
         settings.ignoredRegexIssues = [...set];
@@ -187,6 +254,12 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
         refresh();
     }
     const canAdjust = ({ script }) => !script.promptOnly && !(script.minDepth >= FLOOR_CHOICES.at(-1));
+    function canAppendHistoryCleaner(e) {
+        const blk = blockInfo(e.script);
+        if (!blk || !blk.flags.includes('g')) return false;
+        const existing = filtersByTag.get(blk.tag.toLowerCase()) || [];
+        return !existing.some(other => other.active && e.script.placement?.some(p => other.script.placement?.includes(p)));
+    }
     function depthTools(parent, e, batch) {
         if (!canAdjust(e)) {
             el(parent, 'div', e.script.promptOnly ? '同时影响发送，请手动核对深度。' : '起始深度超出快捷范围，请手动调整。', 'sts-hint');
@@ -219,17 +292,56 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
             }
         }
         update(index, false);
-        if (!batch) button(row, '确认楼层', () => {
-            const count = FLOOR_CHOICES[index];
-            const next = withFloorLimit(e.script, count);
-            if (next) return change(e, next, '调整显示深度', '最大深度从无限改为 ' + next.maxDepth + '。更早的消息不再执行这条美化，原文可能仍然显示。');
-        }).className += ' sts-btn-primary';
+        if (!batch) {
+            let hideOlderToggle = null;
+            if (canAppendHistoryCleaner(e)) {
+                const optLabel = el(row, 'label', '', 'sts-hint');
+                hideOlderToggle = el(optLabel, 'input', '');
+                hideOlderToggle.type = 'checkbox';
+                hideOlderToggle.checked = false;
+                el(optLabel, 'span', ' 同时隐藏更早标签原文（仅显示）');
+            }
+            button(row, '确认楼层', () => {
+                const count = FLOOR_CHOICES[index];
+                const next = withFloorLimit(e.script, count);
+                if (!next) return;
+                if (hideOlderToggle?.checked) {
+                    const cleaner = historyCleaner(next);
+                    if (cleaner) {
+                        const list = e.group.scripts.slice();
+                        list[e.index] = next;
+                        list.push(cleaner);
+                        return commit(new Map([[e.group.type, list]]), '调整显示深度并隐藏更早原文',
+                            name(e) + '\n最大深度从无限改为 ' + next.maxDepth
+                            + '\n并在同组末尾追加「' + cleaner.scriptName + '」（从深度 ' + cleaner.minDepth + ' 起仅影响显示隐藏）'
+                            + samplePreview(cleaner));
+                    }
+                }
+                return change(e, next, '调整显示深度', '最大深度从无限改为 ' + next.maxDepth + '。更早的消息不再执行这条美化，原文可能仍然显示。');
+            }).className += ' sts-btn-primary';
+        }
     }
 
     function renderIssue(section, issue, batch) {
         const e = issue.entry;
         const row = el(section, 'div', '', 'sts-combo-row');
         el(row, 'strong', e.script.scriptName || '未命名');
+        if (issue.kind === 'range') {
+            const curMin = Number(e.script.minDepth) || 0;
+            const curMax = Number(e.script.maxDepth) || 0;
+            el(row, 'div', '当前最小深度 (' + curMin + ') 大于最大深度 (' + curMax + ')，规则无法命中任何楼层。', 'sts-hint');
+            const rangeActions = el(row, 'div', '', 'sts-combo-tools');
+            button(rangeActions, '交换深度', () => change(e, { minDepth: curMax, maxDepth: curMin }, '交换最小与最大深度',
+                '最小深度改为 ' + curMax + '，最大深度改为 ' + curMin + '。'));
+            button(rangeActions, '不限最大深度', () => change(e, { maxDepth: null }, '清除最大深度限制',
+                '保留最小深度 ' + curMin + '，最大深度改为不限制。'));
+        }
+        if (issue.kind === 'shadowed' && issue.blocker) {
+            el(row, 'div', '排在「' + name(issue.blocker) + '」之后，前序美化已改写原标签导致此隐藏规则无法命中。', 'sts-hint');
+        }
+        if (issue.trailingCleaners?.length) {
+            el(row, 'div', '同标签隐藏规则「' + issue.trailingCleaners.map(name).join(' / ') + '」排在此美化之后，前序美化先改写标签会导致后置隐藏规则失效。', 'sts-hint');
+        }
         if (issue.kind === 'gap') {
             const { partner, start } = issue;
             el(row, 'div', name(partner) + ' 从深度 ' + partner.script.minDepth + ' 开始隐藏。若希望保留中间的原文，可以忽略。', 'sts-hint');
@@ -303,7 +415,7 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
         button(card, '恢复所有组合提醒', async () => {
             if (!await confirmModal({ title: '恢复所有组合提醒', messageHtml: '包括其他角色和预设的忽略记录。' })) return;
             settings.ignoredRegexIssues = [];
-            settings.scannedRegexFingerprints = [];
+            settings.notifiedRegexFindingKeys = [];
             saveSettings();
             refresh();
         });
@@ -311,14 +423,6 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
 
     // Optional only. Bounded display rules are valid without a history filter.
     const templates = [];
-    const filtersByTag = new Map();
-    for (const e of entries) {
-        if (!e.group.allowed || !e.script.markdownOnly || e.script.replaceString) continue;
-        const tag = blockInfo(e.script)?.tag.toLowerCase();
-        if (!tag) continue;
-        if (!filtersByTag.has(tag)) filtersByTag.set(tag, []);
-        filtersByTag.get(tag).push(e);
-    }
     for (const e of entries) {
         if (!e.active) continue;
         const cleaner = historyCleaner(e.script);
@@ -350,7 +454,7 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
                 + '\n从深度 ' + cleaner.minDepth + ' 起替换为空，仅影响显示。' + samplePreview(cleaner)));
         }
     }
-    function addPromptFilter(rule) {
+    async function addPromptFilter(rule) {
         const match = entries.filter(e => e.group.allowed && e.script.promptOnly &&
             e.script.findRegex === rule.findRegex && !e.script.replaceString);
         if (match.some(e => e.active)) return notify('info', '已存在生效的同款规则，请核对深度和作用位置。');
@@ -358,14 +462,31 @@ export function mountCombinationPanel(root, state, entries, refresh, isCurrent, 
         const candidate = match.find(e => !e.script.markdownOnly && e.script.minDepth == null && e.script.maxDepth == null
             && Array.isArray(e.script.placement) && e.script.placement.length === 2
             && e.script.placement.includes(1) && e.script.placement.includes(2));
-        if (candidate) return change(candidate, { disabled: false }, '启用发送过滤', detail);
+        if (candidate) {
+            const applied = await change(candidate, { disabled: false }, '启用发送过滤', detail);
+            if (applied && candidate.script?.id) syncActiveNativeRegexPresetGlobalId(candidate.script.id);
+            return applied;
+        }
         if (match.length) return notify('info', '已有不同范围的同款过滤，请先检查「' + name(match[0]) + '」。');
         const group = state.groups[0];
         const script = { id: newRegexId(), scriptName: rule.scriptName,
             findRegex: rule.findRegex, replaceString: '', trimStrings: [], placement: [1, 2],
             disabled: false, markdownOnly: false, promptOnly: true, runOnEdit: false,
             substituteRegex: 0, minDepth: null, maxDepth: null };
-        return commit(new Map([[group.type, [...group.scripts, script]]]), '新增全局发送过滤', detail);
+        const applied = await commit(new Map([[group.type, [...group.scripts, script]]]), '新增全局发送过滤', detail);
+        if (applied) syncActiveNativeRegexPresetGlobalId(script.id);
+        return applied;
     }
     return { addControls, bulk, applyEdits, addPromptFilter };
+}
+
+function syncActiveNativeRegexPresetGlobalId(scriptId) {
+    if (!scriptId) return;
+    const ctx = getSTContext();
+    const regexPresets = ctx?.extensionSettings?.regex_presets;
+    if (!Array.isArray(regexPresets)) return;
+    const selected = regexPresets.find(p => p?.isSelected && Array.isArray(p.global));
+    if (!selected || selected.global.some(item => item?.id === scriptId)) return;
+    selected.global.push({ id: scriptId });
+    ctx?.saveSettingsDebounced?.();
 }

@@ -9,7 +9,8 @@ import { fnv1aHash } from './context.js';
 export const GENERIC_ASSET_SKELETONS = new Set([
     'default', 'preset', 'presets', 'world', 'worldbook', 'lorebook', 'theme', 'regex', 'character',
     'claude', 'gemini', 'deepseek', 'openai', 'chatgpt', 'grok', 'sillytavern',
-    '默认', '预设', '通用预设', '自用预设', '写卡预设', '破限预设', '酒馆预设', '聊天预设',
+    '默认', '预设', '通用', '自用', '写卡', '酒馆', '聊天', '全局', '界面', '前端',
+    '通用预设', '自用预设', '写卡预设', '破限预设', '酒馆预设', '聊天预设',
     '世界书', '通用世界书', '角色世界书', '设定集', '背景设定',
     '美化', '主题', '全局美化', '界面美化', '酒馆美化', '日间', '夜间', '暗色', '亮色', '浅色', '深色',
     '正则', '前端正则', '全局正则', '状态栏', '思维链', '气泡', '折叠', '隐藏', '清理', '替换', '测试', '未命名', '新建',
@@ -24,14 +25,49 @@ const GENERIC_ENTRY_TITLES = new Set([
     '总结', '摘要', '记忆', '变量', 'mvu', '脚本', '目录', '初始化', '说明', '作者', '备注', '世界观', '人物', '地点',
 ]);
 
+function stripTrailingCopyCounters(str) {
+    return str.replace(/(?:\s*[([（]\s*\d{1,2}\s*[)）])+\s*$/g, '').trim();
+}
+
+function stripVersionAndDateTail(raw) {
+    let s = stripTrailingCopyCounters(raw);
+    for (let pass = 0; pass < 2; pass++) {
+        const before = s;
+        // 带显式 v/ver/version 的尾部版本号（支持分隔符、中英文或右括号后粘连及可选点号）
+        s = s
+            .replace(/(?:[-_.\s]|^)(?:v|ver|version)\.?\s*\d+(?:\.\d+)*[a-z]?(?:[-_][a-z])?\s*$/gi, '')
+            .replace(/(?<=[\u4e00-\u9fa5\]】〕）)])(?:v|ver|version)\.?\s*\d+(?:\.\d+)*[a-z]?(?:[-_][a-z])?\s*$/gi, '')
+            .replace(/(?<=[a-z]{2})(?:v|ver|version)\.?\s*\d+\.\d+(?:\.\d+)*[a-z]?(?:[-_][a-z])?\s*$/gi, '')
+            .replace(/(?<=[a-z]{4})(?:ver|version)\.?\s*\d+[a-z]?\s*$/gi, '');
+
+        // 多段点分版本号或月.日后缀（支持连字符、下划线、空格、点号或中文/括号后直接粘连；保留独立单整数以防编号项碰撞）
+        const multiSegRemoved = s
+            .replace(/(?:[-_.\s]+|(?<=[\u4e00-\u9fa5\]】〕）)]))v?\.?\d{1,4}(?:\.\d{1,2})+(?:v)?(?:[-_]?[a-z])?\s*$/gi, '')
+            .replace(/(?:[-_.\s]|^)\d+(?:\.\d+)*v(?:[-_][a-z])?\s*$/gi, '');
+        if (multiSegRemoved.replace(/[\s\-_.:：·]+/g, '').length >= 2) {
+            s = multiSegRemoved;
+        }
+
+        // 末尾长日期与状态词后缀
+        s = s
+            .replace(/[-_.\s]+(?:\d{6,8}|\d{4}[-.]\d{1,2}[-.]\d{1,2})\s*$/g, '')
+            .replace(/[-_.\s]*(?:修复版|更新版|最终版|正式版|测试版|备份|副本|拷贝)\s*$/gi, '')
+            .replace(/[-_.\s]+copy\s*$/gi, '');
+
+        s = stripTrailingCopyCounters(s);
+        if (s === before) break;
+    }
+    return s.trim();
+}
+
 /**
- * 剥离文件名后缀、状态前缀（【最新】）、版本号（v1.2 / 1.4v / 2.3.8）、日期戳、复制序号（(1) / _副本）等噪音，提取核心骨架名
+ * 剥离文件名后缀、状态前缀（【最新】）、版本号、日期式后缀、连续复制序号（(1)(1) / _副本）等噪音，提取核心骨架名
  * 注意：保留独立单数字（如「阶段 1」「阶段 2」），避免编号条目误碰撞
  */
 export function normalizeSkeletonName(rawName) {
     if (rawName === null || rawName === undefined || rawName === '') return '';
     let s = String(rawName)
-        .replace(/\.(json|png|jsonl|world|lorebook|txt|settings)$/i, '')
+        .replace(/\.(json|png|jsonl|world|lorebook|txt|settings|preset)$/i, '')
         .trim();
 
     // 1. 去掉含明确版本/日期/状态词的括号块，如 (v2.1), 【最新】, [修复版], (2025-03-01)
@@ -40,22 +76,10 @@ export function normalizeSkeletonName(rawName) {
         ' ',
     ).trim();
 
-    // 2. 去掉仅出现在末尾的复制序号，如 "预设 (1)"、"角色（2）"
-    s = s.replace(/\s*[([（]\s*\d{1,2}\s*[)）]\s*$/g, '').trim();
+    // 2. 剥离尾部连续复制序号、版本号与日期后缀
+    s = stripVersionAndDateTail(s);
 
-    // 3. 去掉版本号：带 v 前缀/后缀（v1.71 / 1.4v_K / ver2.0）或多段点分版本号（3.19.1 / 2.3.8）
-    s = s
-        .replace(/(?:[-_\s]|^)(?:v|ver|version)\.?\s*\d+(?:\.\d+)*[a-z]?(?:[-_][a-z])?\s*$/gi, '')
-        .replace(/(?:[-_\s]|(?<=[\u4e00-\u9fa5\]】〕）)]))v?\d+\.\d+(?:\.\d+)*(?:v)?(?:[-_]?[a-z])?\s*$/gi, '')
-        .replace(/(?:[-_\s]|^)\d+(?:\.\d+)*v(?:[-_][a-z])?\s*$/gi, '');
-
-    // 4. 去掉末尾日期与副本后缀
-    s = s
-        .replace(/[-_\s]+(?:\d{6,8}|\d{4}[-.]\d{1,2}[-.]\d{1,2})\s*$/g, '')
-        .replace(/[-_\s]*(?:修复版|更新版|最终版|正式版|测试版|备份|副本|拷贝)\s*$/gi, '')
-        .replace(/[-_\s]+copy\s*$/gi, '');
-
-    // 5. 统一剥离装饰括号与分隔符
+    // 3. 统一剥离装饰括号与分隔符
     const cleaned = s
         .replace(/[[\]【】〔〕（）()<>《》「」『』\s\-_.:：·+＋/\\|]+/g, '')
         .toLowerCase()
@@ -66,23 +90,30 @@ export function normalizeSkeletonName(rawName) {
 
 /**
  * 提取资产（预设/世界书/美化）系列归属键：
- * 在骨架名基础上进一步识别模型分支后缀（如「【珠玑预设化】ds版1.1」->「珠玑预设化」），仅当剥离后主体 >= 2 字符时生效
+ * 在骨架名基础上进一步识别模型分支后缀与资产类型尾缀，仅当剥离后主体 >= 2 字符且非泛化词时生效
  */
 export function extractAssetSeriesKey(rawName) {
     if (!rawName) return '';
     const baseClean = String(rawName)
-        .replace(/\.(json|png|jsonl|world|lorebook|txt|settings)$/i, '')
+        .replace(/\.(json|png|jsonl|world|lorebook|txt|settings|preset)$/i, '')
         .trim();
+    const baseSkel = normalizeSkeletonName(baseClean);
+    if (!baseSkel || GENERIC_ASSET_SKELETONS.has(baseSkel)) {
+        return baseSkel;
+    }
 
-    const variantStripped = baseClean.replace(
-        /(?:[-_\s]|(?<=[\u4e00-\u9fa5\]】〕）)]))(?:ds|deepseek|claude|gemini|grok|gpt|4o|o1|o3|pro|lite|plus|mini|max|flash)版?(?:[-_\s]*v?\d+(?:\.\d+)*[a-z]?)?\s*$/gi,
-        '',
-    );
-    const skVariant = normalizeSkeletonName(variantStripped);
+    const tailStripped = stripVersionAndDateTail(baseClean)
+        .replace(
+            /(?:[-_.\s]|(?<=[\u4e00-\u9fa5\]】〕）)]))(?:ds|deepseek|claude|gemini|grok|gpt|4o|o1|o3|pro|lite|plus|mini|max|flash)版?(?:[-_.\s]*v?\.?\d+(?:\.\d+)*[a-z]?)?\s*$/gi,
+            '',
+        )
+        .replace(/(?:[-_.\s]+|(?<=[\u4e00-\u9fa5\]】〕）)]))(?:preset|presets|settings|预设)\s*$/gi, '');
+
+    const skVariant = normalizeSkeletonName(tailStripped);
     if (skVariant.length >= 2 && !GENERIC_ASSET_SKELETONS.has(skVariant)) {
         return skVariant;
     }
-    return normalizeSkeletonName(baseClean);
+    return baseSkel;
 }
 
 /**
@@ -109,16 +140,15 @@ export function extractLeadingSeriesPrefix(rawName) {
  * 生成适合人类阅读的同源组短标题（如从「【珠玑预设化】V1.71」提取「珠玑预设化」）
  */
 export function extractSeriesDisplayName(rawName) {
-    const clean = String(rawName || '').replace(/\.(json|png|jsonl|world|lorebook|txt|settings)$/i, '').trim();
+    const clean = String(rawName || '').replace(/\.(json|png|jsonl|world|lorebook|txt|settings|preset)$/i, '').trim();
     if (!clean) return '同源组';
-    // 若以【品牌名】开头且括号内并非状态词，优先取品牌名或去版本号主名
     let disp = clean
-        .replace(/^\s*[([【〔（]\s*(?:最新|新版?|旧版?|自用|备份|汉化)\s*[)\]】〕）]\s*/gi, '')
-        .replace(/\s*[([（]\s*\d{1,2}\s*[)）]\s*$/g, '')
-        .replace(/(?:[-_\s]|(?<=[\u4e00-\u9fa5\]】〕）)]))(?:(?:ds|deepseek|claude|gemini|grok|gpt)版?)?\s*(?:v|ver|version)?\.?\s*\d+\.\d+(?:\.\d+)*[a-z]?\s*$/gi, '')
-        .replace(/(?:[-_\s]|^)(?:v|ver|version)\.?\s*\d+(?:\.\d+)*[a-z]?\s*$/gi, '')
+        .replace(/^\s*[([【〔（]\s*(?:最新|新版?|旧版?|自用|备份|汉化)\s*[)\]】〕）]\s*/gi, '');
+    disp = stripVersionAndDateTail(disp)
+        .replace(/(?:[-_.\s]|(?<=[\u4e00-\u9fa5\]】〕）)]))(?:ds|deepseek|claude|gemini|grok|gpt)版?\s*$/gi, '')
+        .replace(/(?:[-_.\s]+)(?:preset|presets|settings)\s*$/gi, '')
+        .replace(/[-_.\s]+$/g, '')
         .trim();
-    // 若为【系列名】后无其他主体字，去掉外层括号使标签更清爽
     const bracketOnly = /^[【〔[]([^\]】〕]{2,20})[\]】〕]$/.exec(disp);
     if (bracketOnly) disp = bracketOnly[1].trim();
     return disp || clean;
@@ -212,7 +242,7 @@ export const BUILTIN_PROMPT_IDS = new Set([
  * 现改为比对实质性提示词正文哈希（>=28 字符去空白正文 + 首段锚点哈希）与非泛化专属条目标题。
  */
 export function preparePresetFingerprint(preset, name) {
-    const cleanName = String(name || '').replace(/\.json$/i, '').trim();
+    const cleanName = String(name || '').replace(/\.(?:json|settings|preset)$/i, '').trim();
     const skel = normalizeSkeletonName(cleanName);
     const seriesKey = extractAssetSeriesKey(cleanName);
     const prefixKey = extractLeadingSeriesPrefix(cleanName);
@@ -220,6 +250,7 @@ export function preparePresetFingerprint(preset, name) {
 
     const bodyHashes = new Set();
     const leadHashes = new Set();
+    const chunkHashes = new Set();
     const specificNames = new Set();
 
     for (const p of prompts) {
@@ -233,6 +264,18 @@ export function preparePresetFingerprint(preset, name) {
             } else {
                 leadHashes.add(fnv1aHash(normContent));
             }
+            if (normContent.length >= 48) {
+                chunkHashes.add(`h:${fnv1aHash(normContent.slice(0, 48))}`);
+                if (normContent.length >= 80) {
+                    chunkHashes.add(`t:${fnv1aHash(normContent.slice(-48))}`);
+                }
+                if (normContent.length >= 120) {
+                    const mid = normContent.length >> 1;
+                    chunkHashes.add(`m:${fnv1aHash(normContent.slice(mid - 24, mid + 24))}`);
+                }
+            } else {
+                chunkHashes.add(`f:${fnv1aHash(normContent)}`);
+            }
         }
 
         const rawTitle = String(p.name ?? '').trim();
@@ -244,19 +287,52 @@ export function preparePresetFingerprint(preset, name) {
         }
     }
 
-    return { cleanName, skel, seriesKey, prefixKey, bodyHashes, leadHashes, specificNames };
+    return { cleanName, skel, seriesKey, prefixKey, bodyHashes, leadHashes, chunkHashes, specificNames };
+}
+
+function countCommonSetItems(setA, setB) {
+    if (!setA?.size || !setB?.size) return 0;
+    const [smaller, larger] = setA.size <= setB.size ? [setA, setB] : [setB, setA];
+    let common = 0;
+    for (const item of smaller) {
+        if (larger.has(item)) common++;
+    }
+    return common;
 }
 
 export function evaluatePreparedPresetSimilarity(fpA, fpB) {
     const isExactName = isSameResourceName(fpA.cleanName, fpB.cleanName);
     if (isExactName) {
-        return { score: 1, bodyScore: 1, isExactName: true, matchKind: 'exact', reason: '同名预设' };
+        return {
+            score: 1,
+            bodyScore: 1,
+            isExactName: true,
+            tier: 'duplicate',
+            autoSelectCleanup: true,
+            matchKind: 'exact',
+            reason: '内容重复 · 同名预设',
+        };
     }
 
     const exactBodySim = setOverlapScore(fpA.bodyHashes, fpB.bodyHashes, { minCommon: 2 });
     const leadBodySim = setOverlapScore(fpA.leadHashes, fpB.leadHashes, { minCommon: 2 });
-    const bodyScore = Math.max(exactBodySim, leadBodySim * 0.94);
-    const titleScore = setOverlapScore(fpA.specificNames, fpB.specificNames, { minCommon: 3 });
+    const chunkSim = setOverlapScore(fpA.chunkHashes, fpB.chunkHashes, { minCommon: 3 });
+    const bodyScore = Math.max(exactBodySim, leadBodySim * 0.94, chunkSim * 0.88);
+    const titleScore = setOverlapScore(fpA.specificNames, fpB.specificNames, { minCommon: 2 });
+    const commonChunks = countCommonSetItems(fpA.chunkHashes, fpB.chunkHashes);
+    const commonTitles = countCommonSetItems(fpA.specificNames, fpB.specificNames);
+
+    if (bodyScore >= 0.80 && (commonChunks >= 2 || exactBodySim >= 0.80)) {
+        return {
+            score: Math.max(0.92, bodyScore),
+            bodyScore,
+            isExactName: false,
+            tier: 'duplicate',
+            autoSelectCleanup: true,
+            matchKind: 'duplicate',
+            reason: `内容重复 · 重合 ${Math.round(bodyScore * 100)}%`,
+        };
+    }
 
     const hasValidSeries = Boolean(
         fpA.seriesKey
@@ -264,46 +340,56 @@ export function evaluatePreparedPresetSimilarity(fpA, fpB) {
         && fpA.seriesKey.length >= 2
         && !GENERIC_ASSET_SKELETONS.has(fpA.seriesKey),
     );
-
-    if (hasValidSeries) {
-        // 同系列命名（如「【珠玑预设化】V1.71」与「【珠玑预设化】ds版1.1」）
-        const pct = Math.round(bodyScore * 100);
-        return {
-            score: Math.max(0.86, bodyScore),
-            bodyScore,
-            isExactName: false,
-            matchKind: 'series',
-            reason: pct >= 15 ? `同系列 · 内容重合 ${pct}%` : '同系列多版本',
-        };
-    }
-
     const hasSamePrefix = Boolean(fpA.prefixKey && fpA.prefixKey === fpB.prefixKey);
-    if (hasSamePrefix && (bodyScore >= 0.24 || titleScore >= 0.38)) {
-        const pct = Math.round(Math.max(bodyScore, titleScore) * 100);
-        return {
-            score: Math.max(0.78, bodyScore),
-            bodyScore,
-            isExactName: false,
-            matchKind: 'branch',
-            reason: `同系列分支 · 重合 ${pct}%`,
-        };
+
+    if (hasValidSeries || hasSamePrefix) {
+        const hasSubstantiveLink = bodyScore >= 0.16
+            || commonChunks >= 2
+            || commonTitles >= 2
+            || titleScore >= 0.34;
+        if (hasSubstantiveLink) {
+            const pct = Math.round(bodyScore * 100);
+            const detail = pct >= 12
+                ? `内容重合 ${pct}%`
+                : `共享 ${commonTitles} 个专属条目`;
+            return {
+                score: Math.max(hasValidSeries ? 0.86 : 0.78, bodyScore),
+                bodyScore,
+                isExactName: false,
+                tier: 'same_version',
+                autoSelectCleanup: true,
+                matchKind: hasValidSeries ? 'series' : 'branch',
+                reason: `明显同版本 · ${detail}`,
+            };
+        }
+        if (hasValidSeries) {
+            // 仅名称属于同一骨架但无实质内容或专属条目重合：归入疑似同系列，禁止默认勾选自动合并
+            return {
+                score: 0.70,
+                bodyScore,
+                isExactName: false,
+                tier: 'suspected_series',
+                autoSelectCleanup: false,
+                matchKind: 'suspected_series',
+                reason: '疑似同系列 · 仅名称相近（内容差异大）',
+            };
+        }
     }
 
-    // 名称完全不同的预设：必须拥有高比例的实质性提示词正文重合（如改名副本/哈希文件名导出），绝不因槽位 UUID 或泛化标题误判
-    const minBodyCount = Math.min(fpA.bodyHashes.size, fpB.bodyHashes.size);
-    const requiredMinCommon = minBodyCount >= 3 ? 3 : 1;
-    let commonBodies = 0;
-    for (const h of fpA.leadHashes) {
-        if (fpB.leadHashes.has(h)) commonBodies++;
-    }
+    // 名称不同的预设：要求高比例实质性提示词片段或正文+专属标题共同印证
+    const minChunkCount = Math.min(fpA.chunkHashes?.size || 0, fpB.chunkHashes?.size || 0);
+    const requiredMinCommon = minChunkCount >= 4 ? 3 : 1;
 
-    if (commonBodies >= requiredMinCommon && bodyScore >= 0.68) {
+    if ((commonChunks >= requiredMinCommon && bodyScore >= 0.64)
+        || (bodyScore >= 0.52 && commonTitles >= 3)) {
         return {
-            score: bodyScore,
+            score: Math.max(0.74, bodyScore),
             bodyScore,
             isExactName: false,
+            tier: 'same_version',
+            autoSelectCleanup: true,
             matchKind: 'content',
-            reason: `正文重合 ${Math.round(bodyScore * 100)}%`,
+            reason: `明显同版本 · 正文重合 ${Math.round(bodyScore * 100)}%`,
         };
     }
 
@@ -311,6 +397,8 @@ export function evaluatePreparedPresetSimilarity(fpA, fpB) {
         score: bodyScore * 0.4,
         bodyScore,
         isExactName: false,
+        tier: 'none',
+        autoSelectCleanup: false,
         matchKind: 'none',
         reason: `重合 ${Math.round(bodyScore * 100)}%`,
     };
@@ -656,6 +744,8 @@ export async function clusterSimilarItems(items, {
             id: `cluster_${r}_${fnv1aHash(title)}`,
             title,
             reason: bestSim.reason,
+            tier: bestSim.tier || '',
+            autoSelectCleanup: bestSim.autoSelectCleanup !== false,
             maxScore: bestSim.score,
             members: sortedMembers,
         });

@@ -17,6 +17,7 @@ import {
     safeImport,
 } from '../core/context.js';
 import { analyzeRegexScriptRisk } from '../core/css-merge.js';
+import { setPresetImportInProgress } from '../core/interceptors.js';
 import { deleteScanSnapshot, readScanSnapshot, writeScanSnapshot } from '../core/scan-store.js';
 import { getSettings } from '../core/settings.js';
 import {
@@ -42,6 +43,129 @@ const OPENAI_MODULE = '../../../../../openai.js';
 const PRESET_SELECT_ID = 'settings_preset_openai';
 /** 酒馆 prompt_order 中的全局（默认人设）分组 id，优先级最高 */
 const GLOBAL_PROMPT_ORDER_ID = 100001;
+
+function isPlainObject(val) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+    const proto = Object.getPrototypeOf(val);
+    return proto === Object.prototype || proto === null;
+}
+
+const OPENAI_EXCLUSIVE_KEYS = [
+    'prompt_order', 'chat_completion_source', 'openai_max_context', 'openai_max_tokens',
+    'openai_model', 'claude_model', 'google_model', 'vertexai_model', 'deepseek_model',
+    'openrouter_model', 'ai21_model', 'mistralai_model', 'cohere_model', 'perplexity_model',
+    'groq_model', 'siliconflow_model', 'minimax_model', 'xai_model', 'moonshot_model',
+    'custom_model', 'custom_url', 'custom_prompt_post_processing', 'impersonation_prompt',
+    'new_chat_prompt', 'new_group_chat_prompt', 'new_example_chat_prompt', 'continue_nudge_prompt',
+    'group_nudge_prompt', 'wi_format', 'scenario_format', 'personality_format',
+    'assistant_prefill', 'assistant_impersonation', 'use_sysprompt', 'claude_use_sysprompt',
+    'use_makersuite_sysprompt', 'squash_system_messages', 'names_behavior', 'names_in_completion',
+    'bias_preset_selected', 'media_inlining', 'image_inlining', 'function_calling',
+    'reasoning_effort', 'show_thoughts', 'stream_openai', 'max_context_unlocked',
+];
+
+const OPENAI_SAMPLING_KEYS = [
+    'temperature', 'frequency_penalty', 'presence_penalty',
+    'top_p', 'top_k', 'top_a', 'min_p', 'repetition_penalty', 'seed', 'n',
+];
+
+const TEXTGEN_KEYS = [
+    'temp', 'temperature', 'top_k', 'top_p', 'top_a', 'min_p', 'rep_pen',
+    'rep_pen_range', 'max_new_tokens', 'max_length', 'typical_p', 'typical', 'tfs',
+];
+
+const KOBOLD_KEYS = [
+    'temp', 'rep_pen', 'rep_pen_range', 'rep_pen_slope', 'top_p', 'top_k',
+    'top_a', 'typical', 'tfs', 'sampler_order', 'genamt', 'max_length',
+];
+
+const NOVEL_KEYS = [
+    'temperature', 'repetition_penalty', 'top_k', 'top_p', 'top_a',
+    'tail_free_sampling', 'min_length', 'max_length', 'preamble', 'order',
+];
+
+function hasForeignNonPresetSignature(data) {
+    if (typeof data.spec === 'string' && /^chara_card_/i.test(data.spec)) return true;
+    if (typeof data.first_mes === 'string' && (typeof data.description === 'string' || typeof data.personality === 'string')) return true;
+    if (isPlainObject(data.data) && typeof data.data.first_mes === 'string') return true;
+    if ((Array.isArray(data.entries) || isPlainObject(data.entries)) && !Object.hasOwn(data, 'prompts')) return true;
+    if (typeof data.findRegex === 'string' && Object.hasOwn(data, 'replaceString')) return true;
+    if (Array.isArray(data.qrList)) return true;
+    if (typeof data.custom_css === 'string' || (typeof data.main_text_color === 'string' && typeof data.chat_tint_color === 'string')) return true;
+    return false;
+}
+
+function isValidPromptEntryObject(entry) {
+    if (!isPlainObject(entry)) return false;
+    return typeof entry.identifier === 'string'
+        || typeof entry.name === 'string'
+        || typeof entry.content === 'string'
+        || typeof entry.role === 'string'
+        || typeof entry.marker === 'boolean';
+}
+
+/**
+ * 校验导入文本是否符合目标入口的预设/模板结构（仅拒绝无效或错位文件，不猜测其他类型）
+ */
+export function parseValidPresetForApi(rawText, apiId = 'openai') {
+    if (typeof rawText !== 'string') return null;
+    let data;
+    try {
+        data = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+    } catch {
+        return null;
+    }
+    if (!isPlainObject(data) || hasForeignNonPresetSignature(data)) return null;
+
+    const targetApi = String(apiId || 'openai').toLowerCase();
+    if (targetApi === 'instruct') {
+        return (typeof data.input_sequence === 'string' && typeof data.output_sequence === 'string') ? data : null;
+    }
+    if (targetApi === 'context') {
+        return typeof data.story_string === 'string' ? data : null;
+    }
+    if (targetApi === 'sysprompt') {
+        return (typeof data.name === 'string' && typeof data.content === 'string' && !Object.hasOwn(data, 'prompts')) ? data : null;
+    }
+    if (targetApi === 'reasoning') {
+        return (typeof data.prefix === 'string' && typeof data.suffix === 'string') ? data : null;
+    }
+    if (targetApi === 'textgenerationwebui') {
+        if (Object.hasOwn(data, 'prompts') || typeof data.story_string === 'string' || typeof data.input_sequence === 'string') return null;
+        const hits = TEXTGEN_KEYS.filter(k => Object.hasOwn(data, k) && ['number', 'boolean', 'string'].includes(typeof data[k]));
+        return hits.length >= 2 ? data : null;
+    }
+    if (targetApi === 'kobold' || targetApi === 'koboldhorde') {
+        if (Object.hasOwn(data, 'prompts') || typeof data.story_string === 'string' || typeof data.input_sequence === 'string') return null;
+        const hits = KOBOLD_KEYS.filter(k => Object.hasOwn(data, k));
+        return hits.length >= 2 ? data : null;
+    }
+    if (targetApi === 'novel') {
+        if (Object.hasOwn(data, 'prompts') || typeof data.story_string === 'string' || typeof data.input_sequence === 'string') return null;
+        if (isPlainObject(data.parameters) && Object.hasOwn(data, 'presetVersion')) return data;
+        const hits = NOVEL_KEYS.filter(k => Object.hasOwn(data, k));
+        return hits.length >= 2 ? data : null;
+    }
+
+    // 默认：对话补全预设 (openai)
+    if (typeof data.input_sequence === 'string' || typeof data.story_string === 'string') return null;
+    if (typeof data.prefix === 'string' && typeof data.suffix === 'string' && typeof data.separator === 'string' && !Object.hasOwn(data, 'prompts')) {
+        return null;
+    }
+    if (Object.hasOwn(data, 'prompts')) {
+        if (!Array.isArray(data.prompts)) return null;
+        if (!data.prompts.every(isValidPromptEntryObject)) return null;
+        if (Object.hasOwn(data, 'prompt_order') && !Array.isArray(data.prompt_order)) return null;
+        return data;
+    }
+    // 兼容无 prompts 数组的纯参数型或旧版对话补全预设
+    if (Object.hasOwn(data, 'rep_pen') && Object.hasOwn(data, 'temp') && !OPENAI_EXCLUSIVE_KEYS.some(k => Object.hasOwn(data, k))) {
+        return null;
+    }
+    const hasExclusive = OPENAI_EXCLUSIVE_KEYS.some(k => Object.hasOwn(data, k));
+    const samplingHits = OPENAI_SAMPLING_KEYS.filter(k => typeof data[k] === 'number' || typeof data[k] === 'boolean');
+    return (hasExclusive || samplingHits.length >= 2) ? data : null;
+}
 
 function parsePresetObj(raw) {
     if (!raw) return null;
@@ -642,6 +766,8 @@ function persistPresetSnapshot() {
         id: cl.id,
         title: cl.title,
         reason: cl.reason,
+        tier: cl.tier || '',
+        autoSelectCleanup: cl.autoSelectCleanup !== false,
         memberNames: (cl.members || []).map(m => m.name).filter(Boolean),
     }));
     writeScanSnapshot(PRESET_SNAPSHOT_KEY, {
@@ -662,7 +788,14 @@ async function prunePresetSnapshotByNames(deletedNames = []) {
             const similarClusters = (Array.isArray(snap.data.clusterGroups) ? snap.data.clusterGroups : [])
                 .map((g) => {
                     const members = (g.memberNames || []).filter(n => !delSet.has(n)).map(n => itemMap.get(n)).filter(Boolean);
-                    return members.length >= 2 ? { id: g.id, title: g.title, reason: g.reason, members } : null;
+                    return members.length >= 2 ? {
+                        id: g.id,
+                        title: g.title,
+                        reason: g.reason,
+                        tier: g.tier || '',
+                        autoSelectCleanup: g.autoSelectCleanup !== false,
+                        members,
+                    } : null;
                 })
                 .filter(Boolean);
             cachedPresetScan = {
@@ -743,12 +876,21 @@ async function hydrateAndReconcilePresetScan() {
                         id: cl.id,
                         title: cl.title,
                         reason: cl.reason,
+                        tier: cl.tier || '',
+                        autoSelectCleanup: cl.autoSelectCleanup !== false,
                         memberNames: (cl.members || []).map(m => m.name),
                     }));
                 cachedPresetScan.similarClusters = sourceGroups
                     .map((g) => {
                         const members = (g.memberNames || []).map(n => itemMap.get(n)).filter(Boolean);
-                        return members.length >= 2 ? { id: g.id, title: g.title, reason: g.reason, members } : null;
+                        return members.length >= 2 ? {
+                            id: g.id,
+                            title: g.title,
+                            reason: g.reason,
+                            tier: g.tier || '',
+                            autoSelectCleanup: g.autoSelectCleanup !== false,
+                            members,
+                        } : null;
                     })
                     .filter(Boolean);
             }
@@ -765,7 +907,14 @@ async function hydrateAndReconcilePresetScan() {
         cachedPresetScan.similarClusters = rawSnapClusters
             .map((g) => {
                 const members = (g.memberNames || []).map(n => itemMap.get(n)).filter(Boolean);
-                return members.length >= 2 ? { id: g.id, title: g.title, reason: g.reason, members } : null;
+                return members.length >= 2 ? {
+                    id: g.id,
+                    title: g.title,
+                    reason: g.reason,
+                    tier: g.tier || '',
+                    autoSelectCleanup: g.autoSelectCleanup !== false,
+                    members,
+                } : null;
             })
             .filter(Boolean);
     }
@@ -968,7 +1117,7 @@ function countRiskyPresetRegexes(presetObj) {
     return cnt;
 }
 
-function buildPresetClusterMemberMeta(name, data, { isActive = false, isIncoming = false, id = '' } = {}) {
+function buildPresetClusterMemberMeta(name, data, { isActive = false, isIncoming = false, id = '', sim = null } = {}) {
     const {
         d,
         promptCount,
@@ -981,6 +1130,8 @@ function buildPresetClusterMemberMeta(name, data, { isActive = false, isIncoming
     const badges = [];
     if (isIncoming) badges.push({ text: '本次导入', type: 'em' });
     if (isActive) badges.push({ text: '使用中', type: 'good' });
+    if (sim?.tier === 'suspected_series') badges.push({ text: '仅名称相近', type: 'warn' });
+    else if (sim?.tier === 'duplicate') badges.push({ text: '内容重复', type: 'em' });
     if (promptCount) badges.push({ text: `${promptCount} 条目 · 开 ${enabledCount}`, type: '' });
     if (boundRegexCount) badges.push({ text: `正则 ${boundRegexCount}`, type: '' });
 
@@ -990,6 +1141,7 @@ function buildPresetClusterMemberMeta(name, data, { isActive = false, isIncoming
         rawData: d,
         isIncoming,
         isActive,
+        sim,
         sizeBytes,
         badges,
         sub: `温度 ${tempVal} · 上下文 ${maxCtxVal}`,
@@ -1050,6 +1202,24 @@ function openPresetGroupMergeModal({ clusters, activeName = '', isImport = false
             syncCheckedForBase(cl);
         };
 
+        const shouldAutoSelectMember = (cl, baseMember, targetMember) => {
+            if (!baseMember || !targetMember || baseMember.id === targetMember.id) return false;
+            if (baseMember.isIncoming && targetMember.sim) {
+                return targetMember.sim.autoSelectCleanup !== false;
+            }
+            if (targetMember.isIncoming && baseMember.sim) {
+                return baseMember.sim.autoSelectCleanup !== false;
+            }
+            if (baseMember.rawData && targetMember.rawData) {
+                const pairSim = evaluatePreparedPresetSimilarity(
+                    preparePresetFingerprint(baseMember.rawData, baseMember.name),
+                    preparePresetFingerprint(targetMember.rawData, targetMember.name),
+                );
+                return pairSim.autoSelectCleanup !== false;
+            }
+            return cl.autoSelectCleanup !== false;
+        };
+
         const syncCheckedForBase = (cl) => {
             checkedIds.clear();
             carryIds.clear();
@@ -1057,6 +1227,8 @@ function openPresetGroupMergeModal({ clusters, activeName = '', isImport = false
             const baseMember = cl.members.find(m => m.id === baseId);
             for (const m of cl.members) {
                 if (m.id === baseId) continue;
+                const allowAuto = shouldAutoSelectMember(cl, baseMember, m);
+                if (!allowAuto) continue;
                 if (isImport && !baseMember?.isIncoming) {
                     // 导入场景下若以馆内现有项为保留基准，仅默认勾选「本次导入」作为合并来源，不擅自顺带勾选其他馆内版本
                     if (m.isIncoming) checkedIds.add(m.id);
@@ -1064,11 +1236,11 @@ function openPresetGroupMergeModal({ clusters, activeName = '', isImport = false
                     checkedIds.add(m.id);
                 }
             }
-            inheritSwitch = Boolean(baseMember?.isIncoming);
+            inheritSwitch = Boolean(baseMember?.isIncoming && checkedIds.size > 0);
             keepParams = false;
             // 若以馆内已有预设为保留，且勾选了本次导入文件，默认预选导入文件的新增独有条目
             if (isImport && !baseMember?.isIncoming) {
-                const inc = cl.members.find(m => m.isIncoming);
+                const inc = cl.members.find(m => m.isIncoming && checkedIds.has(m.id));
                 if (inc && baseMember) {
                     for (const u of findUniqueOldPresetPrompts(baseMember.rawData, inc.rawData)) {
                         const sk = toScopedCarryKey(inc.id, u.prompt);
@@ -1105,8 +1277,23 @@ function openPresetGroupMergeModal({ clusters, activeName = '', isImport = false
                 lockedSource: Boolean(isImport && !baseMember.isIncoming && m.isIncoming),
             }));
 
+            const hasSuspectedOnly = cl.tier === 'suspected_series'
+                || uiMembers.some(m => m.id !== baseId && !shouldAutoSelectMember(cl, baseMember, m));
+            const uiMembersWithLock = uiMembers.map(m => ({
+                ...m,
+                lockedSource: Boolean(isImport && !baseMember.isIncoming && m.isIncoming && shouldAutoSelectMember(cl, baseMember, m)),
+            }));
+
             const stage = document.createElement('div');
             stage.className = 'sts-view-stage';
+
+            if (hasSuspectedOnly) {
+                const warnHint = document.createElement('div');
+                warnHint.className = 'sts-hint';
+                warnHint.style.marginBottom = '6px';
+                warnHint.textContent = '仅名称相近但内部条目差异较大时，不会自动勾选旧预设（可能为大幅重构或不同作者同名预设）。若无需合并，建议直接选择「共存导入」。';
+                stage.appendChild(warnHint);
+            }
 
             renderMergeGroupSelector(stage, {
                 clusters: workingClusters,
@@ -1120,7 +1307,7 @@ function openPresetGroupMergeModal({ clusters, activeName = '', isImport = false
                     render();
                 },
                 reasonText: cl.reason,
-                members: uiMembers,
+                members: uiMembersWithLock,
                 baseId,
                 checkedIds,
                 onChangeBase: (nextBaseId) => {
@@ -1137,7 +1324,7 @@ function openPresetGroupMergeModal({ clusters, activeName = '', isImport = false
                 },
             });
 
-            const checkedSources = uiMembers.filter(m => m.id !== baseId && (m.lockedSource || checkedIds.has(m.id)));
+            const checkedSources = uiMembersWithLock.filter(m => m.id !== baseId && (m.lockedSource || checkedIds.has(m.id)));
             const deletableSources = checkedSources.filter(m => !m.isIncoming);
             const riskyRegexCount = countRiskyPresetRegexes(baseMember.rawData);
 
@@ -1282,7 +1469,7 @@ function openPresetGroupMergeModal({ clusters, activeName = '', isImport = false
             if (isImport) {
                 const coexistBtn = document.createElement('button');
                 coexistBtn.type = 'button';
-                coexistBtn.className = 'sts-btn';
+                coexistBtn.className = checkedSources.length === 0 ? 'sts-btn sts-btn-primary' : 'sts-btn';
                 coexistBtn.disabled = busy;
                 coexistBtn.textContent = '共存导入';
                 coexistBtn.onclick = () => {
@@ -1401,26 +1588,31 @@ function openPresetGroupMergeModal({ clusters, activeName = '', isImport = false
     });
 }
 
-async function scanPresetImportCandidates(file, settings) {
-    let newPreset;
-    try {
-        newPreset = JSON.parse(await file.text());
-    } catch {
-        return null;
-    }
-    if (!newPreset || typeof newPreset !== 'object' || !Array.isArray(newPreset.prompts)) {
-        return null;
-    }
-
-    const newName = file.name.replace(/\.[^/.]+$/, '').trim();
-    if (!newName) return null;
-
+async function scanPresetImportCandidates(newPreset, newName, settings) {
     const { list, activeName } = await fetchAllChatCompletionPresets();
     const threshold = Math.max(0.68, Number(settings.similarityThreshold) || 0.68);
-    const fpNew = preparePresetFingerprint(newPreset, newName);
+    const hasPrompts = Array.isArray(newPreset.prompts);
+    const fpNew = hasPrompts ? preparePresetFingerprint(newPreset, newName) : null;
     const candidates = [];
     for (const oldItem of list) {
         if (oldItem.name === 'Default') continue;
+        if (!hasPrompts) {
+            if (isSameResourceName(newName, oldItem.name)) {
+                candidates.push({
+                    ...oldItem,
+                    sim: {
+                        score: 1,
+                        bodyScore: 1,
+                        isExactName: true,
+                        tier: 'duplicate',
+                        autoSelectCleanup: true,
+                        matchKind: 'exact',
+                        reason: '内容重复 · 同名预设',
+                    },
+                });
+            }
+            continue;
+        }
         const sim = evaluatePreparedPresetSimilarity(fpNew, preparePresetFingerprint(oldItem.data, oldItem.name));
         if (sim.isExactName || sim.score >= threshold) {
             candidates.push({ ...oldItem, sim });
@@ -1428,17 +1620,50 @@ async function scanPresetImportCandidates(file, settings) {
     }
     candidates.sort((a, b) => (
         Number(b.name === activeName) - Number(a.name === activeName)
+        || Number(b.sim.autoSelectCleanup !== false) - Number(a.sim.autoSelectCleanup !== false)
         || b.sim.score - a.sim.score
         || b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' })
     ));
     return { newName, newPreset, candidates, activeName };
 }
 
+export async function processAuxiliaryPresetImport(input, file) {
+    const apiId = input?.dataset?.presetManagerFile || '';
+    let valid = null;
+    try {
+        valid = parseValidPresetForApi(await file.text(), apiId);
+    } catch {
+        valid = null;
+    }
+    if (!valid) {
+        input.value = '';
+        notify('warning', '不是有效的预设文件');
+        return;
+    }
+    resumeNativeFileInput(input, ['change']);
+}
+
 export async function processPresetImport(input, file) {
+    let rawText = '';
+    try {
+        rawText = await file.text();
+    } catch {
+        input.value = '';
+        notify('warning', '读取预设文件失败');
+        return;
+    }
+    const newPreset = parseValidPresetForApi(rawText, 'openai');
+    const newName = String(file?.name || '').replace(/\.[^/.]+$/, '').trim();
+    if (!newPreset || !newName) {
+        input.value = '';
+        notify('warning', '不是有效的预设文件');
+        return;
+    }
+
     const settings = getSettings();
     let plan = null;
     try {
-        plan = await scanPresetImportCandidates(file, settings);
+        plan = await scanPresetImportCandidates(newPreset, newName, settings);
     } catch (err) {
         console.warn('[ST-Slimmer] 预设导入查重失败，已放行原生导入:', err);
     }
@@ -1448,21 +1673,22 @@ export async function processPresetImport(input, file) {
         return;
     }
 
-    let regexMod = null;
+    setPresetImportInProgress(true);
     try {
-        regexMod = await import('./regex-theme-manager.js');
-        regexMod.setPresetImportInProgress?.(true);
-    } catch {}
-
-    try {
-        const { newName, newPreset, candidates, activeName } = plan;
+        const { candidates, activeName } = plan;
+        const primarySim = candidates[0].sim;
         const cluster = {
             id: 'import_preset_cluster',
             title: extractSeriesDisplayName(newName),
-            reason: candidates[0].sim.reason,
+            reason: primarySim.reason,
+            tier: primarySim.tier || '',
+            autoSelectCleanup: candidates.some(c => c.sim.autoSelectCleanup !== false),
             members: [
                 buildPresetClusterMemberMeta(newName, newPreset, { isIncoming: true, id: '__incoming__' }),
-                ...candidates.map(c => buildPresetClusterMemberMeta(c.name, c.data, { isActive: c.name === activeName })),
+                ...candidates.map(c => buildPresetClusterMemberMeta(c.name, c.data, {
+                    isActive: c.name === activeName,
+                    sim: c.sim,
+                })),
             ],
         };
 
@@ -1479,9 +1705,8 @@ export async function processPresetImport(input, file) {
         input.value = '';
         if (res?.handled) {
             cachedPresetScan = null;
-            await regexMod?.markCurrentRegexStateScanned?.();
         }
     } finally {
-        regexMod?.setPresetImportInProgress?.(false);
+        setPresetImportInProgress(false);
     }
 }

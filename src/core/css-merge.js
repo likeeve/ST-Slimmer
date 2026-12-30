@@ -82,11 +82,39 @@ export function hasNestedUnboundedQuantifier(source) {
     return false;
 }
 
+function tryCompileCandidatePattern(rawPattern) {
+    const lit = parseRegexLiteral(rawPattern);
+    if (lit) {
+        if (/[^gimsu]/.test(lit.flags) || new Set(lit.flags).size !== lit.flags.length) return false;
+        try {
+            new RegExp(lit.source, lit.flags);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+    try {
+        new RegExp(rawPattern, 'g');
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function hasStructuralYenEscapeProof(source) {
+    // 1. 成对互补字符组（如 [¥s¥S] / [¥d¥D] / [¥w¥W]）
+    if (/\[[^[\]]*(?:[¥￥]s[¥￥]S|[¥￥]S[¥￥]s|[¥￥]d[¥￥]D|[¥￥]D[¥￥]d|[¥￥]w[¥￥]W|[¥￥]W[¥￥]w)[^[\]]*\]/.test(source)) {
+        return true;
+    }
+    // 2. HTML/XML 闭合标签斜杠前（如 <¥/div>）
+    return /<[¥￥]\/[A-Za-z_][\w:-]*>/.test(source);
+}
+
 /**
  * 综合评估单条正则的健康与回溯风险：
- * - 'broken': 语法报错 / 空正则 / 误输全角 ¥
- * - 'warn': 嵌套无界量词高危回溯，或在 2.5KB 未闭合样本上实测耗时 > 20ms
- * - 'ok': 正常
+ * - 'broken': 语法报错 / 空正则 / 有明确语法铁证的反斜杠误输
+ * - 'warn': 嵌套无界量词高危回溯、微基准超时、或无语法铁证的可疑转义字符
+ * - 'ok': 正常（含正常货币符号匹配）
  */
 export function analyzeRegexScriptRisk(script, { runMicroBench = true } = {}) {
     if (!script || typeof script !== 'object') return { level: 'ok', tag: '', detail: '' };
@@ -94,19 +122,50 @@ export function analyzeRegexScriptRisk(script, { runMicroBench = true } = {}) {
     if (!pat) {
         return { level: 'broken', tag: '空正则', detail: '查找式为空' };
     }
-    const hasYen = pat.includes('¥');
     const lit = parseRegexLiteral(pat);
+    const rawSource = lit ? lit.source : pat;
+    const hasYen = /[¥￥]/.test(rawSource);
+    const hasBackslash = rawSource.includes('\\');
+    const canSuggestLiteralFix = !Number(script.substituteRegex);
     let compiled = null;
     try {
         compiled = lit ? new RegExp(lit.source, lit.flags) : new RegExp(pat, 'g');
     } catch (err) {
-        return { level: 'broken', tag: '语法报错', detail: err.message };
-    }
-    if (hasYen) {
-        return { level: 'broken', tag: '误输 ¥', detail: '含全角 ¥（疑似反斜杠误打）' };
+        let suggestedFindRegex = null;
+        if (canSuggestLiteralFix && hasYen && !hasBackslash) {
+            const candidate = pat.replace(/[¥￥]/g, '\\');
+            if (candidate !== pat && tryCompileCandidatePattern(candidate)) {
+                suggestedFindRegex = candidate;
+            }
+        }
+        return {
+            level: 'broken',
+            tag: '语法报错',
+            detail: err.message,
+            ...(suggestedFindRegex ? { suggestedFindRegex } : {}),
+        };
     }
 
-    const rawSource = lit ? lit.source : pat;
+    if (hasYen && !hasBackslash) {
+        if (hasStructuralYenEscapeProof(rawSource)) {
+            const candidate = pat.replace(/[¥￥]/g, '\\');
+            const suggestedFindRegex = (canSuggestLiteralFix && tryCompileCandidatePattern(candidate)) ? candidate : null;
+            return {
+                level: 'broken',
+                tag: '误输 ¥',
+                detail: '反斜杠位置出现了 ¥，会导致标签或字符组匹配失效',
+                ...(suggestedFindRegex ? { suggestedFindRegex } : {}),
+            };
+        }
+        if (/[¥￥][dDsSwWbBntr/]/.test(rawSource)) {
+            return {
+                level: 'warn',
+                tag: '含可疑 ¥',
+                detail: '若非匹配货币符号，请核对是否将反斜杠误输为 ¥',
+            };
+        }
+    }
+
     if (hasNestedUnboundedQuantifier(rawSource)) {
         return { level: 'warn', tag: '生成时可能卡顿', detail: '回复还没写完时，这条正则可能反复尝试不同的匹配方式（回溯），让页面卡住。' };
     }

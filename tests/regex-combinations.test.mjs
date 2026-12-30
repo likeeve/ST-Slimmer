@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeCombinations, scopeEntries, historyCleaner, withFloorLimit, FLOOR_CHOICES, repairFlags } from '../src/core/regex-combinations.js';
+import { analyzeRegexScriptRisk } from '../src/core/css-merge.js';
+import { analyzeCombinations, buildRegexRiskFindingKey, scopeEntries, historyCleaner, withFloorLimit, FLOOR_CHOICES, repairFlags } from '../src/core/regex-combinations.js';
 
 test('flag repair only suggests a compilable literal without macros', () => {
     assert.equal(repairFlags({ findRegex: '/abc/gig' }), '/abc/gi');
@@ -74,4 +75,49 @@ test('generator limited to whole, simple blocks', () => {
     for (const findRegex of ['/^([\\s\\S]*)$/g', '/<status>(.*)<\\/status>/gs', '/<status>[\\s\\S]*?<\\/status>/', '/<status>[\\s\\S]*?<\\/status>.+/g']) {
         assert.equal(historyCleaner({ ...limited, findRegex }), null);
     }
+});
+
+test('currency yen is allowed while structural backslash-yen typos provide safe preview fixes', () => {
+    // Legitimate currency expressions must not be flagged as broken
+    assert.equal(analyzeRegexScriptRisk({ findRegex: '/¥\\s*\\d+/g' }, { runMicroBench: false }).level, 'ok');
+    assert.equal(analyzeRegexScriptRisk({ findRegex: '/[¥￥][0-9,.]+/g' }, { runMicroBench: false }).level, 'ok');
+    assert.equal(analyzeRegexScriptRisk({ findRegex: '/价格：¥100/g' }, { runMicroBench: false }).level, 'ok');
+
+    // Structural JIS keyboard backslash typos offer compilable literal suggestions
+    const tagTypo = analyzeRegexScriptRisk({ findRegex: '/<panel>([¥s¥S]*?)<¥/panel>/g' }, { runMicroBench: false });
+    assert.equal(tagTypo.level, 'broken');
+    assert.equal(tagTypo.suggestedFindRegex, '/<panel>([\\s\\S]*?)<\\/panel>/g');
+
+    const syntaxTypo = analyzeRegexScriptRisk({ findRegex: '/item¥)/g' }, { runMicroBench: false });
+    assert.equal(syntaxTypo.level, 'broken');
+    assert.equal(syntaxTypo.suggestedFindRegex, '/item\\)/g');
+
+    // Macro-substituted expressions or ambiguous expressions never invent replacement suggestions
+    const macroTypo = analyzeRegexScriptRisk({ findRegex: '/<panel>([¥s¥S]*?)<¥/panel>/g', substituteRegex: 1 }, { runMicroBench: false });
+    assert.equal(macroTypo.suggestedFindRegex, undefined);
+
+    const grayZone = analyzeRegexScriptRisk({ findRegex: '/¥s+/g' }, { runMicroBench: false });
+    assert.equal(grayZone.level, 'warn');
+    assert.equal(grayZone.suggestedFindRegex, undefined);
+
+    const redos = analyzeRegexScriptRisk({ findRegex: '/(a+)+/g' }, { runMicroBench: false });
+    assert.equal(redos.level, 'warn');
+    assert.equal(redos.suggestedFindRegex, undefined);
+});
+
+test('issue keys and risk keys ignore transient script.id mutations and detect shadowed cleaners', () => {
+    const k1 = scan([{ ...skin, id: 'temp-uuid-1' }])[0].key;
+    const k2 = scan([{ ...skin, id: 'temp-uuid-2' }])[0].key;
+    assert.equal(k1, k2);
+
+    const rk1 = buildRegexRiskFindingKey({ type: 2, id: ['openai', 'PresetA'] }, { ...skin, id: 'u1' }, 'warn');
+    const rk2 = buildRegexRiskFindingKey({ type: 2, id: ['openai', 'PresetA'] }, { ...skin, id: 'u2' }, 'warn');
+    const rkOtherPreset = buildRegexRiskFindingKey({ type: 2, id: ['openai', 'PresetB'] }, { ...skin, id: 'u1' }, 'warn');
+    assert.equal(rk1, rk2);
+    assert.notEqual(rk1, rkOtherPreset);
+
+    // Bounded skin followed by a cleaner inside the exact same bounded range is flagged as shadowed on manual inspection
+    const shadowedIssues = scan([limited, { ...remove, minDepth: 1, maxDepth: 4 }], manual);
+    assert.equal(shadowedIssues.length, 1);
+    assert.equal(shadowedIssues[0].kind, 'shadowed');
 });

@@ -50,6 +50,27 @@ function covers(clean, target) {
         && places(target).every(p => places(clean).includes(p));
 }
 
+function stripId(script) {
+    if (!script || typeof script !== 'object') return script;
+    const { id: _id, ...rest } = script;
+    return rest;
+}
+
+export function buildRegexRiskFindingKey(group, script, riskLevel) {
+    const owner = Array.isArray(group?.id) ? group.id.join(':') : String(group?.id ?? group?.type ?? '');
+    const placesKey = Array.isArray(script?.placement) ? [...script.placement].map(Number).sort((a, b) => a - b) : [];
+    return 'risk-' + fnv1aHash(JSON.stringify([
+        group?.type,
+        owner,
+        riskLevel,
+        script?.findRegex || '',
+        Boolean(script?.markdownOnly),
+        Boolean(script?.promptOnly),
+        placesKey,
+        Number(script?.substituteRegex) || 0,
+    ]));
+}
+
 export function scopeEntries(groups) {
     return groups.flatMap(group => group.scripts.map((script, index) => ({
         group, script, index, active: group.allowed && !script?.disabled,
@@ -68,7 +89,7 @@ export function analyzeCombinations(entries, { manual = false, ignored = [] } = 
     }
     function report(kind, tag, entry, related, extra = {}) {
         const key = kind + '-' + fnv1aHash(JSON.stringify(related.map(e =>
-            [e.group.type, e.group.id, e.group.allowed, e.script])));
+            [e.group.type, e.group.id, e.group.allowed, stripId(e.script)])));
         issues.push({ kind, tag, entry, key, ignored: ignored.includes(key), ...extra });
     }
     for (const entry of entries) {
@@ -78,9 +99,27 @@ export function analyzeCombinations(entries, { manual = false, ignored = [] } = 
             report('range', '最小深度超过最大深度', entry, [entry]);
             continue;
         }
-        if (!visual(s) || !s.findRegex) continue;
+        if (!visual(s) || !s.findRegex) {
+            if (manual && s.markdownOnly && !s.replaceString) {
+                const blk = blockInfo(s);
+                const bucket = blk ? buckets.get(signature(s)) : null;
+                if (bucket) {
+                    const prior = bucket.slice(0, bucket.indexOf(entry));
+                    const blocker = prior.find(e => e.active && visual(e.script) && overlaps(s, e.script)
+                        && max(e.script) !== Infinity
+                        && min(e.script) <= min(s) && max(e.script) >= max(s)
+                        && !String(e.script.replaceString || '').toLowerCase().includes('<' + blk.tag.toLowerCase()));
+                    if (blocker) {
+                        report('shadowed', '隐藏规则被前序美化遮蔽', entry, [blocker, entry], { blocker });
+                    }
+                }
+            }
+            continue;
+        }
         const bucket = buckets.get(signature(s));
-        const prior = bucket.slice(0, bucket.indexOf(entry));
+        const idxInBucket = bucket.indexOf(entry);
+        const prior = bucket.slice(0, idxInBucket);
+        const later = bucket.slice(idxInBucket + 1);
         if (manual) {
             const peers = prior.filter(e => e.active && visual(e.script) && overlaps(s, e.script)
                 && Math.max(min(s), min(e.script)) <= Math.min(max(s), max(e.script)));
@@ -104,8 +143,15 @@ export function analyzeCombinations(entries, { manual = false, ignored = [] } = 
         if (cleaners.some(e => e.active)) continue;
         const candidates = cleaners.filter(e => e.group.allowed && e.script.disabled && !e.script.promptOnly
             && Array.isArray(e.script.placement) && e.script.placement.every(p => places(s).includes(p)));
+        const trailingCleaners = manual
+            ? later.filter(e => e.active && !e.script.replaceString && covers(e.script, s) && max(e.script) === Infinity)
+            : [];
         report('depth', candidates.length ? '可检查已关闭的历史隐藏规则' : '美化未限制楼层数',
-            entry, [...cleaners, entry], { candidates, detail: '旧消息也会套用美化，长聊天可能加载较慢。可以设置「最大深度」，只美化最近几楼。' });
+            entry, [...cleaners, entry], {
+                candidates,
+                ...(trailingCleaners.length ? { trailingCleaners } : {}),
+                detail: '旧消息也会套用美化，长聊天可能加载较慢。可以设置「最大深度」，只美化最近几楼。',
+            });
     }
     return issues;
 }

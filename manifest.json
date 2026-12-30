@@ -6,8 +6,8 @@
     "js": "index.js",
     "css": "style.css",
     "author": "likeeve",
-    "version": "1.2.12",
-    "whatsNew": "从 1.2.11 或更早版本升级会重置管家设置，请先备份自定义规则。",
+    "version": "1.2.13",
+    "whatsNew": "优化预设导入拦截与查重分层、正则静默体检去重、正文漏发识别与辅助修正，并修复圆形勾选框偏移重影。",
     "homePage": "https://github.com/likeeve/ST-Slimmer",
     "description": "全方位酒馆瘦身管家：运行监测与诊断、一键优化、会话裁剪与滑动窗口自动裁剪、Base64大图无损转存、纯净小说TXT导出、全馆存档排行、角色卡/世界书/预设/正则/主题查重合并与体检清理、深度缓存残留瘦身、插件管理与分组排查。",
     "hooks": {

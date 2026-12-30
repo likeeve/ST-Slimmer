@@ -33,9 +33,16 @@ import {
     recordCssBaseline,
     stripBrokenUrlsFromCode,
 } from '../core/css-merge.js';
+import {
+    cancelPendingRegexGuard,
+    getRegexGuardSeq,
+    isPresetImportInProgress,
+    registerActiveRegexGuardModal,
+    scheduleRegexGuard,
+} from '../core/interceptors.js';
 import { readRegexScope, watchRegexScope, chatEditVersion } from '../core/regex-scope.js';
-import { analyzeCombinations, scopeEntries } from '../core/regex-combinations.js';
-import { mountCombinationPanel } from './regex-health.js';
+import { analyzeCombinations, buildRegexRiskFindingKey, scopeEntries } from '../core/regex-combinations.js';
+import { mountCombinationPanel, rememberNotifiedRegexFindingKeys } from './regex-health.js';
 import { deleteScanSnapshot, readScanSnapshot, writeScanSnapshot } from '../core/scan-store.js';
 import { getSettings, saveSettings } from '../core/settings.js';
 import {
@@ -92,35 +99,55 @@ const PROMPT_LEAK_RULES = [
         label: 'HTML 注释 <!-- -->',
         scriptName: '瘦身管家-不发送正文注释',
         findRegex: '/<!--[\\s\\S]*?-->/g',
+        alwaysRedundant: true,
     },
     {
         id: 'alt_comment',
         label: '异体注释 <-! > / <!- ->',
         scriptName: '瘦身管家-不发送异体注释',
         findRegex: '/(?:<-[!][^>]*?>|<!-(?!-)[\\s\\S]*?->)/g',
+        alwaysRedundant: true,
     },
     {
         id: 'thinking_tag',
         label: '<think>/<thinking> 思考块',
         scriptName: '瘦身管家-不发送thinking思考',
         findRegex: '/<think(?:ing)?\\b[\\s\\S]*?<\\/think(?:ing)?>/gi',
+        alwaysRedundant: false,
     },
     {
         id: 'style_tag',
         label: '<style> 美化样式块',
         scriptName: '瘦身管家-不发送style样式',
         findRegex: '/<style\\b[\\s\\S]*?<\\/style>/gi',
+        alwaysRedundant: true,
     },
     {
         id: 'image_tag',
         label: '<image> 生图提示块',
         scriptName: '瘦身管家-不发送image标签',
         findRegex: '/<image\\b[\\s\\S]*?<\\/image>/gi',
+        alwaysRedundant: false,
     },
 ].map((rule) => {
     const lit = parseRegexLiteral(rule.findRegex);
     return { ...rule, testRe: new RegExp(lit.source, lit.flags) };
 });
+
+const STANDARD_MARKUP_TAGS = new Set([
+    'a', 'abbr', 'article', 'aside', 'audio', 'b', 'bdi', 'bdo', 'blockquote', 'body', 'br', 'button',
+    'canvas', 'caption', 'cite', 'code', 'col', 'colgroup', 'data', 'datalist', 'dd', 'del', 'details',
+    'dfn', 'dialog', 'div', 'dl', 'dt', 'em', 'embed', 'fieldset', 'figcaption', 'figure', 'footer',
+    'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'header', 'hgroup', 'hr', 'html', 'i', 'iframe',
+    'img', 'input', 'ins', 'kbd', 'label', 'legend', 'li', 'link', 'main', 'map', 'mark', 'menu', 'meta',
+    'meter', 'nav', 'noscript', 'object', 'ol', 'optgroup', 'option', 'output', 'p', 'picture', 'pre',
+    'progress', 'q', 'rp', 'rt', 'ruby', 's', 'samp', 'script', 'search', 'section', 'select', 'slot',
+    'small', 'source', 'span', 'strong', 'style', 'sub', 'summary', 'sup', 'svg', 'table', 'tbody', 'td',
+    'template', 'textarea', 'tfoot', 'th', 'thead', 'time', 'title', 'tr', 'track', 'u', 'ul', 'var',
+    'video', 'wbr', 'think', 'thinking', 'image',
+]);
+
+const RECENT_PROMPT_FLOOR_MAX_DEPTH = 2;
 
 function buildRegexGroupSignature(script) {
     if (!script || typeof script !== 'object') return '';
@@ -316,38 +343,136 @@ async function auditActiveChatPromptLeaks({ onProgress = null, shouldAbort = nul
     const yieldIfNeeded = createFrameYielder(12);
 
     const sendable = chat.filter(m => m && !m.is_system && typeof m.mes === 'string');
-    const stats = PROMPT_LEAK_RULES.map(() => ({ floorHits: 0, wastedBytes: 0 }));
+    const stats = PROMPT_LEAK_RULES.map(() => ({
+        floorHits: 0,
+        recentHits: 0,
+        minDepth: Infinity,
+        wastedBytes: 0,
+        displayHandled: false,
+    }));
+    const unmatchedCustomTags = new Map();
+    const customBlockRe = /<([A-Za-z_\u4e00-\u9fa5][\w:\-\u4e00-\u9fa5]{1,24})>[\s\S]*?<\/\1>/g;
 
     for (let j = 0; j < sendable.length; j++) {
         if (shouldAbort?.()) return [];
         const m = sendable[j];
+        const depth = sendable.length - 1 - j;
+        const placement = m.is_user ? 1 : 2;
         let outText = m.mes;
         if (m.mes && typeof getRegexedString === 'function') {
             try {
-                const out = getRegexedString(m.mes, m.is_user ? 1 : 2, { isPrompt: true, depth: sendable.length - 1 - j });
+                const out = getRegexedString(m.mes, placement, { isPrompt: true, depth });
                 if (typeof out === 'string') outText = out;
             } catch {}
         }
-        if (outText) {
-            for (let r = 0; r < PROMPT_LEAK_RULES.length; r++) {
-                const matches = outText.match(PROMPT_LEAK_RULES[r].testRe);
-                if (matches && matches.length) {
-                    stats[r].floorHits++;
-                    stats[r].wastedBytes += matches.reduce((s, x) => s + byteLength(x), 0);
+        if (outText && outText.includes('<')) {
+            let mdComputed = false;
+            let mdText = m.mes;
+            const readDisplayText = () => {
+                if (!mdComputed) {
+                    mdComputed = true;
+                    if (typeof getRegexedString === 'function') {
+                        try {
+                            const md = getRegexedString(m.mes, placement, { isMarkdown: true, depth });
+                            if (typeof md === 'string') mdText = md;
+                        } catch {}
+                    }
                 }
+                return mdText;
+            };
+
+            for (let r = 0; r < PROMPT_LEAK_RULES.length; r++) {
+                const rule = PROMPT_LEAK_RULES[r];
+                const matches = outText.match(rule.testRe);
+                if (matches && matches.length) {
+                    const st = stats[r];
+                    st.floorHits++;
+                    if (depth <= RECENT_PROMPT_FLOOR_MAX_DEPTH) st.recentHits++;
+                    if (depth < st.minDepth) st.minDepth = depth;
+                    st.wastedBytes += matches.reduce((s, x) => s + byteLength(x), 0);
+                    if (!st.displayHandled) {
+                        const md = readDisplayText();
+                        const mdMatches = md ? md.match(rule.testRe) : matches;
+                        if (!mdMatches || mdMatches.length < matches.length) {
+                            st.displayHandled = true;
+                        }
+                    }
+                }
+            }
+
+            const sampleOut = outText.length > 16000 ? outText.slice(0, 16000) : outText;
+            customBlockRe.lastIndex = 0;
+            let cm;
+            const floorSeenTags = new Set();
+            while ((cm = customBlockRe.exec(sampleOut)) !== null) {
+                const rawTag = cm[1];
+                const lowerTag = rawTag.toLowerCase();
+                if (STANDARD_MARKUP_TAGS.has(lowerTag)) continue;
+                const md = readDisplayText();
+                if (!md.includes('<' + rawTag + '>')) continue;
+                let rec = unmatchedCustomTags.get(lowerTag);
+                if (!rec) {
+                    rec = { tag: rawTag, floorHits: 0, recentHits: 0, wastedBytes: 0 };
+                    unmatchedCustomTags.set(lowerTag, rec);
+                }
+                if (!floorSeenTags.has(lowerTag)) {
+                    floorSeenTags.add(lowerTag);
+                    rec.floorHits++;
+                    if (depth <= RECENT_PROMPT_FLOOR_MAX_DEPTH) rec.recentHits++;
+                }
+                rec.wastedBytes += byteLength(cm[0]);
             }
         }
         if (j % 25 === 0) onProgress?.(j + 1, sendable.length);
         await yieldIfNeeded();
     }
 
+    const unmatchedList = [...unmatchedCustomTags.values()]
+        .filter(item => item.floorHits > 0 && item.wastedBytes >= 48)
+        .sort((a, b) => b.wastedBytes - a.wastedBytes);
+    const hasMultipleUnmatched = unmatchedList.length >= 2;
+    const hasOlderFloors = sendable.length > RECENT_PROMPT_FLOOR_MAX_DEPTH + 1;
+
     const leaks = [];
     for (let r = 0; r < PROMPT_LEAK_RULES.length; r++) {
-        const { floorHits, wastedBytes } = stats[r];
-        if (floorHits > 0 && wastedBytes >= 24) {
-            leaks.push({ ...PROMPT_LEAK_RULES[r], floorHits, wastedBytes });
-        }
+        const rule = PROMPT_LEAK_RULES[r];
+        const st = stats[r];
+        if (st.floorHits <= 0 || st.wastedBytes < 24) continue;
+        const historicalOnly = !st.displayHandled && st.recentHits === 0 && hasOlderFloors;
+        const suppressForForeignMix = hasMultipleUnmatched && !st.displayHandled && !rule.alwaysRedundant;
+        const canSuggestFilter = !historicalOnly && !suppressForForeignMix;
+        leaks.push({
+            ...rule,
+            floorHits: st.floorHits,
+            recentHits: st.recentHits,
+            minDepth: Number.isFinite(st.minDepth) ? st.minDepth : 0,
+            wastedBytes: st.wastedBytes,
+            displayHandled: st.displayHandled,
+            historicalOnly,
+            canSuggestFilter,
+            note: historicalOnly
+                ? `仅出现在深度 ${st.minDepth}+ 的旧楼层且当前显示正则未引用，多为旧对话遗留，无需改动当前预设或全局正则（清理存档体积可用会话瘦身）。`
+                : (suppressForForeignMix
+                    ? '当前对话含多种未匹配自定义标签且无配套显示规则，为避免误伤旧档或剧情结构，不自动补发全局过滤。'
+                    : ''),
+        });
     }
+
+    if (hasMultipleUnmatched) {
+        const totalUnmatchedBytes = unmatchedList.reduce((sum, x) => sum + x.wastedBytes, 0);
+        const tagPreview = unmatchedList.slice(0, 4).map(x => `<${x.tag}>`).join('、');
+        leaks.push({
+            id: 'unmatched_custom_tags',
+            label: `未匹配的自定义标签（${tagPreview}${unmatchedList.length > 4 ? ' 等' : ''}）`,
+            floorHits: Math.max(...unmatchedList.map(x => x.floorHits)),
+            wastedBytes: totalUnmatchedBytes,
+            tagCount: unmatchedList.length,
+            canSuggestFilter: false,
+            isUnmatchedSummary: true,
+            note: '当前全局、预设与角色正则均未引用这些标签（多见于切换预设后的旧聊天或保留给模型读取的状态块），不建议自动追加全局过滤。',
+        });
+    }
+
     return leaks;
 }
 
@@ -608,26 +733,21 @@ function summarizeAssetHealth(assets) {
 }
 
 // ============================================================================
-// 切换预设/正则后静默单次排查（2.5s 静止防抖 + 指纹记忆只扫一次 + 弹窗互斥锁）
+// 切换预设/正则后静默排查（单一世代防抖 + 按问题签名抑制重复打扰 + 原生弹窗互斥）
 // ============================================================================
 
-let presetImportInProgress = false;
-let silentGuardTimer = null;
-let silentGuardSeq = 0;
-
-export function setPresetImportInProgress(flag) {
-    presetImportInProgress = Boolean(flag);
-    if (presetImportInProgress && silentGuardTimer) {
-        clearTimeout(silentGuardTimer);
-        silentGuardTimer = null;
-    }
+function isRegexManagerViewOpen() {
+    if (typeof document === 'undefined') return false;
+    return Boolean(document.getElementById('sts-modal-regex') || document.querySelector('.sts-regex'));
 }
 
-function isAnyModalOrPopupOpen() {
+function isBlockingModalOrNativePopupOpen() {
     if (typeof document === 'undefined') return false;
-    if (document.querySelector('.sts-modal-overlay, #sts-theme-tryon-pill, dialog.popup[open]')) return true;
+    if (document.querySelector('.sts-modal-overlay:not(#sts-modal-regex-guard), #sts-theme-tryon-pill, dialog.popup[open]')) {
+        return true;
+    }
     for (const el of document.querySelectorAll('.popup:not(dialog), #dialogue_popup')) {
-        if (el.getClientRects().length > 0) {
+        if (el.getClientRects?.().length > 0) {
             const cs = getComputedStyle(el);
             if (cs.display !== 'none' && cs.visibility !== 'hidden') return true;
         }
@@ -635,98 +755,86 @@ function isAnyModalOrPopupOpen() {
     return false;
 }
 
-function rememberScannedFingerprint(fp) {
-    if (!fp) return;
-    const settings = getSettings();
-    if (!Array.isArray(settings.scannedRegexFingerprints)) settings.scannedRegexFingerprints = [];
-    if (settings.scannedRegexFingerprints.includes(fp)) return;
-    settings.scannedRegexFingerprints.push(fp);
-    if (settings.scannedRegexFingerprints.length > 80) {
-        settings.scannedRegexFingerprints.splice(0, settings.scannedRegexFingerprints.length - 80);
-    }
-    saveSettings();
-}
-
-/**
- * 供预设导入合并完成后直接标记当前指纹为「已检」，防止导入后二次弹窗
- */
-export async function markCurrentRegexStateScanned() {
-    try {
-        const { fingerprint } = await readRegexScope();
-        rememberScannedFingerprint(fingerprint);
-    } catch {}
-}
-
-/**
- * 调度 2.5s 静止防抖的后台正则静默检测（快速连续切预设时中间状态 0 扫描）
- */
-export function scheduleSilentActiveRegexGuard(delayMs = 2500) {
-    clearTimeout(silentGuardTimer);
-    silentGuardTimer = null;
-    if (!getSettings().silentRegexGuard || presetImportInProgress) return;
-
-    const mySeq = ++silentGuardSeq;
-    silentGuardTimer = setTimeout(() => {
-        silentGuardTimer = null;
-        const invoke = () => {
-            if (mySeq !== silentGuardSeq) return;
-            runSilentActiveRegexGuard(mySeq).catch(() => {});
-        };
-        if (typeof globalThis.requestIdleCallback === 'function') {
-            globalThis.requestIdleCallback(invoke, { timeout: 2000 });
-        } else {
-            invoke();
-        }
-    }, delayMs);
-}
-
-function currentRegexFindings(state, settings) {
+export function currentRegexFindings(state, settings) {
     const entries = scopeEntries(state.groups);
     const findings = [];
     for (const { active, script, group } of entries) {
         if (!active) continue;
         const risk = analyzeRegexScriptRisk(script, { runMicroBench: false });
         if (risk.level === 'broken' || risk.level === 'warn') {
-            findings.push({ scopeLabel: group.label, script, tag: risk.tag, detail: risk.level === 'warn' ? risk.detail : '', badgeType: risk.level === 'broken' ? 'danger' : 'warn' });
+            findings.push({
+                key: buildRegexRiskFindingKey(group, script, risk.level),
+                scopeLabel: group.label,
+                script,
+                tag: risk.tag,
+                detail: risk.level === 'warn' ? risk.detail : '',
+                badgeType: risk.level === 'broken' ? 'danger' : 'warn',
+            });
         }
     }
     for (const issue of analyzeCombinations(entries, { ignored: settings.ignoredRegexIssues })) {
-        if (!issue.ignored) findings.push({ scopeLabel: issue.entry.group.label, script: issue.entry.script, tag: issue.tag, detail: issue.detail, badgeType: 'warn' });
+        if (!issue.ignored) {
+            findings.push({
+                key: issue.key,
+                scopeLabel: issue.entry.group.label,
+                script: issue.entry.script,
+                tag: issue.tag,
+                detail: issue.detail,
+                badgeType: 'warn',
+            });
+        }
     }
 
     return findings;
 }
 
-async function runSilentActiveRegexGuard(seq) {
+export async function runSilentActiveRegexGuard(seq = getRegexGuardSeq(), retryCount = 0) {
     const settings = getSettings();
-    if (!settings.silentRegexGuard || presetImportInProgress || isGenerating()) return;
-    // 当前有任何弹窗（如导入查重向导、酒馆原生启用绑定正则询问框）正在显示时礼让顺延，绝不抢弹双窗！
-    if (isAnyModalOrPopupOpen()) {
-        scheduleSilentActiveRegexGuard(2600);
+    if (!settings.silentRegexGuard || isPresetImportInProgress() || isGenerating() || seq !== getRegexGuardSeq()) return;
+    // 用户已经打开了正则体检面板时直接让位结束，不在后台轮询蹲守关窗
+    if (isRegexManagerViewOpen()) return;
+    // 原生确认弹窗（如新预设请求允许启用绑定正则）或其他业务弹窗正在显示时，有限顺延且绑定同一世代号
+    if (isBlockingModalOrNativePopupOpen()) {
+        if (retryCount < 4) {
+            scheduleRegexGuard(2200, { keepSeq: seq, retryCount: retryCount + 1 });
+        }
         return;
     }
 
-    const state = await readRegexScope();
-    if (seq !== silentGuardSeq || presetImportInProgress || isAnyModalOrPopupOpen()) return;
-
-    if (Array.isArray(settings.scannedRegexFingerprints) && settings.scannedRegexFingerprints.includes(state.fingerprint)) {
-        return; // 该预设与启用正则组合已检测过且未发生变更，0 打扰秒过！
+    const state = await readRegexScope({ withFingerprint: false });
+    if (!state.enabled || seq !== getRegexGuardSeq() || isPresetImportInProgress() || isRegexManagerViewOpen()) return;
+    if (isBlockingModalOrNativePopupOpen()) {
+        if (retryCount < 4) {
+            scheduleRegexGuard(2200, { keepSeq: seq, retryCount: retryCount + 1 });
+        }
+        return;
     }
+    const livePreset = state.engine?.getCurrentPresetName?.() ?? state.preset;
+    if ((livePreset || '') !== (state.preset || '')) return;
 
-    const findings = currentRegexFindings(state, settings);
+    const allFindings = currentRegexFindings(state, settings);
+    if (!allFindings.length) return;
 
-    // 无论有无问题均立即记入已扫指纹：没问题绝不吭声，有问题也只提醒这一次！
-    rememberScannedFingerprint(state.fingerprint);
+    const notifiedSet = new Set(Array.isArray(settings.notifiedRegexFindingKeys) ? settings.notifiedRegexFindingKeys : []);
+    const freshFindings = allFindings.filter(f => !notifiedSet.has(f.key));
+    if (!freshFindings.length || seq !== getRegexGuardSeq() || isBlockingModalOrNativePopupOpen()) return;
 
-    if (!findings.length || seq !== silentGuardSeq || isAnyModalOrPopupOpen()) return;
+    // 展示即记入已提醒集合：点空白关闭、暂不处理或部分修复后均不再对同一问题重复追弹
+    rememberNotifiedRegexFindingKeys(freshFindings.map(f => f.key));
 
+    const titleText = state.preset
+        ? `当前正则体检 · ${escapeHtml(state.preset)}`
+        : '当前正则体检';
     const { body, footer, close } = openModal({
         id: 'sts-modal-regex-guard',
-        title: '<i class="fa-solid fa-triangle-exclamation"></i><span>当前正则体检</span>',
+        title: `<i class="fa-solid fa-triangle-exclamation"></i><span>${titleText}</span>`,
         size: 'compact',
+        onClose: () => registerActiveRegexGuardModal(null),
     });
+    registerActiveRegexGuardModal(close);
 
-    const visible = findings.slice(0, 8);
+    const visible = freshFindings.slice(0, 8);
+    const mutedOldCount = allFindings.length - freshFindings.length;
     const hints = new Set(visible.map(f => f.detail).filter(Boolean));
     const listHtml = visible.map(f => `
         <div class="sts-list-item">
@@ -741,7 +849,7 @@ async function runSilentActiveRegexGuard(seq) {
     `).join('');
 
     body.innerHTML = `
-        <div class="sts-hint" style="margin-bottom:6px;" title="同一配置只提醒一次">发现 ${findings.length} 项待检查：</div>
+        <div class="sts-hint" style="margin-bottom:6px;">发现 ${freshFindings.length} 项新增待检查${mutedOldCount > 0 ? `（另有 ${mutedOldCount} 项已知项可在体检页查看）` : ''}：</div>
         <div class="sts-list" style="max-height:210px;">${listHtml}</div>
         ${[...hints].map(hint => `<div class="sts-hint">${escapeHtml(hint)}</div>`).join('')}
     `;
@@ -757,14 +865,13 @@ async function runSilentActiveRegexGuard(seq) {
 
     const detailBtn = document.createElement('button');
     detailBtn.type = 'button';
-    detailBtn.className = 'sts-btn';
+    detailBtn.className = 'sts-btn sts-btn-primary';
     detailBtn.textContent = '打开体检';
     detailBtn.onclick = () => {
         close();
         openRegexCleanupModal('health');
     };
 
-    detailBtn.classList.add('sts-btn-primary');
     actions.append(ignoreBtn, detailBtn);
     footer.appendChild(actions);
 }
@@ -1071,8 +1178,10 @@ function mapIssueRefs(issues, convert) {
         ...issue,
         entry: convert(issue.entry),
         partner: issue.partner == null ? undefined : convert(issue.partner),
+        blocker: issue.blocker == null ? undefined : convert(issue.blocker),
         peers: issue.peers?.map(convert),
         candidates: issue.candidates?.map(convert),
+        trailingCleaners: issue.trailingCleaners?.map(convert),
     }));
 }
 
@@ -1661,6 +1770,7 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'healt
     }
 
     function bindReport(state, data) {
+        cancelPendingRegexGuard({ closeStaleModal: true });
         updateCount(state);
         const entries = scopeEntries(state.groups);
         const lookup = new Map(entries.map(e => [entryKey(e), { ...e, cKey: entryKey(e), scopeTag: e.group.label }]));
@@ -1679,6 +1789,11 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'healt
         const allScoped = entries.filter(e => e.group.allowed);
         const totals = allScoped.length + ' 条正则 · ' + allScoped.filter(e => e.active).length + ' 条生效';
         const riskyItems = data.riskyItems.map(({ key, risk }) => ({ ...lookup.get(key), risk }));
+        const seenKeys = [
+            ...riskyItems.filter(it => it.active).map(it => buildRegexRiskFindingKey(it.group, it.script, it.risk.level)),
+            ...issues.filter(i => !i.ignored).map(i => i.key),
+        ];
+        rememberNotifiedRegexFindingKeys(seenKeys);
         const linkEntries = data.linkEntries.map(({ key, assets }) => ({ ...lookup.get(key), assets }));
         const withScripts = groups => groups.map(group => ({
             ...group, items: group.items.map(item => ({ ...item, script: lookup.get(item.key).script })),
@@ -1774,18 +1889,28 @@ export async function renderRegexCleanupView(body, footer, { initialTab = 'healt
                 row.className = 'sts-list-item';
                 const main = document.createElement('div');
                 main.className = 'sts-list-main';
+                const badgeClass = lk.canSuggestFilter !== false ? 'sts-badge-warn' : '';
+                const badgeText = lk.isUnmatchedSummary
+                    ? `未匹配 ${lk.tagCount} 种 · ${formatBytes(lk.wastedBytes)}`
+                    : (lk.historicalOnly
+                        ? `仅旧楼层 · ${lk.floorHits} 楼 · ${formatBytes(lk.wastedBytes)}`
+                        : `保留 ${lk.floorHits} 楼 · ${formatBytes(lk.wastedBytes)}`);
                 main.innerHTML = `
                     <div class="sts-list-title">
                         <span>${escapeHtml(lk.label)}</span>
-                        <span class="sts-badge sts-badge-warn">保留 ${lk.floorHits} 楼 · ${formatBytes(lk.wastedBytes)}</span>
+                        <span class="sts-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
                     </div>
+                    ${lk.note ? `<div class="sts-list-sub">${escapeHtml(lk.note)}</div>` : ''}
                 `;
-                const addFixBtn = document.createElement('button');
-                addFixBtn.type = 'button';
-                addFixBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
-                addFixBtn.textContent = '＋ 补防发正则';
-                addFixBtn.onclick = safeAsync(() => panel.addPromptFilter(lk), '添加发送过滤失败');
-                row.append(main, addFixBtn);
+                row.appendChild(main);
+                if (lk.canSuggestFilter !== false) {
+                    const addFixBtn = document.createElement('button');
+                    addFixBtn.type = 'button';
+                    addFixBtn.className = 'sts-btn sts-btn-sm sts-btn-primary';
+                    addFixBtn.textContent = '＋ 补防发正则';
+                    addFixBtn.onclick = safeAsync(() => panel.addPromptFilter(lk), '添加发送过滤失败');
+                    row.appendChild(addFixBtn);
+                }
                 leakCard.appendChild(row);
             }
         }

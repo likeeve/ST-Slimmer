@@ -8,25 +8,87 @@ import { apiPost, bindFileInputInterceptor, getSTContext, isGenerating, safeAsyn
 import { getSettings } from './settings.js';
 
 let interceptorsBound = false;
-let presetSwitchGuardTimer = null;
+let regexGuardTimer = null;
+let regexGuardSeq = 0;
+let presetImportInProgress = false;
+let activeGuardModalCloser = null;
+let lastChatGuardSnapshot = null;
 
-function scheduleLazyRegexGuard(delayMs = 2500) {
-    clearTimeout(presetSwitchGuardTimer);
-    presetSwitchGuardTimer = null;
-    if (!getSettings().silentRegexGuard) return;
+export function getRegexGuardSeq() {
+    return regexGuardSeq;
+}
 
-    presetSwitchGuardTimer = setTimeout(async () => {
-        presetSwitchGuardTimer = null;
-        if (!getSettings().silentRegexGuard || isGenerating()) return;
+export function isPresetImportInProgress() {
+    return presetImportInProgress;
+}
+
+export function registerActiveRegexGuardModal(closeFn) {
+    activeGuardModalCloser = typeof closeFn === 'function' ? closeFn : null;
+}
+
+export function cancelPendingRegexGuard({ closeStaleModal = false } = {}) {
+    regexGuardSeq++;
+    if (regexGuardTimer) {
+        clearTimeout(regexGuardTimer);
+        regexGuardTimer = null;
+    }
+    if (closeStaleModal && activeGuardModalCloser) {
+        const close = activeGuardModalCloser;
+        activeGuardModalCloser = null;
+        try { close(); } catch {}
+    }
+    return regexGuardSeq;
+}
+
+export function setPresetImportInProgress(flag) {
+    presetImportInProgress = Boolean(flag);
+    if (presetImportInProgress) {
+        cancelPendingRegexGuard({ closeStaleModal: true });
+    }
+}
+
+export function scheduleRegexGuard(delayMs = 1800, { closeStaleModal = false, keepSeq = null, retryCount = 0 } = {}) {
+    if (keepSeq !== null && keepSeq !== regexGuardSeq) return;
+    if (regexGuardTimer) {
+        clearTimeout(regexGuardTimer);
+        regexGuardTimer = null;
+    }
+    if (closeStaleModal && activeGuardModalCloser) {
+        const close = activeGuardModalCloser;
+        activeGuardModalCloser = null;
+        try { close(); } catch {}
+    }
+    if (!getSettings().silentRegexGuard || presetImportInProgress) return;
+
+    const mySeq = keepSeq ?? ++regexGuardSeq;
+    regexGuardTimer = setTimeout(async () => {
+        regexGuardTimer = null;
+        if (mySeq !== regexGuardSeq || !getSettings().silentRegexGuard || presetImportInProgress || isGenerating()) return;
         try {
-            const { readRegexScope } = await import('./regex-scope.js');
-            const scope = await readRegexScope();
-            if (!scope.enabled || getSettings().scannedRegexFingerprints.includes(scope.fingerprint)) return;
-            const { scheduleSilentActiveRegexGuard } = await import('../modules/regex-theme-manager.js');
-            // 外层已完成 2.5s 静止等待，内层以短空闲延迟进入互斥与指纹核验
-            scheduleSilentActiveRegexGuard(120);
+            const { runSilentActiveRegexGuard } = await import('../modules/regex-theme-manager.js');
+            if (mySeq !== regexGuardSeq) return;
+            await runSilentActiveRegexGuard(mySeq, retryCount);
         } catch {}
     }, delayMs);
+}
+
+function readLightGuardContextSnapshot() {
+    const ctx = getSTContext();
+    const sel = typeof document !== 'undefined' ? document.getElementById('settings_preset_openai') : null;
+    let presetKey = (sel && 'selectedIndex' in sel) ? (sel.options?.[sel.selectedIndex]?.textContent?.trim() || '') : '';
+    if (!presetKey) {
+        try { presetKey = ctx?.getPresetManager?.('openai')?.getSelectedPresetName?.() || ''; } catch {}
+    }
+    const isGroup = ctx?.groupId != null && ctx.groupId !== '';
+    const charObj = (!isGroup && ctx?.characterId != null) ? ctx?.characters?.[ctx.characterId] : null;
+    const charAvatar = charObj?.avatar || '';
+    const ownerKey = isGroup ? `group:${ctx.groupId}` : (charAvatar ? `char:${charAvatar}` : 'none');
+    const ext = ctx?.extensionSettings || {};
+    const scopedAllowed = Boolean(charAvatar && Array.isArray(ext.character_allowed_regex) && ext.character_allowed_regex.includes(charAvatar));
+    const presetAllowed = Boolean(presetKey && Object.values(ext.preset_allowed_regex || {}).some(list => Array.isArray(list) && list.includes(presetKey)));
+    const scopedScripts = charObj?.data?.extensions?.regex_scripts;
+    const hasActiveScoped = Boolean(scopedAllowed && Array.isArray(scopedScripts) && scopedScripts.some(s => s && !s.disabled));
+    return { presetKey, presetAllowed, ownerKey, scopedAllowed, hasActiveScoped };
 }
 
 const themeInputs = ['ui_preset_import_file', 'theme_import_file'];
@@ -45,16 +107,26 @@ export function initLazyInterceptors() {
     if (typeof document === 'undefined' || interceptorsBound) return;
     interceptorsBound = true;
 
-    // 1. 对话补全预设导入查重代理 (#openai_preset_import_file)
+    // 1. 预设与格式化模板导入合法性校验及查重代理 (#openai_preset_import_file / [data-preset-manager-file])
     bindFileInputInterceptor({
         inputIds: ['openai_preset_import_file'],
-        extRegex: /\.(json|settings)$/i,
         isEnabled: () => Boolean(getSettings().interceptPresetImport),
         onFile: async (input, file) => {
             const { processPresetImport } = await import('../modules/preset-manager.js');
             return processPresetImport(input, file);
         },
         errorLabel: '预设导入查重处理异常',
+    });
+
+    bindFileInputInterceptor({
+        matchInput: (input) => Boolean(input.dataset?.presetManagerFile),
+        isEnabled: () => Boolean(getSettings().interceptPresetImport),
+        onFile: async (input, file) => {
+            const { processAuxiliaryPresetImport } = await import('../modules/preset-manager.js');
+            return processAuxiliaryPresetImport(input, file);
+        },
+        errorLabel: '模板预设导入校验异常',
+        events: ['change'],
     });
 
     // 2. 世界书导入查重代理 (#world_import_file)
@@ -100,14 +172,27 @@ export function initLazyInterceptors() {
         events: ['change'],
     });
 
-    // 5. 监听切换预设或开关正则条目：外层先做 2.5s 重置防抖，快速连切预设期间 0 模块加载、0 后台扫描
+    const ctx = getSTContext();
+    const oaiPresetEvent = ctx?.event_types?.OAI_PRESET_CHANGED_AFTER || ctx?.eventTypes?.OAI_PRESET_CHANGED_AFTER;
+    const genericPresetEvent = ctx?.event_types?.PRESET_CHANGED || ctx?.eventTypes?.PRESET_CHANGED;
+
+    // 5. 监听切换预设或开关正则条目：统一世代号防抖，新切换立即作废旧任务与过期提示窗
     document.addEventListener('change', (event) => {
         if (!getSettings().silentRegexGuard) return;
         const el = event.target;
         if (!(el instanceof HTMLElement)) return;
-        if (el.id === 'settings_preset_openai'
+        if (el.id === 'settings_preset_openai') {
+            cancelPendingRegexGuard({ closeStaleModal: true });
+            if (!oaiPresetEvent && !genericPresetEvent) {
+                scheduleRegexGuard(2400);
+            }
+            return;
+        }
+        if (el.id === 'regex_preset_toggle'
+            || el.id === 'regex_presets'
             || (el.tagName === 'INPUT' && el.closest?.('#saved_regex_scripts, #saved_scoped_scripts, #saved_preset_scripts'))) {
-            scheduleLazyRegexGuard(2500);
+            lastChatGuardSnapshot = readLightGuardContextSnapshot();
+            scheduleRegexGuard(1800, { closeStaleModal: true });
         }
     });
 
@@ -121,8 +206,8 @@ export function initLazyInterceptors() {
             ? t
             : (t.parentElement?.id === 'delete_button' || t.parentElement?.id === 'character_del_button' ? t.parentElement : null);
         if (!btn) return;
-        const ctx = getSTContext();
-        const curChar = ctx?.characters?.[ctx?.characterId];
+        const liveCtx = getSTContext();
+        const curChar = liveCtx?.characters?.[liveCtx?.characterId];
         if (curChar?.avatar) {
             apiPost('/api/characters/get', { avatar_url: curChar.avatar })
                 .then((full) => {
@@ -132,7 +217,6 @@ export function initLazyInterceptors() {
         }
     }, true);
 
-    const ctx = getSTContext();
     const evType = ctx?.event_types?.CHARACTER_DELETED || ctx?.eventTypes?.CHARACTER_DELETED;
     if (ctx?.eventSource && evType) {
         ctx.eventSource.on(evType, safeAsync(async (eventData) => {
@@ -159,10 +243,29 @@ export function initLazyInterceptors() {
         }, '删卡检查绑定世界书异常'));
     }
 
-    const oaiPresetEvent = ctx?.event_types?.OAI_PRESET_CHANGED_AFTER || ctx?.eventTypes?.OAI_PRESET_CHANGED_AFTER;
     const chatEvent = ctx?.event_types?.CHAT_CHANGED || ctx?.eventTypes?.CHAT_CHANGED;
-    if (ctx?.eventSource && chatEvent) ctx.eventSource.on(chatEvent, () => scheduleLazyRegexGuard());
+    if (ctx?.eventSource && chatEvent) {
+        lastChatGuardSnapshot = readLightGuardContextSnapshot();
+        ctx.eventSource.on(chatEvent, () => {
+            if (!getSettings().silentRegexGuard) return;
+            const prev = lastChatGuardSnapshot;
+            const next = readLightGuardContextSnapshot();
+            lastChatGuardSnapshot = next;
+            if (prev && prev.presetKey === next.presetKey && prev.presetAllowed === next.presetAllowed) {
+                // 同一角色切换历史存档或新建对话档，或切到无启用局部正则的角色时，跳过静默扫描
+                if (prev.ownerKey === next.ownerKey && prev.scopedAllowed === next.scopedAllowed) return;
+                if (!next.hasActiveScoped) return;
+            }
+            scheduleRegexGuard(1800, { closeStaleModal: Boolean(prev && prev.presetKey !== next.presetKey) });
+        });
+    }
+    const onPresetApplied = () => {
+        lastChatGuardSnapshot = readLightGuardContextSnapshot();
+        scheduleRegexGuard(1800, { closeStaleModal: true });
+    };
     if (ctx?.eventSource && oaiPresetEvent) {
-        ctx.eventSource.on(oaiPresetEvent, () => scheduleLazyRegexGuard(2500));
+        ctx.eventSource.on(oaiPresetEvent, onPresetApplied);
+    } else if (ctx?.eventSource && genericPresetEvent) {
+        ctx.eventSource.on(genericPresetEvent, onPresetApplied);
     }
 }

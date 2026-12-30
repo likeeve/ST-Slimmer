@@ -301,9 +301,12 @@ async function openVpnFreeFallbackUpdateModal(info, errorDetail = '') {
         size: 'compact',
     });
 
+    const isHistoryDiverged = /unrelated histories|divergent|non-fast-forward|merge|conflict/i.test(errorDetail);
     const reasonText = !info.isGitRepo && info.gitCheckSucceeded
         ? '当前插件是通过压缩包手动安装的，无法直接用 Git 自动拉取更新。'
-        : '检测到当前网络直连 GitHub 较慢，自动拉取未成功。';
+        : (isHistoryDiverged
+            ? '远端仓库已清理历史记录，旧版无法直接增量合并，请按下方第 1 步卸载后重装一次（不勾清除数据，配置不会丢）。'
+            : '检测到当前网络直连 GitHub 较慢或远端历史已更新，自动拉取未成功。');
 
     body.innerHTML = `
         <div class="sts-alert sts-alert-warn" style="margin-bottom:10px;">

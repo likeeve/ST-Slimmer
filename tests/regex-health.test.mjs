@@ -109,4 +109,34 @@ test('native scope, preview, floor controls, save, undo and stale scope protecti
     assert.equal(scripts.get(0)[0].maxDepth, undefined);
     await (await mount()).root.find('撤销上次修改').onclick();
     assert.deepEqual(scripts.get(2).map(s => s.maxDepth), [undefined, undefined, undefined]);
+
+    // Inverted depth range quick fix, literal floor limit + optional history cleaner, and active regex_presets sync
+    scripts.set(0, []);
+    scripts.set(2, [
+        { scriptName: 'inverted', findRegex: '/x/g', replaceString: '<b>x</b>', markdownOnly: true, placement: [2], minDepth: 5, maxDepth: 2 },
+        { scriptName: 'literalSkin', findRegex: '/<box>([\\s\\S]*?)<\\/box>/g', replaceString: '<div>$1</div>', markdownOnly: true, placement: [2], minDepth: 0, maxDepth: null },
+    ]);
+    const extMount = await mount();
+    await extMount.root.find('交换深度').onclick();
+    assert.equal(scripts.get(2)[0].minDepth, 2);
+    assert.equal(scripts.get(2)[0].maxDepth, 5);
+
+    const cleanMount = await mount();
+    const allNodes = nodes(cleanMount.root);
+    const cleanerCheck = allNodes.find(n => n.type === 'checkbox');
+    assert.ok(cleanerCheck);
+    assert.equal(cleanerCheck.checked, false);
+    cleanerCheck.checked = true;
+    await cleanMount.root.find('确认楼层').onclick();
+    assert.equal(scripts.get(2)[1].maxDepth, 2);
+    assert.equal(scripts.get(2).length, 3);
+    assert.equal(scripts.get(2)[2].scriptName, '[管家] 隐藏历史 box');
+    assert.equal(scripts.get(2)[2].minDepth, 3);
+
+    ctx.extensionSettings.regex_presets = [{ id: 'rp1', name: 'ActiveSet', isSelected: true, global: [] }];
+    const filterMount = await mount();
+    await filterMount.panel.addPromptFilter({ scriptName: '瘦身管家-不发送正文注释', findRegex: '/<!--[\\s\\S]*?-->/g' });
+    assert.equal(scripts.get(0).length, 1);
+    assert.equal(ctx.extensionSettings.regex_presets[0].global.length, 1);
+    assert.equal(ctx.extensionSettings.regex_presets[0].global[0].id, scripts.get(0)[0].id);
 });

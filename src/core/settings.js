@@ -57,7 +57,7 @@ export const DEFAULT_SETTINGS = {
     autoUpdateCheck: true,
     checkTavernVersion: true,
     silentRegexGuard: true,
-    scannedRegexFingerprints: [],
+    notifiedRegexFindingKeys: [],
     ignoredRegexIssues: [],
 
     // 聊天记录裁剪全局默认配置（自动裁剪默认严格关闭！）
@@ -144,6 +144,7 @@ export function getSettings() {
             deepMergeDefaults(current, DEFAULT_SETTINGS);
             delete current.hotkeyChatSlim;
             delete current.hotkeyTxtExport;
+            delete current.scannedRegexFingerprints;
             delete current.trimOptions?.extraCleanKeys;
             if (current.characterProfiles && typeof current.characterProfiles === 'object') {
                 for (const p of Object.values(current.characterProfiles)) {

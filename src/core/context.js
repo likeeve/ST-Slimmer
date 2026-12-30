@@ -354,7 +354,8 @@ export function resumeNativeFileInput(input, events = ['input', 'change']) {
  * 统一挂载文件导入捕获拦截器（自动合并同一文件先后触发的 input + change 伴随事件）
  */
 export function bindFileInputInterceptor({
-    inputIds,
+    inputIds = [],
+    matchInput = null,
     extRegex,
     isEnabled,
     onFile,
@@ -364,12 +365,15 @@ export function bindFileInputInterceptor({
 }) {
     if (typeof document === 'undefined') return;
     const idSet = inputIds instanceof Set ? inputIds : new Set(inputIds);
+    const matchesTarget = typeof matchInput === 'function'
+        ? matchInput
+        : (input) => idSet.has(input.id);
     const run = safeAsync(onFile, errorLabel);
 
     const handler = (event) => {
         const input = event.target;
         if (!(input instanceof HTMLInputElement) || input.type !== 'file') return;
-        if (!idSet.has(input.id) || input._stsBypass) return;
+        if (!matchesTarget(input) || input._stsBypass) return;
         const file = (multiple || input.files?.length === 1) ? input.files?.[0] : null;
         if (!file) return;
 
