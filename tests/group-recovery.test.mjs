@@ -91,3 +91,32 @@ test('full checks reuse negative subsets but still require final off/on checks',
     assert.equal(s.result,'confirmed');
     assert.deepEqual(s.log.slice(-2).map(x=>x.on),[[],[0,7]]);
 });
+
+test('failed restore keeps the backup when another switch changes during save', async()=>{
+    const {commitCheck,needsReload,savingCheck}=await import('../src/core/group-save.js?failed-drift');
+    const state=startCheck(groups,original);
+    const {ctx,owner}=context(state);
+    ctx.saveSettings=async()=>{
+        ctx.extensionSettings.disabledExtensions.push('third-party/extra');
+        throw Error('offline');
+    };
+    await assert.rejects(commitCheck(ctx,state,null,targetSwitches(state)),/offline/);
+    assert.equal(owner.groupCheck,state);
+    assert.deepEqual(ctx.extensionSettings.disabledExtensions,[...original,'third-party/extra']);
+    assert.ok(needsReload() && !savingCheck());
+});
+
+test('a replaced settings owner is never rolled back into the new session',async()=>{
+    const {commitCheck,needsReload}=await import('../src/core/group-save.js?owner-change');
+    const state=startCheck(groups,original);
+    const {ctx}=context(state);
+    const replacement={groupCheck:{version:2}};
+    ctx.saveSettingsDebounced=()=>{
+        ctx.extensionSettings['ST-Slimmer']=replacement;
+        ctx.eventSource.emit('saved');
+    };
+    await assert.rejects(commitCheck(ctx,state,null,targetSwitches(state)),/变化/);
+    assert.equal(ctx.extensionSettings['ST-Slimmer'],replacement);
+    assert.deepEqual(ctx.extensionSettings.disabledExtensions,original);
+    assert.ok(needsReload());
+});

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, getEventListeners } from 'node:events';
-import { monitor, session, startPluginSample, clearPluginSample, subscribePerformance, acknowledgePerformance } from '../src/core/performance.js';
+import { monitor, session } from '../src/core/performance.js';
 
 // 快进前台时间，不实际等待。所有外部监听、观察器和待运行任务都可计数。
 function harness(t) {
@@ -50,7 +50,7 @@ function harness(t) {
     return { clock, bus, doc, win, observers, timers, pending, idle, hide, drain };
 }
 
-test('200 repeated traced sessions leave no timers, observers, hooks or DOM listeners after shutdown', t => {
+test('200 repeated black box sessions leave no timers, observers, hooks or DOM listeners after shutdown', t => {
     const { bus, doc, win, observers, timers, pending, idle, hide, drain } = harness(t);
     const original = win.setInterval, emit = bus.emit;
     const hooks = () => [win.fetch, win.Element.prototype.setAttribute, win.Node.prototype.appendChild, win.XMLHttpRequest.prototype.send];
@@ -59,10 +59,9 @@ test('200 repeated traced sessions leave no timers, observers, hooks or DOM list
     for (let i = 0; i < 200; i++) {
         monitor(true);
         monitor(true);
+        assert.deepEqual(hooks(),before);
         assert.equal(bus.listenerCount('change'), 1);
-        assert.ok(startPluginSample(30, true));
-        assert.notEqual(win.setInterval, original);
-        assert.ok(hooks().every((fn,i) => fn !== before[i]));
+        assert.equal(win.setInterval,original);
         drain(pending);
         assert.equal(idle.size, 1);
         hide(true);
@@ -74,8 +73,8 @@ test('200 repeated traced sessions leave no timers, observers, hooks or DOM list
         hide(false);
         assert.equal(observers.size, 3);
         assert.equal(timers.size, 1);
-        for (const key of inputs) assert.equal(getEventListeners(doc, key).length, 1);
-        if (i % 2) clearPluginSample();
+        for (const key of inputs) assert.equal(getEventListeners(doc,key).length,0);
+
         monitor(false);
         assert.equal(observers.size + timers.size + pending.size + idle.size, 0);
         assert.equal(bus.eventNames().length, 0);
@@ -88,13 +87,10 @@ test('200 repeated traced sessions leave no timers, observers, hooks or DOM list
     }
 });
 
-test('a simulated day of continuous foreground observations stays bounded and shares tick results', t => {
+test('a simulated day of continuous foreground observations stays bounded', t => {
     const { clock, timers, observers, bus, win, pending, idle, drain } = harness(t);
     monitor(true);
     const [tick] = timers;
-    let first, second;
-    const offA = subscribePerformance(stats => { first = stats; });
-    const offB = subscribePerformance(stats => { second = stats; });
     let scriptReads = 0;
     for (let i = 0; i < 86400; i++) {
         clock.time += 1000;
@@ -111,10 +107,8 @@ test('a simulated day of continuous foreground observations stays bounded and sh
         }
         tick();
     }
-    assert.ok(first && first === second);
-    offA(); offB();
     assert.equal(scriptReads, 0);
-    assert.equal(session.points.size, 180);
+    assert.equal(session.points.size, 12);
     assert.equal(session.errors.size, 20);
     assert.equal(session.baselines.get('').length, 90);
     assert.ok(session.events.length <= 100 && session.actions.length <= 50);
@@ -136,14 +130,6 @@ test('coalesces queued idle work and avoids recounting chat nodes on settings-on
     assert.equal(clock.reads, 1);
 });
 
-test('a failed initial render and disposed subscriptions do not receive future updates', () => {
-    let calls = 0;
-    assert.throws(() => subscribePerformance(() => { calls++; throw Error('init'); }));
-    for (let i = 0; i < 1000; i++) subscribePerformance(() => { calls++; })();
-    acknowledgePerformance();
-    assert.equal(calls, 1001);
-});
-
 test('an event bus without a removal API cannot accumulate handlers across restarts', t => {
     const { bus } = harness(t);
     bus.removeListener = bus.off = undefined;
@@ -152,32 +138,6 @@ test('an event bus without a removal API cannot accumulate handlers across resta
         monitor(false);
     }
     assert.deepEqual(bus.eventNames(), []);
-});
-
-test('only foreground chat categories inside the sampling window survive, never message payloads', t => {
-    const {clock,bus,hide,timers} = harness(t);
-    monitor(true);
-    startPluginSample(30);
-    bus.emit('gen',{}, {}, true);
-    assert.equal(session.pluginSample.observed,0);
-    bus.emit('change','PRIVATE');
-    const initial = session.pluginSample.observed;
-    assert.ok(initial);
-    clock.time += 1000;
-    hide(true);
-    bus.emit('sent','PRIVATE');
-    assert.equal(session.pluginSample.observed, initial);
-    hide(false);
-    clock.time += 500;
-    bus.emit('sent','PRIVATE');
-    const sent = session.pluginSample.observed;
-    assert.notEqual(sent,initial);
-    clock.time += 30000;
-    bus.emit('gen');
-    for (const tick of timers) tick();
-    assert.equal(session.pluginSample.running,false);
-    assert.equal(session.pluginSample.observed,sent);
-    assert.doesNotMatch(JSON.stringify(session.pluginSample),/PRIVATE/);
 });
 
 test('late observer deliveries after hiding, resuming or stopping cannot mutate a new window', t => {

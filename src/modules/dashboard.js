@@ -572,7 +572,7 @@ function renderOverviewView(body, footer, { switchTo, onStatsUpdated }) {
     const stage = document.createElement('div');
     stage.className = 'sts-view-stage';
 
-    // 先完成视图构建，再订阅监测，避免初始化异常留下无人清理的刷新回调。
+    // 总览只提供静态入口。
     const perfSlot = document.createElement('div');
     perfSlot.className = 'sts-slot-contents';
     stage.appendChild(perfSlot);
@@ -658,7 +658,7 @@ function renderOverviewView(body, footer, { switchTo, onStatsUpdated }) {
         { id: 'regex', title: '正则', icon: 'fa-code' },
         { id: 'themes', title: '美化主题', icon: 'fa-palette' },
         { id: 'storage', title: '缓存残留', icon: 'fa-database' },
-        { id: 'plugins', title: '插件体检', icon: 'fa-stethoscope' },
+        { id: 'plugins', title: '插件管理', icon: 'fa-stethoscope' },
     ];
 
     const bentoStatNodes = new Map();
@@ -1782,7 +1782,7 @@ export function openSlimmerDashboard(arg = 'overview') {
             label: '维护',
             items: [
                 { id: 'storage', label: '缓存残留', icon: 'fa-database' },
-                { id: 'plugins', label: '插件体检', icon: 'fa-stethoscope' },
+                { id: 'plugins', label: '插件管理', icon: 'fa-stethoscope' },
             ],
         },
     ];
@@ -2025,9 +2025,9 @@ export function openSlimmerDashboard(arg = 'overview') {
                         break;
                     }
                     case 'plugins': {
-                        const { renderPluginDoctorView } = await import('./plugin-doctor.js');
+                        const { renderPluginManagerView } = await import('./plugin-manager.js');
                         if (mySeq !== switchSeq || closed) return;
-                        cleanup = await renderPluginDoctorView(viewBody, viewFooter, { ...common, onCount: setPluginCount });
+                        cleanup = await renderPluginManagerView(viewBody, viewFooter, { ...common, onCount: setPluginCount });
                         break;
                     }
                     case 'chats':

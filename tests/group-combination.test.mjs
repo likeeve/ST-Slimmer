@@ -44,9 +44,9 @@ test('all 91 pairs across 14 groups have four observed switch states after reloa
 
 test('a focused first round pauses just the hint and keeps the selected scope for later checks', () => {
     const chosen = groups.slice(0,6);
-    const s = startFocused(chosen,original,null,groups[2]);
+    const s = startFocused(chosen,original,groups[2]);
     assert.deepEqual(targetSwitches(s),[...original,...groups[2]]);
-    assert.throws(()=>startFocused(chosen,original,null,groups[9]));
+    assert.throws(()=>startFocused(chosen,original,groups[9]));
     const done = run(s, on=>on.includes(5) && on.includes(1));
     assert.deepEqual(done.pool.map(i=>done.groups[i]),[groups[1],groups[2]]);
     assert.deepEqual(run(s,on=>on.includes(5)).pool,[5]);
@@ -65,9 +65,6 @@ test('three required groups are not mislabeled as a pair', () => {
 test('existing evidence orders groups without changing membership or requiring a new scan', () => {
     const input = groups.slice(0,6);
     const errors = new Map([[1,{info:{plugin:'5'}}]]);
-    const listeners = new Map([['a',{plugin:'3',label:'点击'}],['b',{plugin:'4',label:'点击'}]]);
-    const sample = {elapsed:30,limit:30,plugins:new Map(),trace:{listeners}};
-    const findings = [{id:'cap_grp_example',severity:'info',plugins:[{rawName:groups[2][0]}]}];
-    assert.deepEqual(prioritizeGroups(input,errors,sample,findings),[5,3,4,2,0,1].map(i=>groups[i]));
+    assert.deepEqual(prioritizeGroups(input,errors),[5,0,1,2,3,4].map(i=>groups[i]));
     assert.deepEqual(input,groups.slice(0,6));
 });

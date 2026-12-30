@@ -20,6 +20,7 @@ import { noteChatEdit } from './src/core/regex-scope.js';
 import {
     getEffectiveChatSlimConfig,
     getSettings,
+    initializeSettings,
     resetSettingsRuntimeCache,
     saveSettings,
     shouldAutoShowGuide,
@@ -32,14 +33,14 @@ import {
     syncContextualMicroButtons,
 } from './src/core/shortcuts.js';
 
-let syncOrb;
+let orbView;
 async function syncPerformance() {
     const settings = getSettings();
     monitor(settings.performanceEnabled);
-    if (settings.showPerfOrb && !syncOrb) {
-        syncOrb = (await import('./src/modules/perf-view.js')).syncOrb;
+    if (settings.showPerfOrb && !orbView) {
+        orbView = await import('./src/modules/perf-view.js');
     }
-    syncOrb?.(() => actionHandlers.openDashboard());
+    orbView?.syncOrb();
 }
 
 // 首次按下时并行取总览的静态依赖，避免慢连接逐层等待。只在点击后创建 UI 和读取快照。
@@ -101,9 +102,9 @@ const actionHandlers = {
         const { openStorageCleanerModal } = await import('./src/modules/storage-cleaner.js');
         return openStorageCleanerModal(sub);
     },
-    openPluginDoctor: async () => {
-        const { openPluginDoctorModal } = await import('./src/modules/plugin-doctor.js');
-        return openPluginDoctorModal();
+    openPluginManager: async () => {
+        const { openPluginManagerModal } = await import('./src/modules/plugin-manager.js');
+        return openPluginManagerModal();
     },
     openGuide: async () => {
         const { openGuideModal } = await import('./src/core/guide.js');
@@ -140,7 +141,8 @@ const DRAWER_TOGGLE_GROUPS = [
             ['promptWorldOnCharDelete', '删卡清世界书', 'fa-link-slash', '删除角色时询问是否顺带删除其独占绑定的世界书'],
             ['silentRegexGuard', '异常正则', 'fa-code', '切换预设后静默检测失效 / 高危正则'],
             ['autoUpdateCheck', '更新提醒', 'fa-bell', '检测到新版本发布时自动弹窗提醒（免梯子可用）'],
-            ['checkTavernVersion', '酒馆版本检查', 'fa-cloud', '打开宝宝配置时自动向 GitHub 查询酒馆稳定版，成功后缓存 24 小时'],
+            ['performanceEnabled', '后台运行记录', 'fa-box-archive', '仅在本地保留近期异常。关闭时清除记录。报告包含插件与脚本名称，不会自动发送。'],
+            ['checkTavernVersion', '酒馆版本检查', 'fa-cloud', '打开一键优化时自动向 GitHub 查询酒馆稳定版，成功后缓存 24 小时'],
         ],
     },
 ];
@@ -200,8 +202,8 @@ function mountExtensionSettingsDrawer() {
                     <button type="button" id="sts-open-dashboard-btn" class="sts-action-btn sts-action-primary" title="打开总控台">
                         <i class="fa-solid fa-gauge-high"></i><span>总控台</span>
                     </button>
-                    <button type="button" id="sts-open-doctor-btn" class="sts-action-btn" title="查看插件检查结果、加载体积和存储数据">
-                        <i class="fa-solid fa-stethoscope"></i><span>插件体检</span>
+                    <button type="button" id="sts-open-doctor-btn" class="sts-action-btn" title="管理插件、分组和关联数据">
+                        <i class="fa-solid fa-stethoscope"></i><span>插件管理</span>
                     </button>
                     <button type="button" id="sts-check-update-btn" class="sts-action-btn" title="检查新版本">
                         <i class="fa-solid fa-arrows-rotate"></i><span>检查更新</span>
@@ -215,10 +217,10 @@ function mountExtensionSettingsDrawer() {
                         <span class="sts-row-label">QR 按钮</span>
                         <span class="sts-switch" aria-hidden="true"></span>
                     </label>
-                    <label class="sts-drawer-row sts-drawer-row-toggle" title="自由拖动并记住位置，点开查看近期波动">
+                    <label class="sts-drawer-row sts-drawer-row-toggle" title="再次点击或双击复制诊断报告，可拖动">
                         <input type="checkbox" class="sts-switch-input" data-sts-key="showPerfOrb">
                         <span class="sts-row-badge"><i class="fa-regular fa-circle"></i></span>
-                        <span class="sts-row-label">悬浮球</span>
+                        <span class="sts-row-label">「报」按钮</span>
                         <span class="sts-switch" aria-hidden="true"></span>
                     </label>
                     </div>
@@ -233,7 +235,7 @@ function mountExtensionSettingsDrawer() {
     const dashboardBtn = wrapper.querySelector('#sts-open-dashboard-btn');
     dashboardBtn.onpointerdown = actionHandlers.prepareDashboard;
     dashboardBtn.onclick = safeAsync(() => actionHandlers.openDashboard(), '打开瘦身总控台异常');
-    wrapper.querySelector('#sts-open-doctor-btn').onclick = safeAsync(() => actionHandlers.openPluginDoctor(), '打开插件体检异常');
+    wrapper.querySelector('#sts-open-doctor-btn').onclick = safeAsync(() => actionHandlers.openPluginManager(), '打开插件管理异常');
 
     const updateBtn = wrapper.querySelector('#sts-check-update-btn');
     let checkingUpdate = false;
@@ -283,7 +285,8 @@ function mountExtensionSettingsDrawer() {
             getSettings()[key] = cb.checked;
             if (key === 'interceptThemeImport') syncThemePicker();
             saveSettings();
-            if (key === 'showPerfOrb') return void safeAsync(syncPerformance, '悬浮球加载失败')();
+            if (key === 'performanceEnabled') { monitor(cb.checked); refreshSectionMeta(); return; }
+            if (key === 'showPerfOrb') return void safeAsync(syncPerformance, '「报」按钮加载失败')();
             refreshSectionMeta();
             refreshQuickInputBarButtons(true);
             syncContextualMicroButtons();
@@ -309,7 +312,9 @@ function bindTavernEvents() {
 
     const onAppReady = safeAsync(async () => {
         markAppReady();
-        if (getSettings().groupCheck) notify('info', '分组排查还没结束。重复刚才的操作后，打开「插件体检」继续或恢复原开关。');
+        orbView?.onOrbReady();
+        orbView?.refreshOrbTheme();
+        if (getSettings().groupCheck) notify('info', '分组排查还没结束。重复刚才的操作后，打开「插件管理」继续或恢复原开关。');
         await refreshQuickInputBarButtons(false);
         syncContextualMicroButtons();
         schedulePostReadyAnchorSync();
@@ -344,9 +349,11 @@ function bindTavernEvents() {
     const genEndEvent = et.GENERATION_ENDED || et.CHARACTER_MESSAGE_RENDERED;
     if (genEndEvent) es.on(genEndEvent, scheduleAutoTrim);
 
+    if (et.THEME_UPDATED) es.on(et.THEME_UPDATED, () => orbView?.refreshOrbTheme());
     // 监听酒馆设置/主题更新：仅当确实有本插件弹窗或试穿胶囊打开时才按需加载 ui-modal 刷新配色
     if (et.SETTINGS_UPDATED) {
         es.on(et.SETTINGS_UPDATED, async () => {
+            orbView?.refreshOrbTheme();
             if (typeof document === 'undefined' || !document.querySelector('.sts-modal-overlay, #sts-theme-tryon-pill')) return;
             try {
                 const { refreshAllOpenModalThemes } = await import('./src/core/ui-modal.js');
@@ -368,7 +375,7 @@ export async function cleanSlimmerExtensionData() {
         ctx.saveSettingsDebounced?.();
     }
     resetSettingsRuntimeCache();
-    syncOrb?.(() => actionHandlers.openDashboard());
+    orbView?.removeOrb?.();
     try {
         const ls = globalThis.localStorage;
         if (ls) {
@@ -411,6 +418,8 @@ function scheduleStartupPopups() {
         setTimeout(async () => {
             try {
                 const { openGuideModal } = await import('./src/core/guide.js');
+                // 等待期间用户可能已从扩展面板手动打开指南。
+                if (!shouldAutoShowGuide()) return runIdle(runUpdateCheck, 800);
                 openGuideModal({ onClose: () => runIdle(runUpdateCheck, 800) });
             } catch (err) {
                 console.warn(`[${EXTENSION_ID}] 自动打开指南失败:`, err);
@@ -428,6 +437,7 @@ async function bootstrapSlimmer() {
     bootstrapped = true;
     // 每个初始化步骤独立隔离：单个模块失败不影响其余功能
     const steps = [
+        ['初始化配置', initializeSettings],
         ['酒馆事件', bindTavernEvents],
         ['挂载扩展页面板', mountExtensionSettingsDrawer],
         ['快捷入口', () => initShortcutsAndMicroButtons(actionHandlers)],

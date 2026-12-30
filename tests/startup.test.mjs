@@ -25,7 +25,7 @@ test('bootstrap and APP_READY leave the dashboard and archive snapshots cold', a
     });
     const eventSource = new EventEmitter();
     const ctx = {
-        extensionSettings: { 'ST-Slimmer': { performanceEnabled: false, guideSeenVersion: 999 } },
+        extensionSettings: { 'ST-Slimmer': { settingsResetVersion: 1, performanceEnabled: false, showPerfOrb: false, guideSeenVersion: 999 } },
         eventSource, eventTypes: { APP_READY: 'ready' }, registerSlashCommand() {},
     };
     globalThis.SillyTavern = { getContext: () => ctx };
@@ -42,7 +42,7 @@ test('bootstrap and APP_READY leave the dashboard and archive snapshots cold', a
     await eventSource.listeners('ready')[0]();
     for (const run of timers) await run();
     assert.ok(loaded.some(url => url.endsWith('/updater.js')));
-    assert.deepEqual(loaded.filter(url => /\/(?:ui-modal|dashboard|perf-view|plugin-doctor|regex-theme-manager)\.js$/.test(url)), []);
+    assert.deepEqual(loaded.filter(url => /\/(?:ui-modal|dashboard|perf-view|plugin-manager|regex-theme-manager)\.js$/.test(url)), []);
 
     const { handlers } = await import('../src/core/shortcuts.js');
     const count = () => loaded.filter(url => url.endsWith('/dashboard.js')).length;
@@ -59,5 +59,5 @@ test('bootstrap and APP_READY leave the dashboard and archive snapshots cold', a
     await handlers.openDashboard();
     assert.deepEqual(opened, ['overview']);
     assert.equal(count(), 1);
-    assert.ok(!loaded.some(url => /\/(?:plugin-doctor|regex-theme-manager)\.js$/.test(url)));
+    assert.ok(!loaded.some(url => /\/(?:plugin-manager|regex-theme-manager)\.js$/.test(url)));
 });

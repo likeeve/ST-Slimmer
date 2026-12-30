@@ -1,8 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { installedNames, pluginCount, uninstalledRawNames } from '../src/core/plugin-inventory.js';
-import { scanAllInstalledExtensions } from '../src/modules/plugin-doctor.js';
-import { doctorReport } from '../src/core/doctor-report.js';
+import { scanAllInstalledExtensions } from '../src/core/plugin-scan.js';
+import { planActions } from '../src/core/plugin-groups.js';
+import { cleanupTarget } from '../src/core/plugin-actions.js';
+import { pluginGroups } from '../src/core/group-check.js';
+
+test('strict scans never guess local ownership when discovery lacks installation scope', async t => {
+    t.mock.method(globalThis,'fetch',async url=>Response.json(String(url).includes('/discover')
+        ? [{name:'third-party/ST-Slimmer',type:'local'}, {name:'third-party/unknown'}]
+        : {version:'1',hooks:{clean:'clean'}}));
+    const {extensions} = await scanAllInstalledExtensions({preferFreshDiscover:true,strict:true});
+    const row = extensions.find(e=>!e.isSelf);
+    assert.equal(row.type,'unknown');
+    assert.deepEqual(pluginGroups(extensions),[]);
+    assert.equal(cleanupTarget(row,extensions,{}),undefined);
+    for (const action of ['disable','uninstall','clean']) {
+        assert.equal(planActions(extensions,[row.rawName],action,[],true).ready.length,0);
+    }
+});
 
 test('16 entries give 14 third-party plugins, independent of settings panels, scripts and switches', () => {
     const names = Array.from({length:14}, (_,i) => 'third-party/example' + i);
@@ -26,7 +42,7 @@ test('unknown inventory stays unknown, zero plugins and removals are reflected i
     finally { uninstalledRawNames.delete('localName'); }
 });
 
-test('scan, report and navigation agree with disabled, built-in, duplicate and self entries',async t => {
+test('scan and navigation agree with disabled, built-in, duplicate and self entries',async t => {
     const names = ['third-party/one','third-party/two','third-party/one','third-party/ST-Slimmer','builtin'];
     const ctx = {extensionSettings:{disabledExtensions:['third-party/two']},getExtensionManifest:()=>({version:'1'})};
     globalThis.SillyTavern = {getContext:()=>ctx};
@@ -36,7 +52,6 @@ test('scan, report and navigation agree with disabled, built-in, duplicate and s
     const plugins = report.extensions.filter(e=>e.isThirdParty && !e.isSelf);
     assert.equal(plugins.length,pluginCount({extensionNames:names}));
     assert.equal(plugins.filter(e=>e.isDisabled).length,1);
-    assert.match(doctorReport({report,enabled:false,helper:{scripts:Array(10)}}),/第三方插件 2 个，启用 1 个，关闭 1 个/);
 });
 
 test('footprint reads each matching value once and skips unrelated local data', async t => {

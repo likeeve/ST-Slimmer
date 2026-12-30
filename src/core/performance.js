@@ -1,10 +1,7 @@
 import { describeError, errorLabel, trackError } from './plugin-errors.js';
-import { collectPageTask, collectPluginFrame, newPluginSample, sampleElapsed } from './plugin-sampling.js';
-import { startCallbackTrace } from './callback-trace.js';
-import { markSampleScene, disabledPlugins, comparisonSummary, comparisonIssue, saveComparison, loadComparison, removeComparison } from './sample-comparison.js';
 import { getSTContext } from './context.js';
 import { checkpoint, clearHistory, historyState, markHistoryDirty, startHistory } from './perf-history.js';
-import { stopWatch, watchSevere } from './stall-watch.js';
+import { finishWatch, stopWatch, watchSevere } from './stall-watch.js';
 
 const SECOND = 1000;
 const WINDOW = 10 * SECOND;
@@ -16,35 +13,17 @@ let readyAt = null;
 export function markAppReady() {
     readyAt ??= now();
 }
-const HISTORY = 180;
+const HISTORY = 12;
 const RETENTION = 30 * 60 * SECOND;
 const now = () => performance.now();
 const second = t => Math.floor(t / SECOND);
 const observers = [];
-const subscribers = new Set();
-// 同一轮共用已算好的负荷。主动打开诊断时仍按当时的数据计算。
-function publish(stats) {
-    for (const fn of subscribers) {
-        try { fn(stats); }
-        catch (err) {
-            subscribers.delete(fn);
-            console.warn('[ST-Slimmer] 已停止刷新出错的监测视图', err);
-        }
-    }
-}
-
-export function subscribePerformance(fn) {
-    fn();
-    subscribers.add(fn);
-    return () => subscribers.delete(fn);
-}
-
 export function newSession() {
     return {
-        points: new Map(), events: [], errors: new Map(), snapshot: null, unreadAt: null, acknowledgedAt: -Infinity, lastProbe: -Infinity, learnedAt: null,
+        points: new Map(), events: [], errorWindow: -Infinity, errorCount: 0, errors: new Map(), snapshot: null, learnedAt: null,
         start: null, elapsed: 0, fallback: false, generation: null, lastGeneration: null,
-        frames: [], interactions: [], capabilities: {}, baselines: new Map(), alertLevel: 0, pluginSample: null,
-        snapshots: [], actions: [], disabled: null, theme: null, tasks: [], quietSince: 0, comparison: null,
+        frames: [], interactions: [], capabilities: {}, baselines: new Map(), alertLevel: 0, incidents: [],
+        snapshots: [], actions: [], disabled: null, theme: null, tasks: [], quietSince: 0, lastChatAt: -Infinity, lastCss: null,
     };
 }
 
@@ -70,111 +49,48 @@ export function addInterval(data, from, until, blocked) {
     }
 }
 
-export function series(count, time = now()) {
-    const end = second(time);
-    return Array.from({ length: count }, (_, i) => session.points.get(end - count + i + 1) ?? null);
-}
 
 // Never retain PerformanceEntry objects, input targets, script URLs or key values.
 const metrics = { tasks: '页面长任务', frames: '长动画帧', interactions: '交互响应' };
-let frameObserver, taskObserver, inputObserver;
-const inputTypes = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
-function sampleInput() {
-    const data = session.pluginSample;
-    if (!data?.running || data.since == null) return;
-    const time = now();
-    if (time - data.inputs.at(-1) < 100) return;
-    data.inputs.push(time);
-    if (data.inputs.length > 40) data.inputs.shift();
-}
-
-let callbackTrace;
-function resumePluginSample(data, ctx, trace = !!data.trace) {
-    for (const type of inputTypes) document.addEventListener(type, sampleInput, { capture: true, passive: true });
-    if (trace) callbackTrace = startCallbackTrace(data, window, ctx);
-}
-export function keepFirstSample() {
-    const data = session.pluginSample;
-    if (!data || data.running || session.comparison || comparisonIssue(data)) return;
-    const first = comparisonSummary(data);
-    session.comparison = { first, saved: saveComparison(first) };
-    publish();
-}
-
-export function endComparison() {
-    removeComparison();
-    session.comparison = null;
-    if (session.pluginSample) session.pluginSample.against = null;
-    publish();
-}
-
-export function comparisonReady() {
-    return !startupPhase(now());
-}
-
-export function startPluginSample(seconds = 30, trace = false) {
-    if (!monitoring() || !session.capabilities.frames || session.start == null ||
-        session.pluginSample?.running || ![30, 60].includes(seconds)) return false;
-    const first = session.comparison?.first;
-    if (first && (!comparisonReady() || first.duration !== seconds * SECOND || first.trace !== trace)) return false;
-    const ctx = getSTContext();
-    const data = session.pluginSample = newPluginSample(seconds, now(), session.capabilities.tasks);
-    data.startup = !comparisonReady();
-    data.initialDisabled = disabledPlugins(ctx);
-    data.against = first;
-    data.inputPeak = session.capabilities.interactions ? 0 : null;
-    resumePluginSample(data, ctx, trace);
-    publish();
-    return true;
+// 只读取长帧附带的脚本计时，绝不保存原始条目、网址或事件目标。
+export function frameIncident(entry, origin) {
+    if (entry.duration < 100 || !origin) return;
+    const scripts = entry.scripts || [];
+    const totals = new Map();
+    for (let i = 0; i < Math.min(64, scripts.length); i++) {
+        const script = scripts[i];
+        if (!(script.duration > 0) || !script.sourceURL?.startsWith(origin + '/scripts/extensions/third-party/')) continue;
+        const id = script.sourceURL.slice(origin.length).match(/^\/scripts\/extensions\/third-party\/([\w.%-]{1,100})\//)?.[1];
+        if (!id) continue;
+        const row = totals.get(id) || { id, ms: 0, layout: 0 };
+        row.ms += script.duration;
+        row.layout += script.forcedStyleAndLayoutDuration ?? ((script.forcedStyleDuration || 0) + (script.forcedLayoutDuration || 0));
+        totals.set(id, row);
+    }
+    if (!totals.size) return;
+    const rows = [...totals.values()].sort((a,b) => b.ms - a.ms).slice(0, 4);
+    return { at: entry.startTime, label: '长帧 ' + Math.round(entry.duration) + 'ms · ' +
+        rows.map(r => r.id + ' ' + Math.round(r.ms) + 'ms' + (r.layout ? '（含布局 ' + Math.round(r.layout) + 'ms）' : '')).join('、') };
 }
 
 function observeFrame(entry) {
-    collectPluginFrame(session.pluginSample, entry, sceneAt);
     measure('frames', entry.startTime, entry.duration);
+    if (entry.startTime < session.start || entry.duration < 100) return;
+    const incident = frameIncident(entry, globalThis.location?.origin);
+    if (incident) {
+        session.incidents.push(incident);
+        if (session.incidents.length > 24) session.incidents.shift();
+        markHistoryDirty();
+    }
 }
 
 function observeTask(entry) {
-    collectPageTask(session.pluginSample, entry.startTime, entry.duration);
     blocking(entry.startTime, entry.duration);
 }
 
 function observeInteraction(e) {
     if (!(e.interactionId > 0)) return;
-    const data = session.pluginSample;
-    if (data?.running && data.since != null && data.inputPeak != null && e.duration >= 50 &&
-        e.startTime >= data.since && e.startTime + e.duration <= data.since + data.limit - data.elapsed) {
-        data.inputPeak = Math.max(data.inputPeak, e.duration);
-    }
     measure('interactions', e.startTime, e.duration, e.interactionId);
-}
-
-function suspendPluginSample(time, finish = false) {
-    const data = session.pluginSample;
-    if (!data?.running) return;
-    callbackTrace?.stop();
-    callbackTrace = null;
-    for (const type of inputTypes) document.removeEventListener(type, sampleInput, { capture: true });
-    for (const entry of frameObserver?.takeRecords?.() || []) observeFrame(entry);
-    for (const entry of taskObserver?.takeRecords?.() || []) observeTask(entry);
-    for (const entry of inputObserver?.takeRecords?.() || []) observeInteraction(entry);
-    data.elapsed = sampleElapsed(data, time);
-    data.since = null;
-    data.inputs.length = data.activity.length = 0;
-    if (finish || data.elapsed >= data.limit) {
-        data.running = false;
-        data.switchChanged = JSON.stringify(data.initialDisabled) !== JSON.stringify(disabledPlugins(getSTContext()));
-    }
-}
-
-export function stopPluginSample() {
-    suspendPluginSample(now(), true);
-    publish();
-}
-
-export function clearPluginSample() {
-    suspendPluginSample(now(), true);
-    session.pluginSample = null;
-    publish();
 }
 
 function sceneAt(start) {
@@ -264,7 +180,7 @@ function baseline(time) {
 }
 
 // Keep ten-second totals for diagnostics. Only the latest uninterrupted burst
-// may light the orb. Never add frame, interaction and task durations together.
+// affects severity. Never add frame, interaction and task durations together.
 function evaluate(list, time, minimum, threshold, estimated = false, interaction = false) {
     if (!list.length) return { samples: [], level: 0, last: -Infinity, evidence: '' };
     const samples = list.filter(e => e.end > time - WINDOW && e.end <= time).sort((a,b) => a.end - b.end);
@@ -332,19 +248,6 @@ export function loadStats(time = now()) {
         cause: session.fallback && cause === '主线程长任务' ? '回调延迟估计' : cause };
 }
 
-export function describe(count = 180, stats) {
-    if (!monitoring()) return '监测已关闭';
-    const time = now();
-    const { level, phase, cause } = stats ?? loadStats(time);
-    if (phase) return phase + '，暂不提醒';
-    if (!level && !session.points.size) return '正在记录运行情况…';
-    const last = session.events.reduce((at, e) => e.duration ? Math.max(at, e.at + e.duration) : at, -Infinity);
-    if (level) return cause + (level === 2 ? ' · 波动明显' : ' · 持续偏高');
-    if (session.unreadAt && time - last >= count * SECOND) return '当前平稳，有较早的波动记录可查看';
-    if (time - last < count * SECOND) return Math.max(0, Math.floor((time - last) / SECOND)) + ' 秒前有波动，当前平稳';
-    return session.fallback ? '暂未发现持续波动（回调延迟估计）' : '当前运行平稳';
-}
-
 export function errorGroup(event) {
     return errorLabel(describeError(event), false);
 }
@@ -353,6 +256,14 @@ function onError(event) {
     if (session.start === null || document.hidden) return;
     try {
         const at = now();
+        if (at - session.errorWindow >= SECOND) {
+            session.errorWindow = at;
+            session.errorCount = 0;
+        }
+        if (++session.errorCount > 64) {
+            if (session.errorCount === 65) record('异常密集，已限制重复解析',at);
+            return;
+        }
         const info = describeError(event);
         const action = session.actions.at(-1);
         const nearby = action && action.at >= session.start && at - action.at <= 5000 ? action : null;
@@ -393,7 +304,8 @@ function settingsSnapshot() {
         session.disabled = next;
     }
     const css = ctx?.powerUserSettings?.custom_css;
-    if (typeof css === 'string') {
+    if (typeof css === 'string' && css !== session.lastCss) {
+        session.lastCss = css;
         const next = themeStats(css);
         if (session.theme && session.theme !== next) record('美化 CSS ' + session.theme + ' → ' + next);
         session.theme = next;
@@ -410,12 +322,17 @@ function snapshot() {
     }
     if (!chatDirty) return;
     chatDirty = false;
+    if (session.snapshot && now() - session.lastChatAt < 5000) {
+        scheduleSnapshot(false, true, 5000 - (now() - session.lastChatAt));
+        return;
+    }
+    session.lastChatAt = now();
     const prev = session.snapshot;
     const next = readChat(document.getElementById?.('chat'));
     session.snapshot = next;
     if (next) {
         session.snapshots.push({ at: now(), ...next });
-        if (session.snapshots.length > 60) session.snapshots.shift();
+        if (session.snapshots.length > 30) session.snapshots.shift();
     }
     if (!next) return;
     if (!prev || next.floors !== prev.floors || next.frames !== prev.frames || Math.abs(next.nodes - prev.nodes) >= 500) {
@@ -424,7 +341,7 @@ function snapshot() {
     }
 }
 
-function scheduleSnapshot(settings = false, chat = true) {
+function scheduleSnapshot(settings = false, chat = true, delay = 800) {
     settingsDirty ||= settings;
     chatDirty ||= chat;
     if (idle != null) {
@@ -437,7 +354,7 @@ function scheduleSnapshot(settings = false, chat = true) {
         if (globalThis.requestIdleCallback) {
             idle = requestIdleCallback(snapshot, { timeout: 2000 });
         } else snapshot();
-    }, 800);
+    }, delay);
 }
 
 function action(label) {
@@ -477,16 +394,7 @@ function tavernEvent(key, label, dryRun) {
         if (session.generation?.stream !== Infinity) return;
         session.generation.stream = now();
     }
-    if (key === 'CHAT_CHANGED') session.generation = null;
-    if (key === 'CHAT_CHANGED') callbackTrace?.changed(now());
-    const data = session.pluginSample;
-    if (data?.running && data.since != null && sampleElapsed(data, now()) < data.limit) {
-        markSampleScene(data, key);
-        const scene = key === 'CHAT_CHANGED' ? '切换聊天后'
-            : key.includes('MESSAGE') ? '聊天操作后' : label;
-        data.activity.push({ at: now(), label: scene });
-        if (data.activity.length > 40) data.activity.shift();
-    }
+    if (key === 'CHAT_CHANGED') { session.generation = null; session.lastChatAt = -Infinity; }
     action(label);
     if (!['GENERATION_STARTED','STREAM_TOKEN_RECEIVED'].includes(key)) scheduleSnapshot(key === 'THEME_UPDATED');
 }
@@ -495,26 +403,15 @@ function offerPreviousReport() {
     historyState.pending = false;
     const previous = historyState.previous;
     const open = async () => {
-        const { openDiagnosis } = await import('../modules/perf-report.js');
-        if (previous === historyState.previous && monitoring()) openDiagnosis();
+        const { offerRecovery } = await import('../modules/perf-report.js');
+        if (previous === historyState.previous && monitoring()) await offerRecovery();
     };
-    const show = () => open().catch(() => {});
-    if (!globalThis.toastr?.warning) return show();
-    try {
-        globalThis.toastr.warning('严重卡顿后至少 15 秒未收到响应。点击查看上次记录。', '瘦身管家 · 上次页面疑似卡死',
-            { onclick: show, closeButton: true, timeOut: 15000 });
-    } catch { show(); }
+    if (!document.createElement) return globalThis.toastr?.warning?.('上次页面疑似卡死，请在总控台复制诊断报告。');
+    open().catch(() => globalThis.toastr?.warning?.('上次页面疑似卡死，请在总控台复制诊断报告。'));
 }
 
 function sample() {
     const time = now();
-    const data = session.pluginSample;
-    if (data?.running && sampleElapsed(data, time) >= data.limit) suspendPluginSample(time, true);
-    if (callbackTrace) {
-        const last = Math.max(data.since, data.inputs.at(-1) ?? 0, data.activity.at(-1)?.at ?? 0,
-            session.lastGeneration?.end ?? 0);
-        callbackTrace.tick(time, !session.generation && time - last >= 5000);
-    }
     if (session.fallback) blocking(lastTick + SECOND, time - lastTick - SECOND);
     addInterval(session, lastTick, time, false);
     learn(time);
@@ -526,32 +423,17 @@ function sample() {
     }
     const enteringSevere = stats.level === 2 && session.alertLevel !== 2;
     session.alertLevel = stats.level;
-    if (stats.level && stats.latest > session.acknowledgedAt) {
-        if (time - session.lastProbe >= 5000) {
-            session.lastProbe = time;
-            scheduleSnapshot();
-        }
-        session.unreadAt = stats.latest;
-    }
     checkpoint(session, time, enteringSevere);
     if (stats.level === 2 && !historyState.unavailable) watchSevere(time);
-    else stopWatch();
+    else finishWatch(time);
     if (historyState.pending && readyAt !== null && !document.hidden) offerPreviousReport();
-    if (subscribers.size) publish(stats);
-}
-
-export function acknowledgePerformance() {
-    session.acknowledgedAt = now();
-    session.unreadAt = null;
-    publish();
 }
 
 function prune(time) {
-    if (time - session.unreadAt > RETENTION) session.unreadAt = null;
     for (const kind of Object.keys(metrics)) {
         if (session[kind].some(e => e.end <= time - WINDOW)) session[kind] = session[kind].filter(e => e.end > time - WINDOW);
     }
-    for (const kind of ['snapshots', 'actions']) {
+    for (const kind of ['snapshots', 'actions', 'incidents']) {
         const list = session[kind];
         while (list.length && time - list[0].at > RETENTION) list.shift();
     }
@@ -569,10 +451,6 @@ function pause() {
     document.removeEventListener('click', onPanelClick, { capture: true });
     window.removeEventListener('error', onError, { capture: true });
     window.removeEventListener('unhandledrejection', onError);
-    suspendPluginSample(now());
-    frameObserver = null;
-    taskObserver = null;
-    inputObserver = null;
     if (session.start !== null) session.elapsed += now() - session.start;
     session.start = null;
     clearInterval(tick);
@@ -589,8 +467,7 @@ function pause() {
     session.frames = [];
     session.interactions = [];
     session.generation = null;
-    session.snapshot = null;
-    session.lastProbe = -Infinity;
+    session.snapshot = session.lastCss = null;
 }
 
 function visibility() {
@@ -612,9 +489,6 @@ function visibility() {
                 for (const entry of list.getEntries()) handle(entry);
             });
             observer.observe(type === 'event' ? { type, durationThreshold: 48 } : { type });
-            if (type === 'long-animation-frame') frameObserver = observer;
-            if (type === 'longtask') taskObserver = observer;
-            if (type === 'event') inputObserver = observer;
             observers.push(observer);
             return true;
         } catch { observer?.disconnect(); return false; }
@@ -625,16 +499,8 @@ function visibility() {
         interactions: watch('event', observeInteraction),
     };
     session.fallback = !session.capabilities.tasks;
-    if (session.pluginSample?.running) {
-        if (!session.capabilities.interactions) session.pluginSample.inputPeak = null;
-        if (!session.capabilities.tasks) session.pluginSample.tasks = null;
-        if (session.capabilities.frames) session.pluginSample.since = session.start;
-        else suspendPluginSample(now(), true);
-    }
     tick = setInterval(sample, SECOND);
-    if (session.pluginSample?.running) resumePluginSample(session.pluginSample, getSTContext());
     scheduleSnapshot(true);
-    publish();
 }
 
 function flushHistory() {
@@ -645,18 +511,14 @@ function flushHistory() {
 export function monitor(enabled) {
     if (!enabled) {
         clearHistory();
-        removeComparison();
     }
     if (Boolean(enabled) === monitoring()) return;
     if (!enabled) {
         stop();
         stop = null;
         Object.assign(session, newSession());
-        publish();
         return;
     }
-    const first = loadComparison();
-    session.comparison = first ? { first, saved: true } : null;
     startHistory();
     const ctx = getSTContext();
     const bus = ctx?.eventSource;
@@ -666,7 +528,6 @@ export function monitor(enabled) {
     const detach = typeof bus?.off === 'function' ? bus.off : bus?.removeListener;
     const listeners = [];
     stop = () => {
-        suspendPluginSample(now(), true);
         pause();
         window.removeEventListener('pagehide', flushHistory);
         document.removeEventListener('visibilitychange', visibility);

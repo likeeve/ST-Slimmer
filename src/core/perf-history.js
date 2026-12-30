@@ -55,6 +55,10 @@ function summary(data) {
         '以下为上次页面的近期记录，后面的运行情况和配置属于本次页面。',
     ];
     const gen = data.generation || data.lastGeneration;
+    // 高频异常可能在同一轮严重卡顿结束前挤掉时间线里的首次橙标。
+    if (data.alertLevel === 2 && !data.events.some(e => e.label.startsWith('橙标 · '))) {
+        lines.push('橙标 · 保存时仍处于严重卡顿状态');
+    }
     if (gen) lines.push((gen.end == null ? '生成中' : '最近一次生成') +
         ' · ≥50 ms 波动 ' + gen.count + ' 次，最长 ' + Math.round(gen.max) + ' ms');
     for (const s of data.snapshots.slice(-2)) {
@@ -65,6 +69,7 @@ function summary(data) {
         ...data.events.filter(e => e.duration).slice(-12),
         ...data.events.filter(e => /^(黄标|橙标) · /.test(e.label)).slice(-3),
         ...data.actions.slice(-8),
+        ...(data.incidents || []).slice(-3),
     ].sort((a, b) => a.at - b.at);
     for (const e of events) {
         lines.push(clock(e.at) + '　' + e.label + (e.duration ? ' ' + Math.round(e.duration) + ' ms' : ''));
@@ -76,11 +81,24 @@ function summary(data) {
 }
 
 export function checkpoint(data, time, flush = false) {
-    if (!dirty || historyState.unavailable || (!flush && time - savedAt < 5000)) return;
+    if (!dirty || historyState.unavailable || (!flush && time - savedAt < 10000)) return;
     dirty = false;
     try {
-        const raw = JSON.stringify(summary(data));
-        if (raw.length > limit) throw new Error('Snapshot too large');
+        const lines = summary(data).map(line => JSON.stringify(line.slice(0, 360)));
+        // Count escaped UTF-16 units, commas and brackets once. Keep the header
+        // and latest severe marker first, then fill from the newest records.
+        let remaining = limit - 1;
+        const keep = new Set();
+        const take = i => {
+            if (i < 0 || keep.has(i) || lines[i].length + 1 > remaining) return;
+            remaining -= lines[i].length + 1;
+            keep.add(i);
+        };
+        take(0);
+        take(1);
+        take(lines.findLastIndex(line => line.includes('橙标 · ')));
+        for (let i = lines.length - 1; i >= 2; i--) take(i);
+        const raw = '[' + lines.filter((_, i) => keep.has(i)).join(',') + ']';
         globalThis.sessionStorage.setItem(key, raw);
         savedAt = time;
     } catch { historyState.unavailable = true; }

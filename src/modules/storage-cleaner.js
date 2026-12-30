@@ -1,8 +1,7 @@
 /**
  * 深度存储瘦身与残留清理中心 (Storage & Orphan Cleaner)
- * 完全基于 SillyTavern 官方 release 真实接口与 JS 源码静态归属反查构建：
- * 1. ⚙️ settings.json 僵尸配置瘦身：清理已删角色的 tag_map / 空标签 / charLore / 正则白名单 / QR 角色绑定 / 已删人设描述 / 本管家内已删角色配置 / 经源码反查无任何已装插件认领的卸载残留配置；
- * 2. 🌐 浏览器缓存瘦身 (localStorage & IndexedDB)：可视化展示站点 5MB 配额占用，区分「安全无损探测缓存」「源码反查无归属的疑似卸载插件残留（含脱敏预览+默认加锁）」与「在用插件存储占用排行」；
+ * 1. 设置档失效关联检查；
+ * 2. 浏览器存储占用及可重建缓存清理；
  * 3. 🧹 备份与孤立文件 (对接官方 /api/data-maid + /api/vector/purge-all)；
  * 4. ⚡ 快捷回复 (Quick Replies) 批量清理与同名系列查重；
  * 5. 🖼️ 闲置背景图 (/api/backgrounds/all + /delete) 批量清理。
@@ -42,15 +41,10 @@ import {
     renderMultiDeleteView,
 } from '../core/ui-modal.js';
 import {
-    CORE_EXTENSION_SETTING_KEYS,
-    KNOWN_PLUGIN_KEY_ALIASES,
     SYSTEM_PROTECTED_IDB_RE,
     createPluginStorageOwnershipMatcher,
-    deleteIndexedDbDatabase,
-    normPluginKey,
     scanAllInstalledExtensions,
-    scanInstalledPluginStorageOwnership,
-} from './plugin-doctor.js';
+} from '../core/plugin-scan.js';
 import { fetchAllChatCompletionPresets } from './preset-manager.js';
 
 const WORLD_INFO_MODULE = '../../../../../world-info.js';
@@ -58,12 +52,6 @@ const QUICK_REPLY_MODULE = '../../../../quick-reply/index.js';
 const QUICK_REPLY_SET_MODULE = '../../../../quick-reply/src/QuickReplySet.js';
 const BACKGROUNDS_MODULE = '../../../../../backgrounds.js';
 
-// 本插件自身的 extension_settings 键始终受核心白名单保护（内部死角色子项由专项条目精细清理）
-const PROTECTED_SETTING_ROOT_KEYS = new Set([
-    ...CORE_EXTENSION_SETTING_KEYS,
-    EXTENSION_ID,
-    EXTENSION_ID.toLowerCase(),
-]);
 
 // 单次打开清理面板期间的子页扫描缓存（切换子标签免重复扫盘；关闭清理视图时自动清空，绝不跨次残留旧状态）
 let storageTabCache = new Map();
@@ -81,17 +69,6 @@ function createRescanToolbarRow(onRescan) {
     return row;
 }
 
-function summarizeSettingObjectPreview(val) {
-    if (val === null || val === undefined) return '空值';
-    if (Array.isArray(val)) return `数组 (${val.length} 项)`;
-    if (typeof val === 'object') {
-        const keys = Object.keys(val);
-        if (!keys.length) return '空对象 {}';
-        const sample = keys.slice(0, 5).join(', ');
-        return `包含字段：{ ${sample}${keys.length > 5 ? ` …共${keys.length}项` : ''} }`;
-    }
-    return sanitizeStorageValuePreview('', String(val));
-}
 
 const SENSITIVE_KEY_NAME_RE = /(?:api[_-]?key|secret|token|password|passwd|authorization|bearer|cookie|credential)/i;
 const SENSITIVE_VALUE_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{28,}|eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})\b/g;
@@ -137,85 +114,21 @@ async function scanSettingsBloat({ onProgress = null, shouldAbort = null } = {})
     }
     const isValidTagOwner = (key) => validAvatars.has(key) || validGroupIds.has(String(key));
 
-    onProgress?.(15, 100, '读取人设、扩展与预设索引…');
+    onProgress?.(15, 100, '读取人设与预设索引…');
     // 读取真实存在的人设头像文件、已装扩展清单（优先零请求走内存 extensions.js）、对话预设名单
-    const [userAvatarsRes, extReport, presetsRes, wiMod] = await Promise.all([
+    const [userAvatarsRes, presetsRes, wiMod] = await Promise.all([
         apiPost('/api/avatars/get', {}).catch(() => null),
-        scanAllInstalledExtensions({ shouldAbort }).catch(() => null),
         fetchAllChatCompletionPresets().catch(() => ({ list: [] })),
         safeImport(WORLD_INFO_MODULE),
     ]);
     if (shouldAbort?.()) return [];
 
-    const installedExts = Array.isArray(extReport?.extensions) ? extReport.extensions : [];
     const validPersonaAvatars = Array.isArray(userAvatarsRes) && userAvatarsRes.length > 0
         ? new Set(userAvatarsRes)
         : null;
     const presetNames = new Set((presetsRes?.list || []).map(p => p.name));
 
-    const installedExtExactKeys = new Set(PROTECTED_SETTING_ROOT_KEYS);
-    const installedExtNorms = new Set();
-    for (const k of PROTECTED_SETTING_ROOT_KEYS) installedExtNorms.add(normPluginKey(k));
-
-    // 从页面当前实际挂载的扩展脚本标签兜底补充活跃扩展目录名
-    if (typeof document !== 'undefined') {
-        document.querySelectorAll('script[src*="/extensions/"], link[href*="/extensions/"]').forEach((el) => {
-            const url = el.getAttribute('src') || el.getAttribute('href') || '';
-            const m = url.match(/\/extensions\/(?:third-party\/)?([^/?#]+)/i);
-            if (m?.[1]) {
-                const decoded = safeDecodeURIComponent(m[1]);
-                const nk = normPluginKey(decoded);
-                installedExtNorms.add(nk);
-                installedExtNorms.add(normPluginKey(decoded.replace(/^(sillytavern|st)-/i, '')));
-                for (const alias of KNOWN_PLUGIN_KEY_ALIASES[nk] || []) installedExtNorms.add(normPluginKey(alias));
-            }
-        });
-    }
-    if (globalThis.TavernHelper) installedExtNorms.add('tavernhelper');
-
-    for (const ext of installedExts) {
-        const nkSlug = normPluginKey(ext.folderSlug);
-        const nkStripped = normPluginKey(ext.folderSlug.replace(/^(sillytavern|st)-/i, ''));
-        installedExtNorms.add(normPluginKey(ext.rawName));
-        installedExtNorms.add(nkSlug);
-        installedExtNorms.add(nkStripped);
-        if (ext.displayName) installedExtNorms.add(normPluginKey(ext.displayName));
-        for (const alias of KNOWN_PLUGIN_KEY_ALIASES[nkSlug] || []) installedExtNorms.add(normPluginKey(alias));
-        for (const alias of KNOWN_PLUGIN_KEY_ALIASES[nkStripped] || []) installedExtNorms.add(normPluginKey(alias));
-    }
-
-    // 仅当 extension_settings 中确实存在目录名/显示名/别名均未命中的未知键时，才触发已装插件 JS 源码静态反查（含已禁用插件！）
-    const extSettingsObj = ctx?.extensionSettings;
-    if (installedExts.length > 0 && extSettingsObj && typeof extSettingsObj === 'object') {
-        const hasUnmatchedKey = Object.keys(extSettingsObj).some((key) => {
-            if (!key || installedExtExactKeys.has(key)) return false;
-            const nk = normPluginKey(key);
-            const stripped = normPluginKey(key.replace(/^(sillytavern|st)[-_]/i, ''));
-            return Boolean(nk && !installedExtNorms.has(nk) && (!stripped || !installedExtNorms.has(stripped)));
-        });
-        if (hasUnmatchedKey) {
-            const ownershipMap = await scanInstalledPluginStorageOwnership(installedExts, {
-                concurrency: 4,
-                shouldAbort,
-                onProgress: (done, total) => {
-                    const pct = 30 + (total > 0 ? Math.round((done / total) * 45) : 45);
-                    onProgress?.(pct, 100, `反查插件源码归属 (${done}/${total})…`);
-                },
-            }).catch(() => null);
-            if (shouldAbort?.()) return [];
-            if (ownershipMap) {
-                for (const [, own] of ownershipMap) {
-                    for (const sk of own.settingsKeys || []) {
-                        installedExtExactKeys.add(sk);
-                        const nsk = normPluginKey(sk);
-                        if (nsk) installedExtNorms.add(nsk);
-                    }
-                }
-            }
-        }
-    }
-
-    onProgress?.(82, 100, '比对僵尸外键与未知扩展配置…');
+    onProgress?.(82, 100, '比对失效关联…');
     const yieldIfNeeded = createFrameYielder(12);
     const items = [];
 
@@ -385,34 +298,6 @@ async function scanSettingsBloat({ onProgress = null, shouldAbort = null } = {})
             }
         }
 
-        // F. 疑似已卸载第三方插件遗留配置（已通过全部现存及已关闭插件的 JS 源码反查排除在用键，仍默认上锁附带结构预览防误删）
-        if (installedExts.length > 0) {
-            for (const [key, val] of Object.entries(extSettings)) {
-                if (shouldAbort?.()) return [];
-                await yieldIfNeeded();
-                if (!key || installedExtExactKeys.has(key)) continue;
-                const nk = normPluginKey(key);
-                const stripped = normPluginKey(key.replace(/^(sillytavern|st)[-_]/i, ''));
-                if (!nk || installedExtNorms.has(nk) || (stripped && installedExtNorms.has(stripped))) continue;
-                const bytes = byteLength(JSON.stringify(val));
-                if (bytes < 64) continue;
-                const preview = summarizeSettingObjectPreview(val);
-                items.push({
-                    id: `orphan_ext_${key}`,
-                    name: `疑似已卸载插件残留配置：${key}`,
-                    sub: `当前已装插件都没用到它（可能是以前卸载插件留下的） · ${preview} · 默认上锁保护`,
-                    badges: [
-                        { text: '无插件认领 · 默认加锁', type: 'warn' },
-                    ],
-                    inUse: true,
-                    bytes,
-                    sizeBytes: bytes,
-                    apply: () => {
-                        delete extSettings[key];
-                    },
-                });
-            }
-        }
     }
 
     // G. power_user.persona_descriptions / personas 中头像文件已彻底不存在的孤立人设（排除当前人设与默认人设）
@@ -464,14 +349,14 @@ async function renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanu
 
     const persistSettingsSnap = (list) => {
         const serializable = (Array.isArray(list) ? list : []).map(({ apply, ...rest }) => rest);
-        writeScanSnapshot('storage_settings_v1', { items: serializable }).catch(() => {});
+        writeScanSnapshot('storage_settings_v2', { items: serializable }).catch(() => {});
     };
 
     const renderScanned = (items) => {
         if (!hostEl.isConnected) return;
         const rescanRow = createRescanToolbarRow(() => {
             storageTabCache.delete('settings');
-            deleteScanSnapshot('storage_settings_v1');
+            deleteScanSnapshot('storage_settings_v2');
             renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
         });
         renderMultiDeleteView(hostEl, footerEl, {
@@ -507,7 +392,7 @@ async function renderSettingsSlimTab(hostEl, footerEl, { onClose, registerCleanu
             renderScanned(storageTabCache.get('settings'));
             return;
         }
-        const snap = await readScanSnapshot('storage_settings_v1');
+        const snap = await readScanSnapshot('storage_settings_v2');
         if (!hostEl.isConnected) return;
         if (Array.isArray(snap?.data?.items)) {
             storageTabCache.set('settings', snap.data.items);
@@ -1203,7 +1088,7 @@ async function renderBackgroundsTab(hostEl, footerEl, { onClose, registerCleanup
 }
 
 // ============================================================================
-// 5. 浏览器本地存储 (localStorage & IndexedDB) 配额分析与卸载插件残留清理
+// 5. 浏览器本地存储配额分析与缓存清理，插件关联及未知数据只读
 // ============================================================================
 
 // SillyTavern AccountStorage.js 原生偏好键与基础鉴权/国际化键（系统锁定，绝不允许误删）
@@ -1233,7 +1118,6 @@ const CORE_PROTECTED_LS_PATTERNS = [
 // 100% 无损可随时自动重建的纯临时缓存键（可直接勾选清理）
 const SAFE_EPHEMERAL_LS_DESC = new Map([
     ['st_slimmer_url_hash_cache_v2', '瘦身管家 · 外链图床/字体连通性探测哈希缓存（清理无损，下次外链体检按需重测）'],
-    ['st_slimmer_ext_caps_v1', '瘦身管家 · 已装插件功能特征指纹缓存（清理无损，按需增量重建）'],
     ['st_slimmer_theme_url_cache_v1', '瘦身管家 · 旧版 v1 外链探测缓存遗留（可安全清理）'],
     ['StoryStringValidationCache', '酒馆原生 · 模板字符串校验临时缓存（清理无损，自动重建）'],
     ['extension_update_nag', '酒馆原生 · 扩展更新提醒时间戳缓存（清理无损）'],
@@ -1246,24 +1130,15 @@ function isCoreProtectedLocalStorageKey(key) {
 }
 
 /**
- * 扫描浏览器当前域名下的 localStorage 与 IndexedDB，结合全部现存插件（含已禁用插件）JS 源码反查精确判定归属
+ * 扫描浏览器当前域名下的 localStorage 与 IndexedDB，关联信息只用于展示
  */
 async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null } = {}) {
     onProgress?.(5, 100, '读取已装扩展清单…');
     const extReport = await scanAllInstalledExtensions({ shouldAbort }).catch(() => ({ extensions: [] }));
     if (shouldAbort?.()) return { items: [], totalLsBytes: 0, idbCount: 0, idbSupported: false };
     const installedExts = Array.isArray(extReport?.extensions) ? extReport.extensions : [];
-    const ownershipMap = await scanInstalledPluginStorageOwnership(installedExts, {
-        concurrency: 4,
-        shouldAbort,
-        onProgress: (done, total) => {
-            const pct = 15 + (total > 0 ? Math.round((done / total) * 55) : 55);
-            onProgress?.(pct, 100, `反查插件存储归属 (${done}/${total})…`);
-        },
-    }).catch(() => new Map());
-    if (shouldAbort?.()) return { items: [], totalLsBytes: 0, idbCount: 0, idbSupported: false };
 
-    const { matchLsOwner: rawMatchLs, matchIdbOwner: rawMatchIdb } = createPluginStorageOwnershipMatcher(installedExts, ownershipMap);
+    const { matchLsOwner: rawMatchLs, matchIdbOwner: rawMatchIdb } = createPluginStorageOwnershipMatcher(installedExts);
     const matchLsOwner = (key) => rawMatchLs(key, { includeRuntimeFallback: true });
     const matchIdbOwner = (dbName) => rawMatchIdb(dbName, { includeRuntimeFallback: true });
 
@@ -1311,8 +1186,7 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                         sub: '酒馆原生偏好或基础会话状态（系统锁定保护）',
                         badges: [{ text: '酒馆核心 · 系统锁定', type: 'good' }],
                         inUse: true,
-                        systemLocked: true,
-                        filterGroup: 'active',
+                        filterGroup: 'active', systemLocked: true,
                         bytes,
                         sizeBytes: bytes,
                     });
@@ -1325,7 +1199,7 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                 if (owner) {
                     const selfHint = key === 'st_slimmer_asset_baselines_v1'
                         ? '导入美化/正则原始 CSS 基线指纹（保留可辅助后续同源合并识别手改项）'
-                        : `归属插件存储（默认加锁保护） · 预览：${preview}`;
+                        : `可能关联插件，仅供查看 · 预览：${preview}`;
                     items.push({
                         id: `ls:${key}`,
                         kind: 'ls',
@@ -1333,13 +1207,12 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                         name: `[localStorage] ${key}`,
                         sub: selfHint,
                         badges: [
-                            { text: `归属：${owner.displayName}${owner.isDisabled ? ' (已关闭)' : ''}`, type: owner.isDisabled ? 'warn' : 'good' },
+                            { text: `可能关联：${owner.displayName}${owner.isDisabled ? ' (已关闭)' : ''}`, type: owner.isDisabled ? 'warn' : 'good' },
                         ],
                         inUse: true,
-                        filterGroup: 'active',
+                        filterGroup: 'active', systemLocked: true,
                         bytes,
                         sizeBytes: bytes,
-                        remove: async () => { ls.removeItem(key); return { ok: true }; },
                     });
                 } else {
                     items.push({
@@ -1347,15 +1220,14 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                         kind: 'ls',
                         rawKey: key,
                         name: `[localStorage] ${key}`,
-                        sub: `当前已装插件都没用到它 · 预览：${preview}`,
+                        sub: `无法确认归属，仅供查看 · 预览：${preview}`,
                         badges: [
-                            { text: '疑似卸载残留 · 默认加锁', type: 'warn' },
+                            { text: '归属未知 · 只读', type: 'warn' },
                         ],
                         inUse: true,
-                        filterGroup: 'orphan',
+                        filterGroup: 'orphan', systemLocked: true,
                         bytes,
                         sizeBytes: bytes,
-                        remove: async () => { ls.removeItem(key); return { ok: true }; },
                     });
                 }
             }
@@ -1407,8 +1279,7 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                             : '系统/核心共享数据库（系统锁定保护）',
                         badges: [{ text: '共享数据库 · 系统锁定', type: 'good' }, { text: `v${db.version || 1}` }],
                         inUse: true,
-                        systemLocked: true,
-                        filterGroup: 'active',
+                        filterGroup: 'active', systemLocked: true,
                         bytes: 0,
                     });
                     continue;
@@ -1421,15 +1292,14 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                         kind: 'idb',
                         rawKey: dbName,
                         name: `[IndexedDB] ${dbName}`,
-                        sub: `已安装扩展专属 IndexedDB 数据库（默认加锁保护）`,
+                        sub: `疑似关联 IndexedDB 数据库（只读）`,
                         badges: [
-                            { text: `归属：${owner.displayName}${owner.isDisabled ? ' (已关闭)' : ''}`, type: owner.isDisabled ? 'warn' : 'good' },
+                            { text: `可能关联：${owner.displayName}${owner.isDisabled ? ' (已关闭)' : ''}`, type: owner.isDisabled ? 'warn' : 'good' },
                             { text: `IndexedDB v${db.version || 1}` },
                         ],
                         inUse: true,
-                        filterGroup: 'active',
+                        filterGroup: 'active', systemLocked: true,
                         bytes: 0,
-                        remove: () => deleteIndexedDbDatabase(dbName),
                     });
                 } else {
                     items.push({
@@ -1437,15 +1307,14 @@ async function scanBrowserStorageItems({ onProgress = null, shouldAbort = null }
                         kind: 'idb',
                         rawKey: dbName,
                         name: `[IndexedDB] ${dbName}`,
-                        sub: '当前已装插件都没用到这个独立数据库（确认以前卸载过对应插件后再解锁删除）',
+                        sub: '数据库归属未知，仅供查看',
                         badges: [
-                            { text: '疑似卸载残留库 · 默认加锁', type: 'warn' },
+                            { text: '归属未知库 · 只读', type: 'warn' },
                             { text: `IndexedDB v${db.version || 1}` },
                         ],
                         inUse: true,
-                        filterGroup: 'orphan',
+                        filterGroup: 'orphan', systemLocked: true,
                         bytes: 0,
-                        remove: () => deleteIndexedDbDatabase(dbName),
                     });
                 }
             }
@@ -1469,7 +1338,7 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
 
     const persistBrowserSnap = (res) => {
         const serializableItems = (res.items || []).map(({ remove, ...rest }) => rest);
-        writeScanSnapshot('storage_browser_v1', {
+        writeScanSnapshot('storage_browser_v2', {
             items: serializableItems,
             totalLsBytes: res.totalLsBytes || 0,
             idbCount: res.idbCount || 0,
@@ -1501,18 +1370,14 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
                     ...it,
                     bytes: liveBytes,
                     sizeBytes: liveBytes,
-                    ...(it.systemLocked ? {} : { remove: async () => { ls?.removeItem?.(it.rawKey); return { ok: true }; } }),
+                    ...(!SAFE_EPHEMERAL_LS_DESC.has(it.rawKey) ? {systemLocked:true} : { remove: async () => { ls?.removeItem?.(it.rawKey); return { ok: true }; } }),
                 });
             } else if (it.kind === 'idb') {
                 if (liveDbNames && !liveDbNames.has(it.rawKey)) continue;
                 liveIdbCount++;
                 liveItems.push({
                     ...it,
-                    ...(it.systemLocked ? {} : {
-                        remove: it.rawKey === SCAN_CACHE_DB_NAME
-                            ? () => clearAllScanSnapshots()
-                            : () => deleteIndexedDbDatabase(it.rawKey),
-                    }),
+                    ...(it.rawKey === SCAN_CACHE_DB_NAME ? {remove: () => clearAllScanSnapshots()} : {systemLocked:true}),
                 });
             }
         }
@@ -1550,7 +1415,7 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
         rescanBtn.innerHTML = '<i class="fa-solid fa-arrows-rotate"></i><span>重扫</span>';
         rescanBtn.onclick = () => {
             storageTabCache.delete('browser');
-            deleteScanSnapshot('storage_browser_v1');
+            deleteScanSnapshot('storage_browser_v2');
             renderBrowserStorageTab(hostEl, footerEl, { onClose, registerCleanup, forceScan: true });
         };
         quotaCard.querySelector('.sts-row .sts-row')?.appendChild(rescanBtn);
@@ -1564,7 +1429,7 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
             filters: [
                 { value: 'all', label: `全部 (${items.length})` },
                 { value: 'safe', label: `安全缓存 (${safeCount})` },
-                { value: 'orphan', label: `疑似卸载残留 (${orphanCount})` },
+                { value: 'orphan', label: `归属未知 (${orphanCount})` },
                 { value: 'active', label: `在用/核心 (${activeCount})` },
             ],
             items,
@@ -1625,7 +1490,7 @@ async function renderBrowserStorageTab(hostEl, footerEl, { onClose, registerClea
             renderScanned(synced);
             return;
         }
-        const snap = await readScanSnapshot('storage_browser_v1');
+        const snap = await readScanSnapshot('storage_browser_v2');
         if (!hostEl.isConnected) return;
         if (Array.isArray(snap?.data?.items)) {
             const synced = await reattachBrowserItemRemovers(snap.data);
@@ -1684,8 +1549,8 @@ export async function renderStorageCleanerView(bodyEl, footerEl, { initialSubTab
     navBar.style.cssText = 'margin-bottom:0;flex:1 1 auto;';
 
     const STORAGE_HELP_BY_TAB = {
-        settings: '清理已删角色或旧插件留在酒馆设置里的残留记录。标绿色的确定性残留可安全清理；疑似旧插件数据默认加锁。',
-        browser: 'localStorage 配额上限约 5MB，满额会导致无法保存设置。安全缓存删除后会自动重建；在用与疑似残留项默认加锁。',
+        settings: '检查已删除角色等失效关联。插件配置请前往插件管理。',
+        browser: 'localStorage 配额上限约 5MB，满额会导致无法保存设置。安全缓存删除后会自动重建；插件关联及未知数据仅供查看。',
         maid: '清理历史自动快照与失效缩略图（不影响当前聊天）。未登记图片与遗留旧聊天默认加锁保护。',
         qr: '正在挂载或被子菜单调用的快捷回复已自动加锁，闲置项可勾选清理。',
         backgrounds: '当前使用中的背景图已自动加锁。',

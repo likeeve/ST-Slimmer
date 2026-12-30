@@ -53,7 +53,7 @@ export async function commitCheck(ctx, previous, next, expected, timeout, discar
     const owner = settings?.[EXTENSION_ID];
     const actual = settings?.disabledExtensions;
     if (saving || !owner || (owner.groupCheck ?? null) !== previous || !sameSwitches(actual, expected)) {
-        throw Error('插件开关或排查进度已变，请重新打开插件体检。');
+        throw Error('插件开关或排查进度已变，请重新打开插件管理。');
     }
     if (discardInvalid && (next || !previous || validBackup(previous))) throw Error('只能清除无法读取的排查记录。');
     if (!discardInvalid && (next ? !validCheck(next) || (previous && !validCheck(previous)) : !validBackup(previous))) {
@@ -71,23 +71,31 @@ export async function commitCheck(ctx, previous, next, expected, timeout, discar
     }
     const target = discardInvalid ? [...actual] : next ? targetSwitches(next) : restoreSwitches(previous, actual);
     saving = true;
+    let confirmed = false;
     try {
         settings.disabledExtensions = [...target];
         if (next) owner.groupCheck = next;
         else delete owner.groupCheck;
         await saveConfirmed(ctx, timeout);
+        confirmed = true;
         if ((owner.groupCheck ?? null) !== next || !sameSwitches(settings.disabledExtensions, target) ||
             settings[EXTENSION_ID] !== owner) {
             reloadNeeded = true;
-            throw Error('保存时开关或进度有变化。请手动刷新，再打开插件体检核对。');
+            throw Error('保存时开关或进度有变化。请手动刷新，再打开插件管理核对。');
         }
         reloadNeeded = true;
     } catch (error) {
-        if (sameSwitches(settings.disabledExtensions, target) && (owner.groupCheck ?? null) === next) {
+        if (!confirmed && settings[EXTENSION_ID] === owner && sameSwitches(settings.disabledExtensions, target) && (owner.groupCheck ?? null) === next) {
             settings.disabledExtensions = actual;
             if (previous) owner.groupCheck = previous;
             else delete owner.groupCheck;
-        } else reloadNeeded = true;
+        } else {
+            // 恢复失败且开关并发变动时，保留备份，不能覆盖别人写入的新进度。
+            if (!confirmed && !next && previous && settings[EXTENSION_ID] === owner && owner.groupCheck == null) {
+                owner.groupCheck = previous;
+            }
+            reloadNeeded = true;
+        }
         throw error;
     } finally { saving = false; }
 }

@@ -37,7 +37,9 @@ export const DEFAULT_SETTINGS = {
     // 跟手按钮与 QR 快捷按钮显示配置
     showQrBarButtons: true,
     performanceEnabled: true,
-    showPerfOrb: false,
+    showPerfOrb: true,
+    pluginLocks: [],
+    pluginGroups: [],
     perfOrbPos: { left: 0.9, top: 0.65 },
     showPresetMicroBtn: true,
     showWorldMicroBtn: true,
@@ -78,7 +80,24 @@ export const DEFAULT_SETTINGS = {
 };
 
 /** 指南内容有重大更新时递增，可让老用户也再看到一次 */
-export const GUIDE_VERSION = 2;
+export const GUIDE_VERSION = 4;
+
+// 仅 1.2.12 迁移一次。指南改版和日常版本更新都不应再次覆盖用户偏好。
+const SETTINGS_RESET_VERSION = 1;
+
+export function initializeSettings() {
+    const settings = getSettings();
+    if (settings.settingsResetVersion >= SETTINGS_RESET_VERSION) return;
+
+    // 这两份记录用于撤销已经写入酒馆的改动，重置偏好时不能丢失。
+    const defaults = structuredClone(DEFAULT_SETTINGS);
+    for (const key of ['groupCheck', 'tuningUndo']) {
+        if (settings[key]) defaults[key] = settings[key];
+    }
+    for (const key of Object.keys(settings)) delete settings[key];
+    Object.assign(settings, defaults, { settingsResetVersion: SETTINGS_RESET_VERSION });
+    saveSettings();
+}
 
 /** 是否需要在本次载入时自动弹出使用指南（置于轻量 settings 层，避免启动期静态拉入 guide/ui-modal） */
 export function shouldAutoShowGuide() {
@@ -118,7 +137,7 @@ export function getSettings() {
     const extSettings = ctx?.extensionSettings;
     if (extSettings) {
         let current = extSettings[EXTENSION_ID];
-        if (!current || typeof current !== 'object') {
+        if (!current || typeof current !== 'object' || Array.isArray(current)) {
             current = extSettings[EXTENSION_ID] = structuredClone(DEFAULT_SETTINGS);
             mergedRefs.add(current);
         } else if (!mergedRefs.has(current)) {
@@ -151,7 +170,7 @@ export function getSettings() {
  */
 export function saveSettings() {
     const ctx = getSTContext();
-    if (typeof ctx?.saveSettingsDebounced === 'function') {
+    if (ctx?.extensionSettings && typeof ctx.saveSettingsDebounced === 'function') {
         ctx.saveSettingsDebounced();
         return;
     }

@@ -4,6 +4,11 @@ import { writeScanSnapshot } from './scan-store.js';
 // suggests suspension of the whole device, not a blocked page.
 let token, timer, lastBeat, lastCheck, challenged;
 self.onmessage = ({ data }) => {
+    if (data === 'finish') {
+        clearInterval(timer);
+        self.postMessage('done');
+        return;
+    }
     lastBeat = lastCheck = Date.now();
     challenged = false;
     if (timer) return;

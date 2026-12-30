@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { acknowledgePerformance, addInterval, newSession, session, series, loadStats, monitor, errorGroup, markAppReady } from '../src/core/performance.js';
-import { mountPerformance, syncOrb } from '../src/modules/perf-view.js';
+import { addInterval, newSession, session, loadStats, monitor, errorGroup, markAppReady } from '../src/core/performance.js';
+import { syncOrb } from '../src/modules/perf-view.js';
 import { getSettings } from '../src/core/settings.js';
 import { environment, incidentLines, configuration, runtimeSections, scripts, extensions } from '../src/modules/perf-report.js';
 
@@ -14,7 +14,7 @@ test('long tasks span real seconds and preserve missing intervals', () => {
     addInterval(data, 10000, 11000, false);
     assert.equal(data.points.has(6), false);
     addInterval(data, 11000, 999000, false);
-    assert.equal(data.points.size, 180);
+    assert.equal(data.points.size, 12);
 });
 
 test('grouping reports only known error fields', () => {
@@ -35,7 +35,7 @@ test('snapshots expose counts, scope switches and selected fields', () => {
         {type:'folder', enabled:true, scripts:[{enabled:true},{enabled:false}]},
         {type:'script', enabled:true, name:'secret'},
     ] };
-    assert.equal(scripts(ctx, helper)[0], '全局开关 开，条目及文件夹已开启 2 项');
+    assert.equal(scripts(ctx, helper)[0], '全局开关 开，条目及文件夹已开启 2 项 · secret');
     assert.deepEqual(extensions(ctx,{extensionNames:['regex','third-party/example','third-party/noversion'],getExtensionManifest:n=>n.endsWith('example')?({version:'1.0'}):{}}), ['example 1.0 · 停用', 'noversion · 启用']);
     assert.doesNotThrow(() => configuration(null, ''));
 });
@@ -77,7 +77,7 @@ test('lifecycle, generation, visibility, bounded errors, teardown and restart', 
         time += 4000;
         assert.equal(loadStats().state, '平稳');
         assert.equal(loadStats().count, 0);
-        assert.ok(series(10).some(n => n > 0));
+        assert.ok([...session.points.values()].some(n => n > 0));
         const task = (duration, step = 1000) => {
             time += step;
             observe(time - duration, duration);
@@ -100,7 +100,7 @@ test('lifecycle, generation, visibility, bounded errors, teardown and restart', 
         assert.equal(task(250), 0);
         assert.equal(task(250), 1);
         tick();
-        assert.match(runtimeSections()['近期运行情况'].join(' '), /最近提醒.*黄标 · 主线程长任务 · 3 次，跨度 2000 ms，超额 600 ms/);
+        assert.match(runtimeSections()['近期运行情况'].join(' '), /最近异常时段.*黄标 · 主线程长任务 · 3 次，跨度 2000 ms，超额 600 ms/);
         assert.equal(task(50), 1);
         assert.equal(loadStats().seconds, 3);
         assert.equal(loadStats().total, 800);
@@ -130,7 +130,7 @@ test('lifecycle, generation, visibility, bounded errors, teardown and restart', 
         doc.dispatchEvent(new Event('visibilitychange'));
         time += 1000;
         tick();
-        assert.equal(series(6)[0],null);
+        assert.equal(session.points.has(Math.floor(time/1000)-5),false);
         bus.emit('CHAT_CHANGED');
         time += 250;
         win.dispatchEvent(Object.assign(new Event('unhandledrejection'), {
@@ -141,6 +141,9 @@ test('lifecycle, generation, visibility, bounded errors, teardown and restart', 
         assert.match(diagnostic, /聊天已切换/);
         assert.doesNotMatch(diagnostic, /secret/);
         for (let i=1;i<=125;i++) win.dispatchEvent(Object.assign(new Event('error'),{lineno:i,message:'secret'}));
+        assert.ok(session.events.some(e=>e.label.includes('限制重复解析')));
+        time += 1001;
+        for (let i=70;i<=125;i++) win.dispatchEvent(Object.assign(new Event('error'),{lineno:i}));
         win.dispatchEvent(Object.assign(new Event('error'),{lineno:125}));
         assert.equal(session.errors.size,20);
         assert.equal([...session.errors.values()].at(-1).count,2);
@@ -220,7 +223,7 @@ test('orb keeps drag offset, relative position, and visible bounds', t => {
         delete globalThis.window;
         delete globalThis.document;
     });
-    settings.showPerfOrb = true;
+    assert.equal(settings.showPerfOrb, true);
     syncOrb();
     assert.deepEqual(orb.style, { left:'360px', top:'520px' });
     const pointer = (clientX, clientY) => ({clientX, clientY, isPrimary:true, button:0, pointerId:1, type:'pointerup'});
@@ -266,7 +269,7 @@ test('incident evidence merges overlapping signals and limits nearby context', (
     assert.match(rows[3], /20 楼/);
 });
 
-test('independent observers, scene baseline, recovery, acknowledgement and cleanup', async t => {
+test('independent observers, scene baseline, recovery and cleanup', async t => {
     const perf = await import('../src/core/performance.js?metrics');
     let time = 0, tick;
     const handlers = new Map();
@@ -309,7 +312,6 @@ test('independent observers, scene baseline, recovery, acknowledgement and clean
             assert.equal(perf.loadStats().level, 0, 'separate mobile UI bursts should not turn yellow');
             tick();
         }
-        assert.equal(perf.session.unreadAt, null);
         assert.equal(perf.session.frames.length, 9);
         time += 11000;
         for (let id = 1; id <= 4; id++) {
@@ -339,11 +341,8 @@ test('independent observers, scene baseline, recovery, acknowledgement and clean
         tick();
         assert.equal(perf.loadStats().cause, '长动画帧');
         assert.match(perf.session.events.at(-1).label, /橙标 · 长动画帧 · 单次 920 ms/);
-        assert.equal(perf.session.unreadAt, time);
-        perf.acknowledgePerformance();
         time += 1000;
         tick();
-        assert.equal(perf.session.unreadAt, null);
         doc.hidden = true;
         doc.dispatchEvent(new Event('visibilitychange'));
         assert.equal(handlers.size, 0);
@@ -357,59 +356,19 @@ test('independent observers, scene baseline, recovery, acknowledgement and clean
     assert.equal(perf.session.baselines.size, 0);
 });
 
-test('overview refresh preserves text nodes and skips unchanged DOM writes', t => {
-    let writes = 0;
-    const elements = new Map();
-    class Field {
-        attrs = new Map();
-        firstChild = null;
-        get textContent() { return this.firstChild?.data ?? ''; }
-        set textContent(value) {
-            writes++;
-            this.firstChild = { nodeType: 3, get data() { return value; }, set data(next) { writes++; value = next; } };
-        }
-        getAttribute(key) { return this.attrs.get(key) ?? null; }
-        setAttribute(key, value) { writes++; this.attrs.set(key, String(value)); }
-        get hidden() { return this.attrs.has('hidden'); }
-        set hidden(flag) { writes++; if (flag) this.attrs.set('hidden', ''); else this.attrs.delete('hidden'); }
-        querySelector(sel) {
-            if (!elements.has(sel)) elements.set(sel, new Field());
-            return elements.get(sel);
-        }
+test('unified diagnosis masks secrets in live feedback and helper names', async t => {
+    const { buildDiagnosis } = await import('../src/modules/perf-report.js');
+    const env = {
+        document: { getElementById() {} },
+        TavernHelper: { getScriptTrees: () => [{ enabled: true, name: 'Helper sk-TESTSECRET', content: 'PRIVATE_BODY' }] },
+    };
+    for (const [key, value] of Object.entries(env)) {
+        const prior = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value });
+        t.after(() => prior ? Object.defineProperty(globalThis, key, prior) : delete globalThis[key]);
     }
-    const original = globalThis.document;
-    globalThis.document = Object.assign(new EventTarget(), { createElement: () => new Field(), getElementById: () => null });
-    t.after(() => {
-        if (original === undefined) delete globalThis.document;
-        else globalThis.document = original;
-        session.acknowledgedAt = -Infinity;
-    });
-    const detach = mountPerformance({ append() {} });
-    t.after(detach);
-    const note = elements.get('.sts-perf-note');
-    const node = note.firstChild;
-    writes = 0;
-    acknowledgePerformance();
-    assert.equal(writes, 0);
-    node.data = '旧状态';
-    writes = 0;
-    acknowledgePerformance();
-    assert.equal(writes, 1);
-    assert.equal(note.firstChild, node);
-    assert.equal(node.data, '监测已关闭');
-
-    const win = globalThis.window;
-    globalThis.window = new EventTarget();
-    try {
-        monitor(true);
-        session.snapshot = { floors: 25, nodes: 1234567, frames: 1 };
-        const locale = t.mock.method(Number.prototype, 'toLocaleString');
-        acknowledgePerformance();
-        assert.match(elements.get('.sts-perf-stats').textContent, /1,234,567 个节点/);
-        assert.equal(locale.mock.callCount(), 0);
-    } finally {
-        monitor(false);
-        if (win === undefined) delete globalThis.window;
-        else globalThis.window = win;
-    }
+    const report = await buildDiagnosis(['症状：卡顿 https://test.invalid/SECRET token=SECRET abc@example.org Bearer SECRET']);
+    assert.match(report, /症状：卡顿/);
+    assert.match(report, /Helper/);
+    assert.doesNotMatch(report, /SECRET|example.org|PRIVATE_BODY|test.invalid/);
 });

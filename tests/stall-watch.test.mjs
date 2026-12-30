@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { monitor, session } from '../src/core/performance.js';
 import { historyState } from '../src/core/perf-history.js';
-import { watchSevere, stopWatch } from '../src/core/stall-watch.js';
+import { watchSevere, stopWatch, stallRecovery } from '../src/core/stall-watch.js';
 
 test('only a continuous worker timeout after orange offers a report once', async t => {
     let time = 1000, tick, check, observe, active, offers = 0, workers = 0;
@@ -37,6 +37,10 @@ test('only a continuous worker timeout after orange offers a report once', async
         disconnect() {}
     }
     const messages = [];
+    let recoveries = 0;
+    const recovered = () => recoveries++;
+    stallRecovery.addEventListener('recovered', recovered);
+    t.after(() => stallRecovery.removeEventListener('recovered', recovered));
     const env = {
         window: new EventTarget(), document: doc, Worker, PerformanceObserver: Observer,
         self: { postMessage: msg => messages.push(msg) },
@@ -77,6 +81,9 @@ test('only a continuous worker timeout after orange offers a report once', async
         assert.equal(workers, 1);
         time += 3100;
         tick();
+        assert.equal(messages.shift(), 'done');
+        active.onmessage({ data: 'done' });
+        assert.equal(recoveries, 0);
         assert.equal(active, null);
         assert.equal(storage.has('st_slimmer_stall_token'), false);
         time += 1000;
@@ -91,8 +98,14 @@ test('only a continuous worker timeout after orange offers a report once', async
         assert.equal(offers, 0);
         assert.ok(historyState.previous);
 
+        await import('../src/core/stall-worker.js?recovery');
         watchSevere(time);
-        active.onmessage({ data: 'probe' });
+        for (let i = 0; i < 3; i++) { time += 1000; await check(); }
+        const challenged = active;
+        tick(); // A delayed sample runs before delivery of the probe.
+        assert.deepEqual(messages, ['probe', 'done']);
+        for (const data of messages.splice(0)) challenged.onmessage({ data });
+        assert.equal(recoveries, 1);
         assert.equal(active, null);
         assert.equal(storage.has('st_slimmer_stall_token'), false);
         watchSevere(time);
@@ -103,6 +116,9 @@ test('only a continuous worker timeout after orange offers a report once', async
         watchSevere(time);
         time += 60000;
         await check();
+        assert.equal(messages.shift(), 'done');
+        active.onmessage({data: 'done'});
+        assert.equal(recoveries, 1);
         assert.equal(records.size, 0);
         stopWatch();
 

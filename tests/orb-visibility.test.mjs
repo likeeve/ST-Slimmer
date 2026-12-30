@@ -1,0 +1,73 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { stallRecovery } from '../src/core/stall-watch.js';
+import { syncOrb, onOrbReady, removeOrb } from '../src/modules/perf-view.js';
+
+test('orb protects startup, distinguishes scroll and bursts, and limits recovery cues', t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+    t.mock.method(performance, 'now', () => Date.now());
+    const doc = globalThis.document = new EventTarget();
+    globalThis.window = Object.assign(new EventTarget(), {visualViewport:
+        Object.assign(new EventTarget(), {width: 400, height: 800})});
+    let orb;
+    doc.body = { append(el) { orb = el; } };
+    doc.createElement = () => ({
+        style: {}, dataset: {}, offsetWidth: 44, offsetHeight: 44,
+        setAttribute() {}, remove() {}, getBoundingClientRect() { return {}; }, setPointerCapture() {},
+    });
+    t.after(() => { removeOrb?.(); delete globalThis.document; delete globalThis.window; });
+    const advance = ms => t.mock.timers.tick(ms);
+    const expect = state => assert.equal(orb.dataset.visibility, state);
+    const input = type => doc.dispatchEvent(new Event(type));
+    const recover = () => stallRecovery.dispatchEvent(new Event('recovered'));
+    syncOrb();
+    advance(7000);
+    onOrbReady();
+    advance(9999);
+    input('scroll');
+    expect('bright');
+    advance(1);
+    expect('idle');
+    input('pointerdown');
+    expect('idle');
+    advance(500);
+    input('pointerdown');
+    expect('dim');
+    advance(1500);
+    input('scroll');
+    advance(1999);
+    expect('dim');
+    advance(1);
+    expect('idle');
+    orb.onpointerenter({pointerType:'mouse'});
+    advance(6000);
+    expect('bright');
+    orb.onpointerleave();
+    advance(5000);
+    expect('idle');
+    const touch = {pointerType:'touch', button:0, isPrimary:true, pointerId:1};
+    orb.onpointerdown(touch);
+    advance(6000);
+    expect('bright');
+    orb.onpointerup(touch);
+    advance(4999);
+    expect('bright');
+    advance(1);
+    expect('idle');
+    input('wheel');
+    expect('dim');
+    recover();
+    expect('bright');
+    advance(5000);
+    expect('idle');
+    advance(54999);
+    recover();
+    expect('idle');
+    advance(1);
+    recover();
+    expect('bright');
+    removeOrb();
+    advance(60000);
+    input('wheel');
+    expect('bright');
+});

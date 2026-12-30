@@ -81,7 +81,7 @@ function mountVersion(body) {
 
 export function openTuning() {
     const { body, footer } = openModal({
-        id: 'sts-tuning', title: '<i class="fa-solid fa-bolt"></i><span>宝宝配置</span>',
+        id: 'sts-tuning', title: '<i class="fa-solid fa-bolt"></i><span>一键优化</span>',
     });
     body.innerHTML = `
         <strong>选择一套设置，先看看会改什么。</strong>

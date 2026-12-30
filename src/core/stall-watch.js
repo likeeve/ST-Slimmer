@@ -5,6 +5,15 @@ const maxAge = 24 * 60 * 60 * 1000;
 let worker;
 let disabled = false;
 let lastBeat;
+export const stallRecovery = new EventTarget();
+
+// The sampling timer can run before a queued probe when the main thread resumes.
+// Drain messages in order before terminating a potentially challenged worker.
+export function finishWatch(time) {
+    if (!worker) return;
+    if (time - lastBeat < 3000) return stopWatch();
+    try { worker.postMessage('finish'); } catch { stopWatch(); }
+}
 
 // A token alone never triggers a warning. Only the independent worker can
 // supply the matching receipt while the main thread is blocked.
@@ -33,7 +42,7 @@ export function clearWatch() {
 
 export function watchSevere(time) {
     if (disabled || document.hidden) return;
-    if (worker && time - lastBeat >= 15000) stopWatch();
+    if (worker && time - lastBeat >= 15000) return finishWatch(time);
     lastBeat = time;
     try {
         if (!worker) {
@@ -48,7 +57,11 @@ export function watchSevere(time) {
                 stopWatch();
             };
             // If the page ever processes this message, it has recovered.
-            active.onmessage = () => { if (worker === active) stopWatch(); };
+            active.onmessage = ({ data }) => {
+                if (worker !== active) return;
+                stopWatch();
+                if (data === 'probe' && !document.hidden) stallRecovery.dispatchEvent(new Event('recovered'));
+            };
             sessionStorage.setItem(tokenKey, token);
             active.postMessage(token);
         } else worker.postMessage(null);

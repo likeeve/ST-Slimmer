@@ -2,7 +2,7 @@ import { getSTContext, isGenerating, EXTENSION_ID, notify, safeImport } from '..
 import { session } from '../core/performance.js';
 import { pluginGroups, groupsStillSafe, startCheck, startQuick, quickRange, quickRound, suggestedGroup, nextCheck, validCheck, validBackup, paused, targetSwitches,
     startFocused, continueCombination, prioritizeGroups,
-    sameSwitches, restoreSwitches, sampleForCheck } from '../core/group-check.js';
+    sameSwitches, restoreSwitches } from '../core/group-check.js';
 import { commitCheck, needsReload, savingCheck } from '../core/group-save.js';
 
 const tasks = {
@@ -38,9 +38,10 @@ function element(parent, tag, text, className = 'sts-hint') {
     return el;
 }
 
-export function showGroupCheck(panel, loadList, initialList, blocked, setSummary = () => {}, findings = []) {
+export function showGroupCheck(panel, loadList, initialList, blocked, setSummary = () => {}) {
     const settings = getSTContext()?.extensionSettings;
     const state = settings?.[EXTENSION_ID]?.groupCheck ?? null;
+    let symptom = state?.symptom || "";
     const actual = Array.isArray(settings?.disabledExtensions) ? [...settings.disabledExtensions] : [];
     let busy = false;
     const labels = new Map(initialList.map(e => [e.rawName, e.displayName]));
@@ -65,7 +66,7 @@ export function showGroupCheck(panel, loadList, initialList, blocked, setSummary
             panel.querySelector('[role=status]')?.remove();
             btn.disabled = true;
             try { await action(); }
-            catch (error) { element(panel, 'div', error.message || '操作失败，请重试。', 'sts-doctor-warning').setAttribute('role', 'status'); }
+            catch (error) { element(panel, 'div', error.message || '操作失败，请重试。', 'sts-group-warning').setAttribute('role', 'status'); }
             finally { btn.disabled = false; busy = false; }
         };
         return btn;
@@ -84,35 +85,25 @@ export function showGroupCheck(panel, loadList, initialList, blocked, setSummary
         };
     }
     function historyLines(data) {
-        const lines = [];
-        const base = data.log[0].sample;
-        data.log.forEach(({ on, sample, problem }, i) => {
+        const lines = ['症状：' + symptom];
+        data.log.forEach(({ on, problem }, i) => {
             const ids = on.flatMap(n => data.groups[n]);
             const label = i ? '第 ' + i + ' 轮' : '开始前';
-            lines.push(label + ' · ' + (problem ? '有问题' : '正常') +
+            lines.push(label + ' · ' + (problem ? '有问题' : '本轮未复现') +
                 (ids.length ? ' · 本次测试中开启了 ' + names(ids) : ' · 所选插件均已暂停'));
-            if (!sample) return;
-            const same = base && base.duration === sample.duration && base.trace === sample.trace;
-            const delta = same ? sample.frames - base.frames : 0;
-            const change = !i ? '' : !same ? '（没有同条件的初始检测）' :
-                !delta ? '（和开始前一样）' : '（比开始前' + (delta > 0 ? '多' : '少') + Math.abs(delta) + ' 次）';
-            lines.push(sample.duration / 1000 + ' 秒' + (sample.trace ? '进阶' : '普通') +
-                '检测，画面变慢 ' + sample.frames + ' 次' + change + '，其中至少 100 毫秒的有 ' + sample.severe + ' 次。' +
-                (sample.frames ? '最慢一次 ' + sample.longest + ' 毫秒。' : ''));
         });
         return lines;
     }
     function guard() {
-        if (isGenerating()) throw Error('请等回复生成结束再操作。');
-        if (session.pluginSample?.running) throw Error('请先等聊天卡顿检测结束。');
-        if (blocked()) throw Error('请先等扫描完成，或在「冲突与占用」取消待执行的操作。');
+        if (isGenerating()) throw Error('请等回复生成结束。');
+        if (blocked()) throw Error('请先等当前操作完成。');
         if (savingCheck()) throw Error('正在保存，请稍等。');
     }
     async function apply(next, discardInvalid = false) {
         guard();
         if (next) {
             const list = await loadList(!state);
-            if ((state || list.length) && !groupsStillSafe(next, list)) throw Error('插件清单或依赖变了。请先核对开关，再重新开始。');
+            if (!list.length || !groupsStillSafe(next, list)) throw Error('插件清单或依赖变了。请先核对开关，再重新开始。');
         }
         // 官方酒馆的即时保存会等待写入完成。只在操作时取已加载的主模块。
         const direct = !getSTContext()?.saveSettings && import.meta.url.includes('/scripts/extensions/third-party/')
@@ -131,7 +122,7 @@ export function showGroupCheck(panel, loadList, initialList, blocked, setSummary
             notify('info', '插件开关已保存，请刷新酒馆后再使用。');
             return;
         }
-        if (!isGenerating() && !session.pluginSample?.running) location.reload();
+        if (!isGenerating()) location.reload();
         else {
             reset('已保存，刷新酒馆后生效');
             button('刷新酒馆', () => { guard(); location.reload(); });
@@ -187,8 +178,6 @@ export function showGroupCheck(panel, loadList, initialList, blocked, setSummary
             if (ids.length > 5) element(more(label + ' ' + ids.length + ' 个插件'), 'div', names(ids));
             else if (ids.length) line(label + '：' + names(ids));
         }
-        const sample = next.log.at(-1).sample;
-        if (sample) line('已附上本次检测结果。');
         if (!state) line('只用一个酒馆标签页。原开关和进度将随酒馆设置保存，恢复时清除。');
         line('请先保存内容，刷新后重复刚才的操作。');
         button('应用本轮开关并刷新', () => apply(next), true);
@@ -218,14 +207,12 @@ export function showGroupCheck(panel, loadList, initialList, blocked, setSummary
             const switches = more('已暂停 ' + off.length + ' 个插件 · 查看开关');
             element(switches, 'div', '测试中开启：' + names(state.current.flatMap(i => state.groups[i])));
             element(switches, 'div', '暂时关闭：' + names(off));
-            line('重复刚才的操作后，问题还在吗？');
-            const first = state.log[0].sample;
-            if (first && state.phase !== 'quick') line('想对比卡顿，可先再测 ' + first.duration / 1000 + ' 秒' + (first.trace ? '（含抽查）' : '') + '。');
-            for (const problem of [true, false]) button(problem ? '问题还在' : '已经正常', () => {
+            line('请再试一次：' + symptom);
+            for (const problem of [true, false]) button(problem ? '问题还在' : '本轮未复现', () => {
                 guard();
-                preview(nextCheck(state, problem, sampleForCheck(session.pluginSample, getSTContext())), round);
+                preview(nextCheck(state, problem), round);
             }, true);
-            const retry = button('没试出来', () => {
+            const retry = button('无法确定，稍后继续', () => {
                 const tip = element(panel, 'div', '本轮未记结果，可以再试。要测的功能也没了？请恢复开关，重新选择时保留提供该功能的插件。');
                 tip.setAttribute('role', 'status');
                 retry.after(tip);
@@ -284,7 +271,8 @@ export function showGroupCheck(panel, loadList, initialList, blocked, setSummary
         update();
         function begin(start, selected = groups.filter(g => chosen.has(g))) {
             guard();
-            const first = start(selected, actual, sampleForCheck(session.pluginSample, getSTContext()), hint?.group);
+            const first = start(selected, actual, hint?.group);
+            first.symptom = symptom;
             first.titles = selected.flat().filter(id => labels.has(id) && labels.get(id) !== id.slice('third-party/'.length))
                 .map(id => [id, labels.get(id).slice(0, 100)]);
             preview(first, () => choose(groups, chosen, hint));
@@ -296,18 +284,23 @@ export function showGroupCheck(panel, loadList, initialList, blocked, setSummary
         if (!panel.isConnected) return;
         if (!entries.length || entries.some(e => !e.isDisabled && e.manifestMissing)) throw Error('插件清单不完整，暂时无法安全分组。请检查连接后重试。');
         for (const e of entries) labels.set(e.rawName, e.displayName);
-        const groups = prioritizeGroups(pluginGroups(entries), session.errors, session.pluginSample, findings);
+        const groups = prioritizeGroups(pluginGroups(entries), session.errors);
         if (!groups.length) throw Error('没有可以暂时关闭的第三方插件。');
-        choose(groups, new Set(groups), suggestedGroup(groups, session.errors, session.pluginSample));
+        choose(groups, new Set(groups), suggestedGroup(groups, session.errors));
     }
     function intro() {
         reset('智能分组排查');
-        line('卡顿、界面错位或按钮失灵时，分批暂停插件，刷新后再试。');
-        button('选择插件', loadChoices);
+        line('需要多轮切换插件、刷新并重复操作。记录主要供 AI 排查，也可能直接找到问题。可随时恢复，不保证定位成功。已保护插件和必要依赖不会暂停。');
+        const input = element(panel, 'textarea', '', 'text_pole');
+        input.placeholder = '请描述症状和触发操作，勿填写隐私信息。症状将随排查进度保存并加入报告。';
+        input.maxLength = 300;
+        input.value = symptom;
+        button('我已了解，选择插件', () => {
+            symptom = input.value.trim();
+            if (!symptom) throw Error('请先写下要验证的问题。');
+            return loadChoices();
+        }, true);
     }
     if (state) round();
-    else return loadChoices().catch(error => {
-        intro();
-        line(error.message || '读取插件列表失败，请重试。').setAttribute('role', 'status');
-    });
+    else intro();
 }

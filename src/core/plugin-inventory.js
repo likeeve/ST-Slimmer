@@ -1,6 +1,6 @@
 import { EXTENSION_ID, safeDecodeURIComponent } from './context.js';
 
-// 安装目录可能被改名。总览、侧栏与体检都按同一份安装清单计数。
+// 安装目录可能被改名。总览、侧栏与插件管理都按同一份安装清单计数。
 const folder = safeDecodeURIComponent(new URL(import.meta.url).pathname)
     .match(/\/scripts\/extensions\/third-party\/([^/]+)\//i)?.[1];
 const selfNames = new Set([EXTENSION_ID, folder].filter(Boolean).map(name => name.toLowerCase()));

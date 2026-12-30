@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { pluginGroups, groupsStillSafe, startCheck, nextCheck, validCheck, targetSwitches, restoreSwitches, sampleForCheck } from '../src/core/group-check.js';
+import { pluginGroups, groupsStillSafe, startCheck, nextCheck, validCheck, targetSwitches, restoreSwitches } from '../src/core/group-check.js';
 import { commitCheck, saveConfirmed } from '../src/core/group-save.js';
 import { startQuick, quickRange, quickRound, suggestedGroup } from '../src/core/group-check.js';
 
 const id = name => 'third-party/' + name;
-const ext = (name, deps = [], flags = {}) => ({ rawName: id(name), dependencies: deps.map(id), isThirdParty: true, ...flags });
+const ext = (name, deps = [], flags = {}) => ({ rawName: id(name), dependencies: deps.map(id), isThirdParty: true, type:'local', ...flags });
 const groups = n => Array.from({length:n},(_,i)=>[id(i)]);
 const original = ['assets',id('off')];
 
@@ -47,16 +47,13 @@ test('quick mode identifies the changed group, not the cause of a combined failu
 test('one-round suggestion uses the actual plugin and keeps dependencies together', () => {
     const list = [[id('A'),id('B')],[id('C')]];
     const errors = new Map([[1,{info:{plugin:'B',evidence:'调用栈首帧'}}]]);
-    const sample = {elapsed:30000,limit:30000,plugins:new Map([['C',{plugin:'C',peak:22}]])};
-    const hint = suggestedGroup(list,errors,sample);
+    const hint = suggestedGroup(list,errors);
     assert.equal(hint.plugin,'B');
     const s = startQuick([hint.group],original);
     assert.deepEqual(targetSwitches(s),[...original,id('A'),id('B')]);
     assert.equal(nextCheck(s,false).result,'difference');
     errors.get(1).info.evidence='资源路径';
-    assert.equal(suggestedGroup(list,errors,sample).plugin,'C');
-    sample.running=true;
-    assert.equal(suggestedGroup(list,errors,sample),undefined);
+    assert.equal(suggestedGroup(list,errors),undefined);
 });
 const run = (n, fail) => {
     let state = startCheck(groups(n),original);
@@ -121,13 +118,6 @@ test('dependency or install changes cannot silently split a group mid-test', () 
     assert.ok(!groupsStillSafe(s,[{...a,manifestMissing:true}]));
 });
 
-test('only complete same-switch samples contribute compact metrics', () => {
-    const ctx={extensionSettings:{disabledExtensions:[]}};
-    const sample={initialDisabled:[],limit:30000,elapsed:30000,frames:7,severe:2,longestFrame:125,private:'secret'};
-    assert.deepEqual(sampleForCheck(sample,ctx),{duration:30000,trace:false,frames:7,severe:2,longest:125});
-    for(const patch of [{running:true},{startup:true},{elapsed:1000},{switchChanged:true},{initialDisabled:['a']}])
-        assert.equal(sampleForCheck({...sample,...patch},ctx),null);
-});
 
 function mock() {
     return { extensionSettings:{'ST-Slimmer':{},disabledExtensions:[...original]},eventSource:new EventEmitter(),

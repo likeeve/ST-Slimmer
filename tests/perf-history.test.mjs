@@ -37,11 +37,11 @@ test('refresh restores a bounded checkpoint, isolated from new samples', t => {
         for (let i = 0; i < 100; i++) {
             win.dispatchEvent(Object.assign(new Event('error'), { lineno: i, message: 'secret' }));
         }
-        for (time = 2000; time < 6000; time += 1000) tick();
+        for (time = 2000; time < 11000; time += 1000) tick();
         assert.equal(writes, 1);
         tick();
         assert.equal(writes, 2);
-        for (time = 7000; time <= 15000; time += 1000) tick();
+        for (time = 12000; time <= 15000; time += 1000) tick();
         assert.equal(writes, 2);
         assert.equal(raw.match(/异常 · /g).length, 5);
         assert.doesNotMatch(raw, /secret/);
@@ -71,4 +71,28 @@ test('refresh restores a bounded checkpoint, isolated from new samples', t => {
         win.dispatchEvent(new Event('pagehide'));
         assert.equal(historyState.unavailable, true);
     } finally { monitor(false); }
+});
+
+test('escaped capacity stays bounded and retains severe evidence after event churn', async t => {
+    const { checkpoint, markHistoryDirty } = await import('../src/core/perf-history.js');
+    const { newSession } = await import('../src/core/performance.js');
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+    let raw;
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+        getItem() {}, setItem(key, value) { raw = value; },
+    } });
+    t.after(() => previous ? Object.defineProperty(globalThis, 'sessionStorage', previous) : delete globalThis.sessionStorage);
+    startHistory();
+    const data = newSession();
+    data.alertLevel = 2;
+    data.events = Array.from({ length: 100 }, (_, at) => ({ at, duration: 150, label: '\u0001'.repeat(360) }));
+    markHistoryDirty();
+    checkpoint(data, 1);
+    assert.ok(raw.length <= 8192);
+    assert.match(JSON.parse(raw)[2], /橙标/);
+    data.events = data.events.map(e => ({ ...e, label: '橙标 · ' + e.label }));
+    markHistoryDirty();
+    checkpoint(data, 11000);
+    assert.ok(raw.length <= 8192);
+    assert.match(JSON.parse(raw).at(-1), /橙标/);
 });

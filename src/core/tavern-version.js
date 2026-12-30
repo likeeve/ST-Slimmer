@@ -54,7 +54,7 @@ async function queryRelease(previous) {
     return memory;
 }
 
-// 只由宝宝配置调用。手动检查可跳过缓存，快速重开窗口共享同一请求。
+// 只由一键优化调用。手动检查可跳过缓存，快速重开窗口共享同一请求。
 export function checkRelease(manual = false) {
     if (pending) return pending;
     const cache = releaseCache();

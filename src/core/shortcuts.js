@@ -133,7 +133,7 @@ export function syncMagicWandMenuEntry() {
     wandNodes = { home: el };
 }
 
-const SLIMMER_HELP_TEXT = '打开酒馆瘦身管家（/slimmer 总控台，/slimmer chat 当前会话瘦身，/slimmer txt 导出小说TXT，/slimmer storage 缓存残留清理，/slimmer doctor 插件体检，/slimmer guide 使用指南）';
+const SLIMMER_HELP_TEXT = '打开酒馆瘦身管家（/slimmer 总控台，/slimmer chat 当前会话瘦身，/slimmer txt 导出小说TXT，/slimmer storage 缓存残留清理，/slimmer doctor 插件管理，/slimmer guide 使用指南）';
 
 /**
  * 统一执行 /slimmer 各子指令（供斜杠命令与原生 QR 按钮点击直连桥接共用）
@@ -159,7 +159,7 @@ const dispatchSlimmerCommand = safeAsync(async (rawInput = '') => {
     } else if (sub === 'guide' || sub === 'help') {
         await registeredHandlers.openGuide?.();
     } else if (sub === 'doctor') {
-        await registeredHandlers.openPluginDoctor?.();
+        await registeredHandlers.openPluginManager?.();
     } else if (sub === 'storage' || sub === 'cache') {
         await registeredHandlers.openStorageCleaner?.();
     } else {

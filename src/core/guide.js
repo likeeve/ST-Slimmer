@@ -15,81 +15,86 @@ const GUIDE_PAGES = [
         icon: 'fa-broom',
         title: `欢迎使用${EXTENSION_DISPLAY_NAME}`,
         html: `
-            <p class="sts-guide-lead">给酒馆减负：清理臃肿的聊天记录，合并重复的角色卡、世界书、预设、正则与美化主题，并梳理插件占用与残留缓存。</p>
+            <p class="sts-guide-lead">给酒馆减负，顺手解决日常使用中的各种小麻烦。</p>
             <div class="sts-guide-grid">
-                <div class="sts-guide-tile"><i class="fa-solid fa-scissors"></i><b>会话瘦身</b><span>裁掉思维链、状态栏、废稿 swipe 与内嵌大图</span></div>
-                <div class="sts-guide-tile"><i class="fa-solid fa-box-archive"></i><b>存档与导出</b><span>全馆存档体积排行、免打开裁剪、导出纯净 TXT</span></div>
-                <div class="sts-guide-tile"><i class="fa-solid fa-layer-group"></i><b>资产清理</b><span>批量删除与导入查重合并，使用中的项目自动加锁</span></div>
-                <div class="sts-guide-tile"><i class="fa-solid fa-stethoscope"></i><b>缓存与插件</b><span>僵尸配置、浏览器缓存残留、插件体检与体积排行</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-bolt"></i><b>便捷操作</b><span>导入查重、旧版合并、异常正则提醒、删卡联动清理。</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-scissors"></i><b>会话瘦身</b><span>裁掉思维链、状态栏、废稿 swipe 与内嵌大图。</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-layer-group"></i><b>资产管理</b><span>批量清理、存档排行、小说导出、正则与美化体检。</span></div>
+                <div class="sts-guide-tile"><i class="fa-solid fa-stethoscope"></i><b>优化与诊断</b><span>一键优化、插件管理、缓存清理与卡顿排查。</span></div>
             </div>
-            <div class="sts-alert sts-alert-good">自动裁剪出厂<b>全部关闭</b>；任何删除、裁剪前都会汇总确认，可以放心探索。</div>
+            <div class="sts-alert sts-alert-good">1.2.12 首次加载会重置管家配置。运行监测和「报」悬浮球默认开启，自动裁剪默认关闭。可在扩展面板调整，刷新后保留。</div>
+        `,
+    },
+    {
+        icon: 'fa-bolt',
+        title: '装上就能用',
+        html: `
+            <ul class="sts-guide-steps">
+                ${step('fa-sliders', '<b>预设导入</b>　更新预设时，可迁移旧版的条目开关与自建条目，不用重新调一遍。')}
+                ${step('fa-id-card', '<b>同名角色卡</b>　更新角色卡时可直接覆盖旧卡，保留全部聊天记录。')}
+                ${step('fa-book-atlas', '<b>世界书导入</b>　自动识别内容相似的世界书，支持查重合并。')}
+                ${step('fa-palette', '<b>美化导入</b>　支持批量导入、识别同源美化和无效文件，默认保留当前美化。')}
+                ${step('fa-link-slash', '<b>删卡清世界书</b>　删除角色时可顺带清理它独占的世界书，共用的世界书会自动保护。')}
+                ${step('fa-code', '<b>异常正则</b>　切换预设时自动检测失效及高危正则。')}
+            </ul>
+            <div class="sts-alert">以上功能均可在扩展页「便捷功能」中单独关闭。</div>
         `,
     },
     {
         icon: 'fa-door-open',
-        title: '从哪里打开',
+        title: '快捷入口与诊断',
         html: `
             <ul class="sts-guide-steps">
-                ${step('fa-puzzle-piece', `<b>扩展页</b>：「${EXTENSION_DISPLAY_NAME}」折叠栏 → <b>总控台</b>。下方可直接开关「QR 按钮」与「悬浮球」，或点开「面板图标」「便捷功能」分组按需关闭各个入口。`)}
-                ${step('fa-bolt', '<b>QR 快捷按钮</b>：所有页面统一显示「总控台」。使用 QR 助手时，可将「总控台」加入白名单，固定显示在输入栏。')}
-                ${step('fa-wand-magic-sparkles', '<b>魔棒菜单</b>：输入框左侧魔棒内同样有总控台入口。')}
-                ${step('fa-list-check', '<b>原生面板小图标</b>：预设、世界书、角色列表、美化主题按钮旁的同风格图标，正则面板的「体检」按钮，点开即是对应清理窗。')}
-                ${step('fa-terminal', '<b>斜杠命令</b>：<code>/slimmer</code>，可加 <code>chat</code> <code>txt</code> <code>storage</code> <code>doctor</code> <code>guide</code>。')}
+                ${step('fa-copy', '<b>悬浮「报」按钮</b>　遇到卡顿或报错？双击复制诊断报告，粘贴给 AI 并描述问题。小球可自由拖动，自动记住位置。')}
+                ${step('fa-box-archive', '<b>后台运行记录</b>　本地保留最近约 30 分钟的运行记录，疑似卡死后刷新页面，有机会找回上次的诊断报告。')}
+                ${step('fa-bolt', '<b>QR 与魔棒</b>　快捷回复栏和输入框旁的魔棒菜单均可打开总控台。使用 QR 助手时可将「总控台」加入白名单。')}
+                ${step('fa-list-check', '<b>面板小图标</b>　预设、世界书、角色列表、美化主题旁新增快捷清理图标，正则面板新增「体检」按钮。')}
+                ${step('fa-terminal', '<b>斜杠命令</b>　输入 <code>/slimmer</code> 打开总控台，后接 <code>chat</code> 会话瘦身、<code>txt</code> 小说导出、<code>storage</code> 缓存清理、<code>doctor</code> 插件管理、<code>guide</code> 使用指南。例如 <code>/slimmer txt</code>。')}
             </ul>
+            <div class="sts-alert">诊断报告含插件及脚本名称，不会自动发送，请自行决定是否分享。</div>
         `,
     },
     {
         icon: 'fa-scissors',
-        title: '会话瘦身',
+        title: '会话瘦身与存档管理',
         html: `
             <ul class="sts-guide-steps">
-                ${step('fa-crosshairs', '<b>立即裁剪</b>：选好范围与要清理的内容 → 下方单框预览会用<b>红线删除标记</b>直接标出剪掉了哪里，点「查看原文」还能随时看楼层真实格式。')}
-                ${step('fa-tags', '<b>自动识标签</b>：打开面板会自动找出聊天里的成对标签，点标签胶囊就能在 <b>删 / 留 / 去壳</b> 间切换，不用自己手敲。')}
-                ${step('fa-shield', '<b>防空保护</b>：如果某一楼剪完正文会变空，会自动拦住不剪并标红提醒。')}
-                ${step('fa-image', '<b>内嵌大图转存</b>：把聊天里塞着的 Base64 大图转存成独立图片文件，<b>图照常显示，存档立马变小</b>。')}
-                ${step('fa-rotate', '<b>自动裁剪</b>：聊满设定楼层后，每次 AI 回复完自动帮早期旧楼层清掉思考草稿和状态栏（默认关闭，按需开启）。')}
-            </ul>
-        `,
-    },
-    {
-        icon: 'fa-box-archive',
-        title: '全馆存档与 TXT 导出',
-        html: `
-            <ul class="sts-guide-steps">
-                ${step('fa-ranking-star', '<b>存档体积排行</b>：总控台「全馆存档」可一键筛出只有开场白的<b>空废档</b>和占空间的大存档。')}
-                ${step('fa-scissors', '<b>免打开裁剪 & 看原文</b>：勾选旧档点「配置裁剪」，不用切进角色就能直接看楼层原文、预览标红裁剪效果并批量瘦身。')}
-                ${step('fa-trash-can', '<b>删整档防误删</b>：每个角色当前正在用的默认存档会自动保护跳过。')}
-                ${step('fa-book-open', '<b>导出小说 TXT</b>：当前聊天或任意旧档都能一键导出干净好读的 TXT，导出前可实时预览。')}
+                ${step('fa-crosshairs', '<b>立即裁剪</b>　选好范围与清理内容，下方预览会用红线标出剪掉了哪里，点「查看原文」可对照楼层真实格式。')}
+                ${step('fa-tags', '<b>自动识别标签</b>　点标签胶囊即可切换「删 / 留 / 去壳」，剪完正文会变空的楼层自动拦截。')}
+                ${step('fa-image', '<b>内嵌大图转存</b>　把聊天里的 Base64 大图转存成独立图片文件，图照常显示，存档立马变小。')}
+                ${step('fa-rotate', '<b>自动裁剪</b>　保留最近指定楼层，每次 AI 回复后自动清理旧楼层，支持单卡独立设置。')}
+                ${step('fa-ranking-star', '<b>全馆存档</b>　查看体积排行，筛选空废档，无需切进角色即可查看原文、批量裁剪或删除旧档。')}
+                ${step('fa-book-open', '<b>导出小说 TXT</b>　当前聊天和旧档都能导出，支持自定义清理规则、排版与实时预览。')}
             </ul>
         `,
     },
     {
         icon: 'fa-layer-group',
-        title: '资产清理与导入查重',
+        title: '资产清理与一键优化',
         html: `
             <ul class="sts-guide-steps">
-                ${step('fa-square-check', '<b>防误删保护</b>：所有清理窗默认不勾选任何项；正在用或已上锁的项目默认锁住，真要删时需手动点解锁。')}
-                ${step('fa-clone', '<b>导入查重合并</b>：导入预设、角色卡、世界书、美化主题时自动识别旧版本，支持迁移条目开关、无损覆盖同名卡（保留全部聊天）。')}
-                ${step('fa-link-slash', '<b>删卡清世界书</b>：删除角色时可顺带清理只属于它的世界书（和其他卡共用的世界书会自动保护）。')}
-                ${step('fa-code', '<b>正则体检</b>点一次「开始扫描」即可查看五项结果。「全局查重」一起比对全局、当前预设已启用的绑定规则和当前角色卡规则。点「检测外链」才会访问链接。')}
-                ${step('fa-palette', '<b>美化体检</b>可试穿主题、检测图片或字体链接并剥离坏链。')}
+                ${step('fa-square-check', '<b>批量清理</b>　集中清理角色卡、预设、世界书与美化主题，正在使用或已上锁的项目默认受到保护。')}
+                ${step('fa-code', '<b>正则体检</b>　点「开始扫描」查看五项结果。全局查重可跨全局、预设和角色卡比对规则，点「检测外链」才会访问链接。')}
+                ${step('fa-palette', '<b>美化体检</b>　试穿主题、检测图片或字体链接，剥离失效外链。')}
+                ${step('fa-database', '<b>缓存残留清理</b>　清理失效的角色关联、可重建的缓存、旧快照与缩略图。')}
+                ${step('fa-bolt', '<b>一键优化</b>　根据设备和使用习惯选择优化方案，勾选想修改的酒馆设置，不习惯还能恢复上次配置。')}
+                ${step('fa-cloud', '<b>酒馆版本检查</b>　打开一键优化时若联网会自动检查酒馆稳定版，提供更新建议。')}
             </ul>
         `,
     },
     {
-        icon: 'fa-stethoscope',
-        title: '缓存残留与插件体检',
+        icon: 'fa-puzzle-piece',
+        title: '插件管理与排查',
         html: `
             <ul class="sts-guide-steps">
-                ${step('fa-database', '<b>缓存残留清理</b>：清理删角色或卸插件后留下的死记录、浏览器 5MB 缓存、旧快照与缩略图。拿不准的项目默认上锁防误删。')}
-                ${step('fa-heart-pulse', '<b>插件体检</b>在「冲突与占用」点「开始扫描」。展开需要核对的项目，先看和故障有关的提示。点「占用分析」查看占比。想查卡顿或报错，请切到「运行排查」。')}
-                ${step('fa-stopwatch', '<b>聊天卡顿检测</b>等酒馆加载好，选 30 秒或 60 秒，关掉面板，重复会卡的操作。查闲置卡顿时，保持酒馆在前台即可。没找到原因？重测前勾选「同时排查插件影响」。想做对比，测满后点「保存这次做对比」，手动改一个插件开关，在同一标签页刷新再测。试完记得恢复开关。')}
-                ${step('fa-stethoscope', '<b>智能分组排查</b>卡顿、按钮失灵或界面错位时，先保存内容，在「运行排查」选择可暂停的插件。刷新后重复同一操作，不确定就点「没试出来」。快速排查找到一组后，还可以继续查找冲突插件。结束时记得恢复原开关。')}
-                ${step('fa-bug', '<b>页面异常记录</b>点异常数量查看处理建议。需要帮忙时，点「复制异常摘要给 AI」并粘贴到 AI 对话里。')}
-                ${step('fa-bell', '<b>免梯更新提醒</b>：发布新版本时会自动弹窗提醒一次（不开梯子也能检测），也可随时点扩展页「检查更新」。')}
-                ${step('fa-circle-question', '<b>随处小问号</b>：看不懂的地方点旁边的 <b>?</b> 就有简短白话说明。')}
+                ${step('fa-puzzle-piece', '<b>全部插件/拓展</b>　点「开始扫描」查看第三方拓展和酒馆助手脚本，支持体积排行与批量管理。')}
+                ${step('fa-layer-group', '<b>插件分组管理</b>　自动分类或自建分组，支持整组保护，仅管理第三方拓展。')}
+                ${step('fa-trash-can', '<b>卸载残留</b>　清理已卸载插件留下的配置，无法核实归属的数据锁定只读。')}
+                ${step('fa-stethoscope', '<b>分组排查</b>　不知道哪个插件引起了问题？跟随引导分组测试，逐步缩小范围，结束后记得恢复原开关。')}
+                ${step('fa-bell', '<b>免梯更新提醒</b>　管家发布新版本时自动提醒，也可在扩展页随时「检查更新」。')}
+                ${step('fa-circle-question', '<b>随处小问号</b>　看不懂的地方点旁边的「?」就有简短白话说明。')}
             </ul>
-            <div class="sts-alert">随时点扩展页标题旁的「?」（使用指南）图标或输入 <code>/slimmer guide</code> 再次查看。插件纯前端运行，遇到问题在「管理扩展」中停用即可完全还原。</div>
+            <div class="sts-alert">点扩展页标题旁的「?」或输入 <code>/slimmer guide</code> 可再次查看指南。</div>
         `,
     },
 ];
@@ -110,7 +115,6 @@ function markGuideSeen() {
  */
 export function openGuideModal({ onClose = null } = {}) {
     if (guideOpen) return;
-    guideOpen = true;
 
     let page = 0;
     const { modal, body, footer, close, setTitle } = openModal({
@@ -118,7 +122,6 @@ export function openGuideModal({ onClose = null } = {}) {
         title: '',
         onClose: () => {
             guideOpen = false;
-            markGuideSeen();
             if (typeof onClose === 'function') onClose();
         },
     });
@@ -168,4 +171,7 @@ export function openGuideModal({ onClose = null } = {}) {
     });
 
     go(0);
+    guideOpen = true;
+    // 成功展示即记录，避免用户在关闭前刷新导致重复弹出。
+    markGuideSeen();
 }

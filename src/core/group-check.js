@@ -1,9 +1,9 @@
-import { comparisonIssue, comparisonSummary, disabledPlugins } from './sample-comparison.js';
 
 // 依赖连通分量是最小开关单位。内置功能和管家始终保留，包括它们直接或间接需要的插件。
 export function pluginGroups(extensions) {
     const active = extensions.filter(e => !e.isDisabled);
-    const candidates = new Map(active.filter(e => e.isThirdParty && !e.isSelf && e.rawName.startsWith('third-party/'))
+    const candidates = new Map(active.filter(e => e.isThirdParty && !e.isSelf && !e.protected && !e.ambiguous &&
+        ['local', 'global'].includes(e.type) && e.rawName.startsWith('third-party/'))
         .map(e => [e.rawName, e]));
     const edges = new Map([...candidates.keys()].map(id => [id, new Set()]));
     const locked = new Set();
@@ -101,17 +101,10 @@ export function validCheck(state) {
     return true;
 }
 
-export function sampleForCheck(sample, context) {
-    if (!sample || sample.running || comparisonIssue(sample) || !sample.initialDisabled ||
-        !sameSwitches(sample.initialDisabled, disabledPlugins(context))) return null;
-    const { duration, trace, frames, severe, longest } = comparisonSummary(sample);
-    return { duration, trace, frames, severe, longest };
-}
-
-export function startCheck(groups, original, sample = null) {
+export function startCheck(groups, original) {
     const pool = groups.map((_, i) => i);
     const state = { version: 1, groups, original: [...original], pool, current: [], phase: 'control',
-        log: [{ on: pool, problem: true, sample }] };
+        log: [{ on: pool, problem: true }] };
     if (!validCheck(state)) throw Error('请先选出要测试的插件，并核对原来的开关。');
     return state;
 }
@@ -133,12 +126,12 @@ export function quickRound(state) {
     return { ...state, phase: 'quick', current: state.pool.slice(0, Math.ceil((good + bad) / 2)) };
 }
 
-export function startQuick(groups, original, sample = null) {
-    return quickRound(startCheck(groups, original, sample));
+export function startQuick(groups, original) {
+    return quickRound(startCheck(groups, original));
 }
 
 // 只在进入排查时看一眼现有记录，不启动检测。没有可定位的来源时不猜。
-export function suggestedGroup(groups, errors, sample) {
+export function suggestedGroup(groups, errors) {
     const byPlugin = new Map();
     for (const group of groups) for (const id of group) byPlugin.set(id.slice('third-party/'.length), group);
     let hint;
@@ -146,26 +139,17 @@ export function suggestedGroup(groups, errors, sample) {
         const group = byPlugin.get(info.plugin);
         if (group && info.evidence !== '资源路径') hint = { group, plugin: info.plugin, reason: '最近的脚本报错指向' };
     }
-    if (hint || !sample || sample.running || comparisonIssue(sample)) return hint;
-    let peak = 0;
-    for (const row of sample.plugins.values()) {
-        const group = byPlugin.get(row.plugin);
-        if (group && row.peak >= 16 && row.peak > peak) {
-            peak = row.peak;
-            hint = { group, plugin: row.plugin, reason: '上次检测中有较慢任务的插件是' };
-        }
-    }
     return hint;
 }
 
-export function startFocused(groups, original, sample, focus) {
+export function startFocused(groups, original, focus) {
     if (!groups.includes(focus)) throw Error('请先选中要测试的插件。');
-    const state = startCheck([...groups.filter(g => g !== focus), focus], original, sample);
+    const state = startCheck([...groups.filter(g => g !== focus), focus], original);
     return { ...state, phase: 'quick', current: state.pool.slice(0, -1) };
 }
 
 // 只用已有线索排序，不生成两两组合表。
-export function prioritizeGroups(groups, errors, sample, findings = []) {
+export function prioritizeGroups(groups, errors) {
     const byName = new Map(), scores = new Map();
     for (const group of groups) for (const id of group) byName.set(id, group);
     function rank(id, score) {
@@ -175,26 +159,6 @@ export function prioritizeGroups(groups, errors, sample, findings = []) {
     for (const { info } of errors.values()) {
         if (info.evidence !== '资源路径') rank('third-party/' + info.plugin, 4);
         for (const name of info.related || []) rank('third-party/' + name, 2);
-    }
-    if (sample && !sample.running && !comparisonIssue(sample)) {
-        for (const row of sample.plugins.values()) if (row.frames) rank('third-party/' + row.plugin, 3);
-        const first = new Map();
-        for (const rows of [sample.trace?.listeners, sample.trace?.activities]) {
-            for (const { label, plugin } of rows?.values() || []) {
-                if (label.includes('其他') || label.startsWith('触发酒馆事件')) continue;
-                const id = 'third-party/' + plugin;
-                if (!byName.has(id)) continue;
-                if (!first.has(label)) first.set(label, id);
-                else if (byName.get(first.get(label)) !== byName.get(id)) {
-                    rank(first.get(label), 3);
-                    rank(id, 3);
-                }
-            }
-        }
-    }
-    for (const f of findings) {
-        if (!/^(code_|cap_grp_)/.test(f.id)) continue;
-        for (const ext of f.plugins || []) rank(ext.rawName, f.severity === 'info' ? 1 : 2);
     }
     return [...groups].sort((a,b) => (scores.get(b) || 0) - (scores.get(a) || 0));
 }
@@ -277,10 +241,10 @@ function subtract(state, parts, index) {
     }
 }
 
-export function nextCheck(previous, problem, sample = null) {
+export function nextCheck(previous, problem) {
     if (problem == null) return previous;
     const { phase, pool, current, parts, index } = previous;
-    const state = { ...previous, log: [...previous.log, { on: current, problem, sample }] };
+    const state = { ...previous, log: [...previous.log, { on: current, problem }] };
     const finish = result => ({ ...state, phase: 'done', result });
     if (phase === 'quick') {
         const { bad, remaining } = quickRange(state);
