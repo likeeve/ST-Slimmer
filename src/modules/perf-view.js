@@ -32,7 +32,8 @@ export let removeOrb, onOrbReady = () => {};
 export function syncOrb() {
     removeOrb?.();
     removeOrb = null;
-    if (!getSettings().showPerfOrb) return;
+    const settings = getSettings();
+    if (!settings.performanceEnabled || !settings.showPerfOrb) return;
     const orb = document.createElement('button');
     orb.type = 'button';
     orb.id = 'sts-perf-orb';

@@ -240,6 +240,11 @@
     transition: opacity 0.16s ease, background-color 0.16s ease, color 0.16s ease;
 }
 
+.sts-drawer-row-toggle:has(.sts-switch-input:disabled) {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
 .sts-drawer-row-toggle:has(.sts-switch-input:not(:checked)) .sts-row-badge {
     color: var(--SmartThemeBodyColor, currentColor);
     background: color-mix(in srgb, var(--SmartThemeBodyColor, #888) 8%, transparent);
@@ -442,7 +447,8 @@
     height: 100dvh !important;
     margin: 0 !important;
     transform: none !important;
-    z-index: 2147483000 !important;
+    /* 低于酒馆 Toastr (999999)，管家嵌套弹窗仍按挂载顺序叠放。 */
+    z-index: 999998 !important;
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;

@@ -2,7 +2,7 @@
  * 通用防误触弹窗与内嵌平滑视图组件库 v1.2
  * 关键修复与升级：
  * 1. 动态计算酒馆当前主题亮度与对比度，防止全透明毛玻璃美化导致弹窗底色透明看不清字；
- * 2. 挂载至 document.documentElement 并自动做视口偏移拉回，防止部分美化给 body 加 transform 导致 fixed 错位；
+ * 2. 按酒馆层叠上下文选择挂载点，并自动校正视口偏移；
  * 3. 修复点击穿透秒关 Bug：遮罩层仅在 pointerdown 与 click 均始于遮罩本身且打开满 160ms 后才响应关闭。
  */
 
@@ -236,6 +236,8 @@ function scheduleAllViewportsSync() {
 
 function onGlobalModalKeyDown(e) {
     if (e.key !== 'Escape') return;
+    // 原生 showModal() 在顶层，Esc 应交给它，不能关闭下方的管家面板。
+    if (document.querySelector('dialog:modal')) return;
     if (activeSelectPopover) {
         e.stopImmediatePropagation();
         e.preventDefault();
@@ -376,7 +378,7 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
 
     // 关键：酒馆 public/script.js 在 $('html').on('touchstart mousedown', ...) 上监听所有不在 .openDrawer 内的点击，
     // 一旦事件冒泡到 <html>，就会把未固定的顶部下拉抽屉（扩展页、世界书、预设、设置、角色列表）自动收起！
-    // 由于本弹窗挂在 documentElement 下（不在 .openDrawer 内），必须在 overlay 冒泡阶段阻断 mousedown / touchstart / click 向 html 传播。
+    // 弹窗不在 .openDrawer 内，必须在 overlay 冒泡阶段阻断 mousedown / touchstart / click 向 html 传播。
     const stopReachingHtml = (e) => e.stopPropagation();
     overlay.addEventListener('mousedown', stopReachingHtml);
     overlay.addEventListener('touchstart', stopReachingHtml, { passive: true });
@@ -406,8 +408,12 @@ export function openModal({ id = '', title = '', size = '', withNavSlot = false,
         pointerDownOnBackdrop = false;
     });
 
-    // 挂载到 documentElement 以绕开部分美化主题加在 body 上的 transform / filter 层叠上下文污染，并立即同步真实可视视口坐标
-    (document.documentElement || document.body).appendChild(overlay);
+    // 酒馆窄屏的 fixed body 自成层叠上下文，遮罩必须与原生 Toast 同层。
+    // 其余情况沿用根节点以避开主题滤镜。嵌套确认跟随已有面板，保持 DOM 顺序。
+    const parent = openOverlays.values().next().value?.parentElement
+        || (document.body && globalThis.getComputedStyle?.(document.body).position === 'fixed'
+            ? document.body : document.documentElement || document.body);
+    parent.appendChild(overlay);
     trackOpenOverlay(overlay, close);
     syncOverlayViewportRect(overlay);
 

@@ -37,7 +37,7 @@ let orbView;
 async function syncPerformance() {
     const settings = getSettings();
     monitor(settings.performanceEnabled);
-    if (settings.showPerfOrb && !orbView) {
+    if (settings.performanceEnabled && settings.showPerfOrb && !orbView) {
         orbView = await import('./src/modules/perf-view.js');
     }
     orbView?.syncOrb();
@@ -278,6 +278,15 @@ function mountExtensionSettingsDrawer() {
         }
     };
 
+    const orbToggle = wrapper.querySelector('[data-sts-key="showPerfOrb"]');
+    const orbTip = orbToggle.parentElement.title;
+    const refreshOrbToggle = () => {
+        // 监测暂停时只隐藏入口，保留用户对「报」的独立偏好。
+        const current = getSettings();
+        orbToggle.disabled = !current.performanceEnabled;
+        orbToggle.checked = !orbToggle.disabled && current.showPerfOrb;
+        orbToggle.parentElement.title = orbToggle.disabled ? '请先开启「后台运行记录」' : orbTip;
+    };
     wrapper.querySelectorAll('input[type="checkbox"][data-sts-key]').forEach((cb) => {
         const key = cb.getAttribute('data-sts-key');
         cb.checked = Boolean(settings[key]);
@@ -285,14 +294,18 @@ function mountExtensionSettingsDrawer() {
             getSettings()[key] = cb.checked;
             if (key === 'interceptThemeImport') syncThemePicker();
             saveSettings();
-            if (key === 'performanceEnabled') { monitor(cb.checked); refreshSectionMeta(); return; }
-            if (key === 'showPerfOrb') return void safeAsync(syncPerformance, '「报」按钮加载失败')();
+            if (key === 'performanceEnabled' || key === 'showPerfOrb') {
+                refreshOrbToggle();
+                refreshSectionMeta();
+                return void safeAsync(syncPerformance, '运行监测或「报」按钮同步失败')();
+            }
             refreshSectionMeta();
             refreshQuickInputBarButtons(true);
             syncContextualMicroButtons();
         });
     });
 
+    refreshOrbToggle();
     refreshSectionMeta();
 }
 
