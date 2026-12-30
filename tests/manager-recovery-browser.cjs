@@ -1,4 +1,4 @@
-// Disposable ST 1.20.1 only. See docs/插件管理与黑匣子复测.md for the fixtures.
+// Run only against a disposable ST 1.20.1 instance.
 const {chromium}=require('playwright');
 const assert=require('node:assert/strict');
 module.exports=async function run(){

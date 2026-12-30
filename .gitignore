@@ -10,3 +10,6 @@ desktop.ini
 node_modules/
 .codex-attachments/
 .local/
+
+# Internal test reports and acceptance notes stay local
+/docs/
