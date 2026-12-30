@@ -71,6 +71,33 @@ const assert = require('node:assert/strict');
             assert.equal(await orb.count(), 0);
             await page.locator('#sts-open-guide-btn').evaluate(el => el.click());
             await guide.waitFor();
+            await guide.locator('.sts-modal-close').click();
+            await guide.waitFor({ state: 'detached' });
+
+            // Git sees a commit before the CDN catches up, or the CDN has a new version.
+            await page.route('**/manifest.json', route => {
+                const local = new URL(route.request().url()).hostname === 'localhost';
+                return route.fulfill({
+                    headers: { 'Access-Control-Allow-Origin': '*' },
+                    json: { version: local || upgrade ? '1.2.11' : '1.2.12', whatsNew: 'STALE_NOTES' },
+                });
+            });
+            await page.route('**/api/extensions/version', route => route.fulfill({
+                json: { currentBranchName: 'main', currentCommitHash: 'abcdef0', isUpToDate: false },
+            }));
+            await page.route('**/api/extensions/update', route => route.fulfill({
+                json: { shortCommitHash: 'fedcba0' },
+            }));
+            const button = page.locator('#sts-check-update-btn');
+            await button.evaluate(el => el.click());
+            const prompt = page.locator('#sts-modal-update-prompt');
+            await prompt.waitFor();
+            assert.doesNotMatch(await prompt.innerText(), /STALE_NOTES|已有设置/);
+            assert.match(await prompt.innerText(), upgrade ? /main/ : /v1\.2\.11.*v1\.2\.12/);
+            assert.doesNotMatch(await button.getAttribute('title'), /1\.2\.11/);
+            await prompt.locator('.sts-btn-primary').click();
+            await prompt.getByText('fedcba0').waitFor();
+            assert.doesNotMatch(await prompt.innerText(), /1\.2\.11/);
             assert.deepEqual(errors, []);
             console.log(upgrade ? 'Upgrade passed' : 'Manual guide on first install passed');
         }));

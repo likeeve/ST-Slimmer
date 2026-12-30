@@ -185,9 +185,9 @@ export function syncDrawerUpdateBadge(updateInfo = latestDetectedUpdate) {
             btn.appendChild(dot);
         }
         dot.hidden = false;
-        btn.title = updateInfo.remoteVersion
+        btn.title = updateInfo.hasNewerSemver
             ? `发现新版本 v${updateInfo.remoteVersion}，点击立即更新`
-            : '发现新版本提交，点击立即更新';
+            : '有可用更新，点击立即更新';
     } else {
         if (dot) dot.hidden = true;
         btn.title = '检查新版本';
@@ -238,8 +238,6 @@ export async function probeSelfExtensionUpdate({ gitTimeoutMs = 9500 } = {}) {
             ? `ver:${remoteVersion}`
             : (hasGitCommitUpdate ? `git:${branch}:${shortLocalHash || 'head'}:${remoteVersion || meta.localVersion}` : '');
 
-        const whatsNew = String(remoteManifest?.whatsNew || remoteManifest?.changelog || '').trim();
-
         const result = {
             ...meta,
             ownerRepo,
@@ -253,7 +251,6 @@ export async function probeSelfExtensionUpdate({ gitTimeoutMs = 9500 } = {}) {
             hasGitCommitUpdate,
             hasUpdate,
             refKey,
-            whatsNew,
         };
 
         lastCheckedAt = Date.now();
@@ -522,11 +519,7 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
     const { openModal } = await import('./ui-modal.js');
     const verLine = info.hasNewerSemver
         ? `当前版本 <code>v${escapeHtml(info.localVersion)}</code> → 最新版本 <strong style="color:var(--sts-good);">v${escapeHtml(info.remoteVersion)}</strong>`
-        : `当前分支 <code>${escapeHtml(info.branch)}</code> 检测到新的修复提交`;
-
-    const whatsNewHtml = info.whatsNew
-        ? `<div class="sts-card" style="margin-top:8px;padding:8px 11px;font-size:12.5px;white-space:pre-wrap;">${escapeHtml(info.whatsNew)}</div>`
-        : '';
+        : `分支 <code>${escapeHtml(info.branch)}</code> 有可用更新`;
 
     return new Promise((resolve) => {
         let settled = false;
@@ -539,7 +532,7 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
 
         const { body, footer, close, setTitle } = openModal({
             id: 'sts-modal-update-prompt',
-            title: `<i class="fa-solid fa-bell"></i><span>发现新版本</span>`,
+            title: `<i class="fa-solid fa-bell"></i><span>${escapeHtml(EXTENSION_DISPLAY_NAME)}有可用更新</span>`,
             size: 'compact',
             onClose: () => {
                 if (!pulling) finish('later');
@@ -548,10 +541,8 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
 
         body.innerHTML = `
             <div style="font-size:13.5px;line-height:1.7;">
-                <div>【${escapeHtml(EXTENSION_DISPLAY_NAME)}】有新版本可以更新啦！</div>
-                <div style="margin-top:4px;">${verLine}</div>
-                ${whatsNewHtml}
-                <div class="sts-hint" data-sts-update-hint style="margin-top:8px;">更新不会影响你的聊天记录、角色卡和已有设置，更新后刷新网页即可生效。</div>
+                <div>${verLine}</div>
+                <div class="sts-hint" data-sts-update-hint style="margin-top:8px;">更新后刷新网页即可生效。</div>
             </div>
         `;
 
@@ -625,7 +616,7 @@ async function openUpdateAvailableModal(info, { isAutoPopup = false } = {}) {
             const newHash = pullRes.shortCommitHash;
             const successHtml = `
                 <div class="sts-confirm-msg">
-                    【${escapeHtml(EXTENSION_DISPLAY_NAME)}】已成功更新到最新版本${info.remoteVersion ? ` <strong>v${escapeHtml(info.remoteVersion)}</strong>` : ''}${newHash ? ` (<code>${escapeHtml(newHash)}</code>)` : ''}！<br>
+                    【${escapeHtml(EXTENSION_DISPLAY_NAME)}】已更新${newHash ? ` (<code>${escapeHtml(newHash)}</code>)` : ''}。<br>
                     刷新网页后新版立即生效，现在刷新吗？
                 </div>
             `;
